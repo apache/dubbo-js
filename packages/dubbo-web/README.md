@@ -7,43 +7,34 @@ TypeScript.
 `@apachedubbo/dubbo-web` provides the following adapters for web browsers, and any other platform that has
 the fetch API on board:
 
-### createDubboTransport()
+## Choose a transport
 
-Lets your clients running in the web browser talk to a server with the Dubbo protocol:
+Use `createDubboTransport()` for a Triple browser endpoint. The default
+encoding is JSON. Use `createGrpcWebTransport()` for a gRPC-Web endpoint or
+gateway. Its default encoding is binary Protobuf. Both support unary and
+server-streaming RPCs over Fetch.
 
-```diff
+```ts
 import { createPromiseClient } from "@apachedubbo/dubbo";
-+ import { createDubboTransport } from "@apachedubbo/dubbo-web";
-import { ElizaService } from "./gen/eliza_dubbo.js";
+import { createDubboTransport } from "@apachedubbo/dubbo-web";
+import { ExampleService } from "./util/gen/example_dubbo.js";
 
-+ // A transport for clients using the Dubbo protocol with fetch()
-+ const transport = createDubboTransport({
-+   baseUrl: "https://demo.connect.build",
-+ });
-
-const client = createPromiseClient(ElizaService, transport);
-const { sentence } = await client.say({ sentence: "I feel happy." });
-console.log(sentence) // you said: I feel happy.
+const transport = createDubboTransport({
+  baseUrl: new URL("/rpc", window.location.origin).href,
+});
+const client = createPromiseClient(ExampleService, transport, {
+  serviceGroup: "dubbo",
+  serviceVersion: "1.0.0",
+});
+const reply = await client.say({ sentence: "Ada" }, { timeoutMs: 1500 });
+console.log(reply.sentence);
 ```
 
-### createGrpcWebTransport()
-
-Lets your clients running in the web browser talk to a server with the gRPC-web protocol:
-
-```diff
-import { createPromiseClient } from "@apachedubbo/dubbo";
-+ import { createGrpcWebTransport } from "@apachedubbo/dubbo-web";
-import { ElizaService } from "./gen/eliza_dubbo.js";
-
-+ // A transport for clients using the Dubbo protocol with fetch()
-+ const transport = createGrpcWebTransport({
-+   baseUrl: "https://demo.connect.build",
-+ });
-
-const client = createPromiseClient(ElizaService, transport);
-const { sentence } = await client.say({ sentence: "I feel happy." });
-console.log(sentence) // you said: I feel happy.
-```
+The [workspace browser example](../../example/dubbo-web-example/README.md)
+provides this service and a development proxy. It also demonstrates gRPC-Web,
+and both transports honor `serviceGroup` and `serviceVersion` in the client
+configuration when the server requires them. Both accept an `AbortSignal` in
+the call options.
 
 ## Message size limits
 

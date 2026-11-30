@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { setTimeout as delay } from "node:timers/promises";
 import { createDubbo } from "@apachedubbo/dubbo-node";
 import { ExampleService } from "./gen/example_dubbo.js";
 import { discoveryOptions, scope } from "./settings.js";
@@ -30,8 +31,16 @@ const app = createDubbo({
   },
 });
 
+const replyDelayMs = Number(process.env.DUBBO_REPLY_DELAY_MS ?? "0");
+if (!Number.isFinite(replyDelayMs) || replyDelayMs < 0) {
+  throw new Error("DUBBO_REPLY_DELAY_MS must be a non-negative number");
+}
+
 app.publish(ExampleService, {
-  say: ({ sentence }) => ({ sentence: `You said: ${sentence}` }),
+  async say({ sentence }, { signal }) {
+    if (replyDelayMs > 0) await delay(replyDelayMs, undefined, { signal });
+    return { sentence: `You said: ${sentence}` };
+  },
 }, {
   ...scope,
   delayMs: Number(process.env.DUBBO_EXPORT_DELAY_MS ?? "0"),
