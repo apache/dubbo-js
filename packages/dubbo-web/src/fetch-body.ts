@@ -13,10 +13,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { Message, MethodInfo } from "@bufbuild/protobuf";
+import { MethodKind } from "@bufbuild/protobuf";
+import { Code, DubboError } from "@apachedubbo/dubbo";
 import {
+  type CommonTransportOptions,
+  createClientMethodSerializers,
   createEnvelopeReadableStream,
+  encodeEnvelope,
   getAbortSignalReason,
 } from "@apachedubbo/dubbo/protocol";
+
+export function createServerStreamingCodec<I extends Message<I>, O extends Message<O>>(
+  method: MethodInfo<I, O>,
+  useBinaryFormat: boolean,
+  options: Pick<CommonTransportOptions, "jsonOptions" | "binaryOptions">,
+  limits: { readMaxBytes: number; writeMaxBytes: number }
+) {
+  if (method.kind !== MethodKind.ServerStreaming) {
+    throw new DubboError(
+      "the browser transport supports only unary and server-streaming RPCs",
+      Code.Unimplemented
+    );
+  }
+  const { serialize, parse } = createClientMethodSerializers(
+    method,
+    useBinaryFormat,
+    options.jsonOptions,
+    options.binaryOptions,
+    limits
+  );
+  return {
+    parse,
+    async encodeRequest(input: AsyncIterable<I>) {
+      const request = await input[Symbol.asyncIterator]().next();
+      if (request.done) {
+        throw "missing request message";
+      }
+      return encodeEnvelope(0, serialize(request.value));
+    },
+  };
+}
 
 export async function* iterateFetchBody<T>(
   body: ReadableStream<T> | null,

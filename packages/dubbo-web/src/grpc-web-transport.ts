@@ -22,7 +22,7 @@ import type {
   PartialMessage,
   ServiceType,
 } from "@bufbuild/protobuf";
-import { Message, MethodKind } from "@bufbuild/protobuf";
+import { Message } from "@bufbuild/protobuf";
 import { Code, DubboError } from "@apachedubbo/dubbo";
 import type {
   Interceptor,
@@ -53,6 +53,7 @@ import {
 import type { TripleClientServiceOptions } from "@apachedubbo/dubbo/protocol-triple";
 import { assertFetchApi } from "./assert-fetch-api.js";
 import {
+  createServerStreamingCodec,
   openFetchEnvelopeReader,
   validateFetchResponse,
 } from "./fetch-body.js";
@@ -292,19 +293,7 @@ export function createGrpcWebTransport(
       input: AsyncIterable<I>,
       serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
-      if (method.kind !== MethodKind.ServerStreaming) {
-        throw new DubboError(
-          "the browser transport supports only unary and server-streaming RPCs",
-          Code.Unimplemented
-        );
-      }
-      const { serialize, parse } = createClientMethodSerializers(
-        method,
-        useBinaryFormat,
-        options.jsonOptions,
-        options.binaryOptions,
-        limits
-      );
+      const codec = createServerStreamingCodec(method, useBinaryFormat, options, limits);
 
       async function* parseResponseBody(
         { reader, close }: ReturnType<typeof openFetchEnvelopeReader>,
@@ -334,7 +323,7 @@ export function createGrpcWebTransport(
             if (trailerReceived) {
               throw "extra message";
             }
-            yield parse(data);
+            yield codec.parse(data);
           }
         } finally {
           close();
@@ -342,16 +331,6 @@ export function createGrpcWebTransport(
         if (!foundStatus && !trailerReceived) {
           throw "missing trailer";
         }
-      }
-
-      async function createRequestBody(
-        input: AsyncIterable<I>
-      ): Promise<Uint8Array> {
-        const r = await input[Symbol.asyncIterator]().next();
-        if (r.done == true) {
-          throw "missing request message";
-        }
-        return encodeEnvelope(0, serialize(r.value));
       }
 
       return await runStreamingCall<I, O>({
@@ -374,7 +353,7 @@ export function createGrpcWebTransport(
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req) => {
-          const body = await createRequestBody(req.message);
+          const body = await codec.encodeRequest(req.message);
           const fRes = await fetch(req.url, {
             ...req.init,
             headers: requestHeadersWithTimeout(req.header, "grpc-timeout", req.signal),

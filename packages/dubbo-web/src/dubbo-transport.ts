@@ -23,7 +23,7 @@ import type {
   PartialMessage,
   ServiceType,
 } from "@bufbuild/protobuf";
-import { Message, MethodIdempotency, MethodKind } from "@bufbuild/protobuf";
+import { Message, MethodIdempotency } from "@bufbuild/protobuf";
 import type {
   Interceptor,
   StreamResponse,
@@ -38,7 +38,6 @@ import {
   type CommonTransportOptions,
   createMethodUrl,
   getJsonOptions,
-  encodeEnvelope,
   readAllBytes,
   requestHeadersWithTimeout,
   runStreamingCall,
@@ -57,6 +56,7 @@ import {
 import { assertFetchApi } from "./assert-fetch-api.js";
 import {
   iterateFetchBody,
+  createServerStreamingCodec,
   openFetchEnvelopeReader,
   validateFetchResponse,
 } from "./fetch-body.js";
@@ -301,19 +301,7 @@ export function createDubboTransport(
       input: AsyncIterable<I>,
       serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
-      if (method.kind !== MethodKind.ServerStreaming) {
-        throw new DubboError(
-          "the browser transport supports only unary and server-streaming RPCs",
-          Code.Unimplemented
-        );
-      }
-      const { serialize, parse } = createClientMethodSerializers(
-        method,
-        useBinaryFormat,
-        options.jsonOptions,
-        options.binaryOptions,
-        limits
-      );
+      const codec = createServerStreamingCodec(method, useBinaryFormat, options, limits);
 
       async function* parseResponseBody(
         { reader, close }: ReturnType<typeof openFetchEnvelopeReader>,
@@ -342,7 +330,7 @@ export function createDubboTransport(
               );
               continue;
             }
-            yield parse(data);
+            yield codec.parse(data);
           }
         } finally {
           close();
@@ -352,15 +340,6 @@ export function createDubboTransport(
         }
       }
 
-      async function createRequestBody(
-        input: AsyncIterable<I>
-      ): Promise<Uint8Array> {
-        const r = await input[Symbol.asyncIterator]().next();
-        if (r.done == true) {
-          throw "missing request message";
-        }
-        return encodeEnvelope(0, serialize(r.value));
-      }
       return await runStreamingCall<I, O>({
         interceptors: options.interceptors,
         timeoutMs,
@@ -387,7 +366,7 @@ export function createDubboTransport(
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req) => {
-          const body = await createRequestBody(req.message);
+          const body = await codec.encodeRequest(req.message);
           const fRes = await fetch(req.url, {
             ...req.init,
             headers: requestHeadersWithTimeout(req.header, "tri-service-timeout", req.signal),
