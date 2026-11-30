@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, delimiter, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { executable } from '../src/helpers/executable.mjs'
 
 const source = fileURLToPath(new URL('.', import.meta.url))
 
@@ -32,7 +33,7 @@ export async function buildJavaFixture(version, runtimeVersion = version) {
   const directory = await mkdtemp(join(cache, 'dubbo-java-fixture-'))
   try {
     execFileSync(
-      'mvn',
+      executable('mvn'),
       [
         '-B',
         '-q',
@@ -52,7 +53,7 @@ export async function buildJavaFixture(version, runtimeVersion = version) {
     await mkdir(generated, { recursive: true })
     await writeFile(join(directory, 'package.json'), '{"type":"module"}')
     execFileSync(
-      'protoc',
+      executable('protoc'),
       [
         '-I',
         'src/main/proto',

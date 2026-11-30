@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash, X509Certificate } from 'node:crypto'
+import { randomBytes, X509Certificate } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -53,6 +53,7 @@ import { createRegistry } from '../../dubbo-node/dist/esm/microservice/registry.
 import { Discovery } from '../../dubbo-node/dist/esm/microservice/discovery.js'
 import { Connections } from '../../dubbo-node/dist/esm/microservice/connections.js'
 import { RouteRules } from '../../dubbo-node/dist/esm/microservice/route-rules.js'
+import { javaInteropDigest } from '../../dubbo-node/dist/esm/microservice/java-interop.js'
 import {
   createMetadata,
   fetchLocalMetadata,
@@ -65,6 +66,7 @@ import {
 import { buildJavaFixture } from './build-fixture.mjs'
 import { createManualMetricReader } from './metric-reader.mjs'
 import { sampleRpcLoad } from './load-baseline.mjs'
+import { executable } from '../src/helpers/executable.mjs'
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
 const fixtureVersion = process.env.DUBBO_JAVA_VERSION ?? '3.3.7'
@@ -3962,7 +3964,7 @@ test('HTTP/1.1 keep-alive requests drain up to the application shutdown deadline
 
 async function createTlsFixture(directory, hostname, withClient = false) {
   const file = (name) => join(directory, name)
-  const openssl = (...args) => execFileSync('openssl', args, { stdio: 'pipe' })
+  const openssl = (...args) => execFileSync(executable('openssl'), args, { stdio: 'pipe' })
   const selfSigned = (name, commonName) =>
     openssl(
       'req',
@@ -4036,8 +4038,7 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
   const port = await freePort()
   const identity = {
     group: name,
-    version: serviceVersion,
-    url: `https://${host.includes(':') ? `[${host}]` : host}:${port}`
+    version: serviceVersion
   }
   let provider
   let app
@@ -4055,7 +4056,8 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
       'provider', zookeeperAddress, name, 'remote', String(port), name,
       file('provider.pem'), file('provider.key')
     )
-    await provider.waitFor('DISCOVERY_READY')
+    const [address, publishedPort] = (await provider.waitFor('DISCOVERY_ENDPOINT')).split(' ')
+    const url = `https://${address.includes(':') ? `[${address}]` : address}:${publishedPort}`
     const sharedTls = { ca, servername: hostname }
     app = createDubbo({
       application: { name: `${name}-consumer` },
@@ -4067,18 +4069,21 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
     const trusted = app.reference(service, {
       application: name, group: identity.group, version: identity.version, check: true
     })
-    const hessian = app.referenceJava(legacy, { ...identity, encoding: 'wrapper', check: true })
+    const hessian = app.referenceJava(legacy, { ...identity, url, encoding: 'wrapper', check: true })
     const json = app.referenceJava(legacy, {
-      ...identity, encoding: 'http-json', httpOptions: { agent: false }, check: true
+      ...identity, url, encoding: 'http-json', httpOptions: { agent: false }, check: true
     })
     await app.start()
     assert.equal((await trusted.unary({ text: 'protobuf' })).text, 'java:protobuf')
     assert.equal(await hessian.describe('hessian', 1), 'hessian:1')
     assert.equal(await json.describe('json', 2), 'json:2')
-    assert.equal(app.connectionStatus().filter(({ httpVersion }) => httpVersion === '2').length, 1)
+    assert.deepEqual(
+      app.connectionStatus().filter(({ httpVersion }) => httpVersion === '2').map((entry) => entry.url),
+      [url]
+    )
 
     const wrongName = app.reference(service, {
-      ...identity, tls: { ca, servername: 'wrong.dubbo-test.local' }
+      ...identity, url, tls: { ca, servername: 'wrong.dubbo-test.local' }
     })
     await assert.rejects(wrongName.unary({ text: 'wrong name' }), hasCause('ERR_TLS_CERT_ALTNAME_INVALID'))
     assert.equal(app.status().ready, true)
@@ -4089,9 +4094,9 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
     assert.equal(failed().length, 0)
 
     const inheritedTls = { servername: hostname }
-    const inherited = app.reference(service, { ...identity, tls: inheritedTls })
+    const inherited = app.reference(service, { ...identity, url, tls: inheritedTls })
     const jsonInherited = app.referenceJava(legacy, {
-      ...identity, encoding: 'http-json', tls: inheritedTls, httpOptions: { agent: false }
+      ...identity, url, encoding: 'http-json', tls: inheritedTls, httpOptions: { agent: false }
     })
     await assert.rejects(inherited.unary({ text: 'no default CA' }), hasCause('UNABLE_TO_VERIFY_LEAF_SIGNATURE'))
     await assert.rejects(jsonInherited.describe('no default CA', 0), hasCause('UNABLE_TO_VERIFY_LEAF_SIGNATURE'))
@@ -4699,16 +4704,19 @@ test('native TLS rotation preserves streams and refreshes credentials on new han
     assert.equal(app.status().ready, true)
 
     const bundlePath = first.file('server.p12')
-    execFileSync('openssl', [
+    const passphrase = randomBytes(24).toString('hex')
+    execFileSync(executable('openssl'), [
       'pkcs12', '-export', '-inkey', first.file('provider.key'), '-in', first.file('server.pem'),
-      '-passout', 'pass:interop-fixture', '-out', bundlePath
-    ])
+      '-passout', 'stdin', '-out', bundlePath
+    ], {
+      input: passphrase + '\n'
+    })
     const pfx = await readFile(bundlePath)
-    assert.throws(() => app.rotateTlsIdentity({ pfx, passphrase: 'wrong' }), {
+    assert.throws(() => app.rotateTlsIdentity({ pfx, passphrase: passphrase + '!' }), {
       code: Code.InvalidArgument
     })
     await expectCertificate(newCert)
-    app.rotateTlsIdentity({ pfx, passphrase: 'interop-fixture' }, 'tri')
+    app.rotateTlsIdentity({ pfx, passphrase }, 'tri')
     await expectCertificate(oldCert)
 
     const expectClientRejection = async (identity) => {
@@ -5626,7 +5634,7 @@ test('RPCs queued for a peer stream reselect before dispatch and leave accepted 
     const executions = Array.from(
       provider.log().matchAll(/^LOAD_EXECUTED (rule-switch|stream-switch|withdrawn|release-before-send)$/gm),
       ([, text]) => text
-    ).sort()
+    ).sort((left, right) => left.localeCompare(right, 'en'))
     assert.deepEqual(executions, ['rule-switch', 'stream-switch', 'withdrawn'])
     assert.ok(events.filter(({ type, code, phase }) => type === 'rpc' && code === 0 && phase === 'complete')
       .every(({ attempts }) => attempts === 1))
@@ -7067,7 +7075,7 @@ test(
         left.getConfig = read
         const content = await read(group, dataId)
         assert.equal(content, jsApps)
-        const md5 = createHash('md5').update(content).digest('hex')
+        const md5 = javaInteropDigest(content).toString('hex')
         const publisher = java(
           'nacos-mapping-cas',
           nacosAddress,
@@ -7110,7 +7118,7 @@ test(
   },
   async () => {
     const app = `dj-revision-${suffix}`
-    const revision = createHash('md5').update(app).digest('hex')
+    const revision = randomBytes(16).toString('hex')
     const registries = await Promise.all(
       [0, 1].map(() => createRegistry(registryConfig(nacosAddress)))
     )
@@ -7123,10 +7131,10 @@ test(
           registries[index].putMetadata(app, revision, content)
         )
       )
-      assert.deepEqual(outcomes.map(({ status }) => status).sort(), [
+      assert.deepEqual(new Set(outcomes.map(({ status }) => status)), new Set([
         'fulfilled',
         'rejected'
-      ])
+      ]))
       const denied = outcomes.find(({ status }) => status === 'rejected')
       assert.match(denied.reason.message, /metadata revision conflict/)
       const content = outcomes[0].status === 'fulfilled' ? first : second
@@ -9844,7 +9852,7 @@ function spawnJava(args, metadataAddress) {
     args[1] = address.toString()
   }
   const child = spawn(
-    'java',
+    executable('java'),
     [
       '-Ddubbo.application.logger=jdk',
       ...(args[0] === 'consumer-tls'

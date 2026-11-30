@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createHash } from 'node:crypto'
 import { MethodKind, ScalarType, proto3 } from '@bufbuild/protobuf'
 import type { Message } from '@bufbuild/protobuf'
 import { createPromiseClient } from '@apachedubbo/dubbo'
@@ -25,6 +24,7 @@ import {
 } from '../java-interface-client.js'
 import { Connection } from './connections.js'
 import type { ConnectionOptions } from './connections.js'
+import { compareJavaStrings, javaInteropDigest } from './java-interop.js'
 
 export const metadataRevisionKey = 'dubbo.metadata.revision'
 export const metadataStorageKey = 'dubbo.metadata.storage-type'
@@ -138,7 +138,7 @@ export function createMetadata(
         ...service,
         params: Object.fromEntries(
           Object.keys(service.params)
-            .sort()
+            .sort(compareJavaStrings)
             .map((name) => [name, service.params[name]])
         )
       }
@@ -150,15 +150,13 @@ export function createMetadata(
   // Java MetadataInfo uses TreeMap order and Java Map.toString for each service's parameters.
   const description = sorted.map(({ key, service }) => {
     const params = Object.keys(service.params)
-      .sort()
+      .sort(compareJavaStrings)
       .map((name) => `${name}=${service.params[name]}`)
     return `${key}${service.port}${service.path}{${params.join(', ')}}`
   })
   let revision = '0'
   if (description.length > 0) {
-    revision = createHash('md5')
-      .update(app + description.join(''))
-      .digest('hex')
+    revision = javaInteropDigest(app + description.join('')).toString('hex')
   }
   return { app, revision, services }
 }

@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { executable } from './src/helpers/executable.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../../', import.meta.url))
@@ -55,7 +56,7 @@ try {
   await mkdir(tarballs)
   const packs = JSON.parse(
     execFileSync(
-      'npm',
+      executable('npm'),
       [
         'pack',
         '--json',
@@ -67,7 +68,8 @@ try {
       { cwd: root, encoding: 'utf8' }
     )
   )
-  assert.deepEqual(packs.map((pack) => pack.name).sort(), names.slice().sort())
+  assert.equal(packs.length, names.length)
+  assert.deepEqual(new Set(packs.map((pack) => pack.name)), new Set(names))
   for (const pack of packs) {
     assert.ok(
       pack.files.every(({ path }) => !/\.spec\./.test(path)),
@@ -90,7 +92,7 @@ try {
     })
   )
   execFileSync(
-    'npm',
+    executable('npm'),
     [
       'install',
       '--ignore-scripts',
@@ -129,7 +131,7 @@ try {
     ['apache-dubbo-web', generators[1]]
   ]
   execFileSync(
-    'protoc',
+    executable('protoc'),
     [
       '-I',
       'src/main/proto',

@@ -38,6 +38,7 @@ import type {
 import { fastify } from "fastify";
 import { importExpress } from "./import-express.js";
 import { testRoutes, testRoutesWithIsolation } from "./test-routes.js";
+import { executable } from "./executable.mjs";
 
 const httpLoopbackHost = "127.0.0.1";
 
@@ -998,7 +999,7 @@ function getCertLocalhost(): { key: string; cert: string } {
     const keyFile = path.join(dir, "key.pem");
     const certFile = path.join(dir, "cert.pem");
     try {
-      execFileSync("openssl", [
+      execFileSync(executable("openssl"), [
         "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
         "-days", "1", "-keyout", keyFile, "-out", certFile,

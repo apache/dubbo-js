@@ -25,7 +25,7 @@ type EndpointMatch = (endpoint: ServiceEndpoint) => boolean
 
 interface RuleSet {
   force: boolean
-  conditions?: { when: Predicate; then?: Predicate }[]
+  conditions?: { when: Predicate; providers?: Predicate }[]
   tags?: Map<string, EndpointMatch>
 }
 
@@ -220,7 +220,8 @@ export class RouteRules {
       if (tag) {
         matching.push(
           ...candidates.filter(
-            configured ?? ((endpoint) => providerTag(endpoint) === tag)
+            (endpoint) =>
+              configured ? configured(endpoint) : providerTag(endpoint) === tag
           )
         )
       }
@@ -379,17 +380,19 @@ function parseLabelMatch(value: unknown): Matcher {
   throw new Error(`unsupported tag label matcher ${operator}`)
 }
 
-function parseCondition(value: unknown): { when: Predicate; then?: Predicate } {
+function parseCondition(value: unknown): { when: Predicate; providers?: Predicate } {
   if (typeof value !== 'string' || !value.trim())
     throw new Error('routing condition must be a string')
   const sections = value.split('=>')
   if (sections.length > 2)
     throw new Error('routing condition has multiple arrows')
   const when = sections.length === 2 ? sections[0].trim() : ''
-  const then = sections[sections.length - 1].trim()
+  const providers = sections[sections.length - 1].trim()
   return {
     when: parsePredicate(when),
-    then: then && then !== 'false' ? parsePredicate(then) : undefined
+    providers: providers && providers !== 'false'
+      ? parsePredicate(providers)
+      : undefined
   }
 }
 
@@ -399,8 +402,8 @@ function parsePredicate(expression: string): Predicate {
   const terms = new Map<string, { equals: string[]; excludes: string[] }>()
   for (const term of expression.split('&')) {
     const item =
-      /^\s*(?:(?:consumer|provider)\.)?([^!=\s]+)\s*(!=|=)\s*([^=]+?)\s*$/.exec(
-        term
+      /^(?:(?:consumer|provider)\.)?([^!=\s]+)\s*(!=|=)([^=]+)$/.exec(
+        term.trimStart()
       )
     if (!item) throw new Error(`invalid routing condition ${term}`)
     const [, key, op, patterns] = item
@@ -450,11 +453,11 @@ function applyConditions(
   rules: RuleSet | undefined,
   consumer: ValueOf
 ): readonly ServiceEndpoint[] {
-  for (const { when, then } of rules?.conditions ?? []) {
+  for (const { when, providers } of rules?.conditions ?? []) {
     if (!when(consumer)) continue
-    if (!then) return []
+    if (!providers) return []
     const selected = candidates.filter((endpoint) =>
-      then((key) => getProviderValue(endpoint, key), consumer)
+      providers((key) => getProviderValue(endpoint, key), consumer)
     )
     if (selected.length || rules?.force) candidates = selected
   }

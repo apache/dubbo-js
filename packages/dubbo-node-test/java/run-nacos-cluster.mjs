@@ -33,6 +33,7 @@ import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { executable } from '../src/helpers/executable.mjs'
 
 const run = promisify(execFile)
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -403,7 +404,7 @@ DELETE FROM "roles" WHERE "username" = 'nacos' AND "role" = 'ROLE_ADMIN';
       )
     )
     execFileSync(
-      'docker',
+      executable('docker'),
       [
         'exec',
         '-i',

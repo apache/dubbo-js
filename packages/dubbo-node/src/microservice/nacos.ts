@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createHash } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import * as http from 'node:http'
 import * as https from 'node:https'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -39,6 +39,7 @@ import {
 import { acquireNacosRegistration } from './nacos-registration.js'
 import type { RegistrationClient } from './nacos-registration.js'
 import { NacosPollScheduler, NacosWatches } from './nacos-watches.js'
+import { compareJavaStrings, javaInteropDigest } from './java-interop.js'
 
 interface NacosInstance {
   ip: string
@@ -333,7 +334,7 @@ export class NacosRegistry implements Registry {
   private registrationData(instance: RegistryInstance, revision?: RegistryPublicationRevision) {
     const metadata = Object.fromEntries(
       Object.keys(instance.metadata)
-        .sort()
+        .sort(compareJavaStrings)
         .map((name) => [name, instance.metadata[name]])
     )
     const published = { ...instance, metadata }
@@ -496,7 +497,7 @@ export class NacosRegistry implements Registry {
   async addApplication(service: string, app: string): Promise<void> {
     await this.updateConfig('mapping', service, (content) => {
       const names = applications(content)
-      return names.includes(app) ? undefined : [...names, app].sort().join(',')
+      return names.includes(app) ? undefined : [...names, app].sort(compareJavaStrings).join(',')
     })
   }
 
@@ -509,7 +510,7 @@ export class NacosRegistry implements Registry {
     for (let attempt = 0; attempt <= 12; attempt++) {
       if (attempt > 0) {
         // Nacos reads from a cache that may lag a successful concurrent write.
-        await delay(Math.min(20 * 2 ** (attempt - 1), 200) + Math.random() * 20)
+        await delay(Math.min(20 * 2 ** (attempt - 1), 200) + randomInt(20))
       }
       let existing: string | undefined
       try {
@@ -527,7 +528,7 @@ export class NacosRegistry implements Registry {
       const version =
         existing === undefined
           ? '0'
-          : createHash('md5').update(existing).digest('hex')
+          : javaInteropDigest(existing).toString('hex')
       try {
         await this.publishConfig(group, key, next, version)
         // Confirm the value in the next read before registering the instance.

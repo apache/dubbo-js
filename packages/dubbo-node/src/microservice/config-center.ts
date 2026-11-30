@@ -32,7 +32,7 @@ export interface ConfigCenterOptions {
 function unescapeProperty(text: string): string {
   return text.replace(/\\(u[0-9a-fA-F]{4}|.)/g, (_, escaped: string) => {
     if (escaped.startsWith('u') && escaped.length === 5) {
-      return String.fromCharCode(parseInt(escaped.slice(1), 16))
+      return String.fromCodePoint(Number.parseInt(escaped.slice(1), 16))
     }
     return (
       ({ t: '\t', r: '\r', n: '\n', f: '\f' } as Record<string, string>)[
@@ -51,10 +51,9 @@ export function parseProperties(content = ''): Record<string, string> {
     while (index + 1 < lines.length && /(?:^|[^\\])(?:\\\\)*\\$/.test(line)) {
       line = line.slice(0, -1) + lines[++index].trimStart()
     }
-    const match = /^((?:\\.|[^\\=: \t\f])*)(?:[ \t\f]*[=:]?[ \t\f]*)(.*)$/.exec(
-      line
-    )
-    if (match) result[unescapeProperty(match[1])] = unescapeProperty(match[2])
+    const key = /^(?:\\.|[^\\=: \t\f])*/.exec(line)![0]
+    const value = line.slice(key.length).replace(/^[ \t\f]*(?:[=:][ \t\f]*)?/, '')
+    result[unescapeProperty(key)] = unescapeProperty(value)
   }
   return result
 }

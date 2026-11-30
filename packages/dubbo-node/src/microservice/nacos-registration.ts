@@ -98,7 +98,7 @@ export function acquireNacosRegistration(
 class Registration {
   readonly endpoints = new Set<string>()
   readonly credentials: string
-  readonly ready: Promise<void>
+  private ready?: Promise<void>
   draining?: Promise<void>
   updating?: Promise<void>
 
@@ -116,11 +116,14 @@ class Registration {
   constructor(client: RegistrationClient, private readonly forget: () => void) {
     this.current = payload(client)
     this.credentials = client.credentials
+  }
+
+  private start(client: RegistrationClient): Promise<void> {
     this.pending = {
       owner: client.owner,
       task: this.publish(client, 'register')
     }
-    this.ready = this.pending.task.then(
+    return this.pending.task.then(
       () => {
         this.pending = undefined
         this.confirmed = true
@@ -160,15 +163,16 @@ class Registration {
       this.owners.set(client.owner, owner)
     }
     owner.leases.add(client)
+    const ready = (this.ready ??= this.start(client))
     let releasing: Promise<void> | undefined
     const release = () => (releasing ??= this.release(client))
     return {
       ready: client.revision
-        ? this.ready.then(() => this.update(client, client)).catch(async (error) => {
+        ? ready.then(() => this.update(client, client)).catch(async (error) => {
             await release()
             throw error
           })
-        : this.ready,
+        : ready,
       release,
       update: (next) => this.update(client, next)
     }

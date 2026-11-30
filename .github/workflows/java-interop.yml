@@ -58,8 +58,8 @@ jobs:
         env:
           npm_config_registry: https://registry.npmjs.org
         run: |
-          npm install --global pnpm@8.15.9
-          pnpm install --frozen-lockfile
+          npm install --global --ignore-scripts pnpm@8.15.9
+          pnpm install --frozen-lockfile --ignore-scripts
       - name: Install protoc and build packages
         run: |
           sudo apt-get update -qq
@@ -87,7 +87,7 @@ jobs:
       - name: Prepare Nacos 3.2.4
         run: |
           archive="$RUNNER_TEMP/nacos-server-3.2.4.zip"
-          curl --fail --silent --show-error --location --retry 3 \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 \
             --output "$archive" \
             https://github.com/alibaba/nacos/releases/download/3.2.4/nacos-server-3.2.4.zip
           printf '%s  %s\n' 99cd598207b3680f53f589493358761518c03454cf6365352dce28ec6e9c9f55 "$archive" |

@@ -331,7 +331,7 @@ export function createGrpcWebTransport(
         return encodeEnvelope(0, serialize(r.value));
       }
 
-      return runStreamingCall<I, O>({
+      return await runStreamingCall<I, O>({
         interceptors: options.interceptors,
         signal,
         timeoutMs,

@@ -86,11 +86,11 @@ function samples() {
     },
     {
       name: "signed-double-list",
-      value: [NaN, -0],
+      value: [Number.NaN, -0],
       type: listType,
       bytes: hex("7a 447ff8000000000000 448000000000000000"),
       javaBytes: hex("7a 447ff8000000000000 5b"),
-      javaValue: [NaN, 0],
+      javaValue: [Number.NaN, 0],
     },
     {
       name: "signed-double",

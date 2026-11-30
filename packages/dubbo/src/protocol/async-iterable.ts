@@ -1121,7 +1121,7 @@ function parseLengthHint(
     return [false, 0];
   }
   const n =
-    typeof lengthHint == "string" ? parseInt(lengthHint, 10) : lengthHint;
+    typeof lengthHint == "string" ? Number.parseInt(lengthHint, 10) : lengthHint;
   if (!Number.isSafeInteger(n) || n < 0) {
     return [false, n];
   }

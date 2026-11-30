@@ -435,7 +435,8 @@ function h2Request(
           (stream.rstCode === H2Code.CANCEL ||
             (stream.rstCode === 0 && !stream.readableEnded))
         ) {
-          sentinel.reject(new Http2SessionClosedError());
+          const reason: Error = new Http2SessionClosedError();
+          sentinel.reject(reason);
           return;
         }
         const err = dubboErrorFromH2ResetCode(stream.rstCode);

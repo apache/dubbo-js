@@ -473,7 +473,7 @@ export class Http2SessionManager {
         );
         break;
       case "verifying":
-        state.verified.then((alive) => {
+        void state.verified.then((alive) => {
           if (this.s !== state) return;
           if (alive) {
             this.setState(state.previous);

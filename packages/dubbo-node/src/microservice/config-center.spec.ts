@@ -13,8 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { ApplicationProperties } from './config-center.js'
+import { ApplicationProperties, parseProperties } from './config-center.js'
 import type { ConfigCenter } from './registry.js'
+
+describe('Java properties', () => {
+  it('parses escaped keys and long whitespace separators', () => {
+    const key = String.raw`some\ key\:name`
+    const whitespace = ' '.repeat(65_536)
+    const value = String.raw`\u4e2d\tvalue`
+    const parsed = parseProperties(
+      key + whitespace + '=' + whitespace + value + '\nempty' + whitespace
+    )
+    expect(parsed['some key:name']).toBe('中\tvalue')
+    expect(parsed.empty).toBe('')
+  })
+})
 
 describe('configuration center retry policy', () => {
   it('applies method retry flags in document and prefix order', async () => {

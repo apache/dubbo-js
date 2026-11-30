@@ -26,6 +26,9 @@ on:
   schedule:
     - cron: '0 2 * * *'
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
@@ -52,8 +55,8 @@ jobs:
         env:
           npm_config_registry: https://registry.npmjs.org
         run: |
-          npm install --global pnpm@8.15.9
-          pnpm install --frozen-lockfile
+          npm install --global --ignore-scripts pnpm@8.15.9
+          pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Build Packages
         run: |
@@ -67,6 +70,6 @@ jobs:
           npm run jasmine --workspace=./packages/dubbo-node
 
       - name: Code Coverage
-        uses: codecov/codecov-action@v1
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

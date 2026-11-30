@@ -298,6 +298,12 @@ public final class DiscoveryMain {
         legacy.setVersion(SERVICE_VERSION);
         legacy.setRef(new InteropMain.LegacyProvider());
         bootstrap.protocol(protocol).service(service).service(legacy).start();
+        if (certificate != null) {
+            service.getExportedUrls().stream()
+                    .filter(url -> "tri".equals(url.getProtocol()))
+                    .findFirst()
+                    .ifPresent(url -> System.out.printf("DISCOVERY_ENDPOINT %s %d%n", url.getHost(), url.getPort()));
+        }
         System.out.println("DISCOVERY_READY " + Version.getVersion());
         try {
             bootstrap.await();

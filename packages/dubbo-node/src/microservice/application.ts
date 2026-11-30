@@ -134,6 +134,7 @@ import { RouteRules } from './route-rules.js'
 import type { PendingRouteSelection, RoutingContext } from './route-rules.js'
 import { createTripleSecureServer } from './tls-server.js'
 import type { TlsIdentity } from './tls-server.js'
+import { compareJavaStrings } from './java-interop.js'
 
 export interface ProtocolConfig {
   name?: 'tri'
@@ -600,7 +601,7 @@ export class DubboApplication {
         return {
           identity: publishedIdentity,
           config,
-          methods: Object.keys(service.methods).sort().join(','),
+          methods: Object.keys(service.methods).sort(compareJavaStrings).join(','),
           methodConfigs,
           route: (router) => {
             for (const {
@@ -2096,7 +2097,7 @@ export class DubboApplication {
     for (const publication of publications.values()) {
       // Aliases can share changes only if their complete export plans match.
       const key = JSON.stringify(
-        [...publication.services].map(({ identity }) => serviceKey(identity)).sort()
+        [...publication.services].map(({ identity }) => serviceKey(identity)).sort(compareJavaStrings)
       )
       const publisher = publishers.get(key) ?? publication.publisher
       publishers.set(key, publisher)

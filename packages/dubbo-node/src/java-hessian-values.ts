@@ -24,6 +24,9 @@ const bigDecimal = "java.math.BigDecimal";
 const bigInteger = "java.math.BigInteger";
 const instant = "java.time.Instant";
 const zero = BigInt(0);
+const int32Min = -(2 ** 31);
+const int32Limit = 2 ** 31;
+const uint32Limit = 2 ** 32;
 const minInstantSecond = BigInt("-31557014167219200");
 const maxInstantSecond = BigInt("31556889864403199");
 
@@ -41,9 +44,8 @@ export function encodeJavaValue(type: string | undefined, input: unknown) {
     const words: number[] = [];
     if (signum !== 0) {
       for (let end = hex.length; end > 0; end -= 8) {
-        words.push(
-          Number.parseInt(hex.slice(Math.max(0, end - 8), end), 16) | 0
-        );
+        const word = Number.parseInt(hex.slice(Math.max(0, end - 8), end), 16);
+        words.push(word < int32Limit ? word : word - uint32Limit);
       }
     }
     return typedValue(type, {
@@ -86,7 +88,12 @@ export function decodeJavaValue(type: string | undefined, input: unknown) {
       if (signum === 0) return zero;
       const hex = mag
         .map((word: unknown) => {
-          if (typeof word !== "number" || (word | 0) !== word) {
+          if (
+            typeof word !== "number" ||
+            !Number.isInteger(word) ||
+            word < int32Min ||
+            word >= int32Limit
+          ) {
             throw new TypeError("invalid Java BigInteger magnitude");
           }
           return (word >>> 0).toString(16).padStart(8, "0");

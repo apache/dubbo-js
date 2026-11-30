@@ -56,6 +56,7 @@ import { createManualMetricReader } from "./metric-reader.mjs";
 import { registerHessianCompatibilityTests } from "./hessian-compat.mjs";
 import { registerHessianTypeTests } from "./hessian-types.mjs";
 import { registerHessianWireTests } from "./hessian-wire.mjs";
+import { executable } from "../src/helpers/executable.mjs";
 
 const version = process.env.DUBBO_JAVA_VERSION ?? "3.3.7";
 const directory = fileURLToPath(new URL(".", import.meta.url));
@@ -480,7 +481,7 @@ for (const [scenario, failOnHeader] of [
       let closed;
       function waitForClose() {
         assert.equal(sessionManager.state(), "open");
-        closed = once(firstStream, "close", {
+        return once(firstStream, "close", {
           signal: AbortSignal.timeout(2_000),
         });
       }
@@ -490,7 +491,7 @@ for (const [scenario, failOnHeader] of [
           ...call,
           onHeader: failOnHeader
             ? () => {
-                waitForClose();
+                closed = waitForClose();
                 throw callbackError;
               }
             : undefined,
@@ -503,11 +504,11 @@ for (const [scenario, failOnHeader] of [
             (error) => error === callbackError
           );
         } else {
-          for await (const reply of replies) {
-            assertPayload(reply, "java:first", count);
-            waitForClose();
-            break;
-          }
+          const reply = await replies.next();
+          assert.equal(reply.done, false);
+          assertPayload(reply.value, "java:first", count);
+          closed = waitForClose();
+          await replies.return?.();
         }
         assert.ok(closed, "Java returned a bidi response");
         await closed;
@@ -1301,6 +1302,8 @@ for (const [contentType, timeoutHeader, timeout, waitOnInput] of [
                   } else {
                     await unfinishedWork;
                   }
+                  // This handler deliberately produces an empty response stream.
+                  yield* [];
                 },
                 unary: nodeReply,
               },
@@ -2125,7 +2128,7 @@ test(
     let jsTlsSession;
     try {
       execFileSync(
-        "openssl",
+        executable("openssl"),
         [
           "req",
           "-x509",
@@ -2442,7 +2445,7 @@ function java(mode, port, ...args) {
     ? ["-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE"]
     : [];
   const process = spawn(
-    "java",
+    executable("java"),
     [
       "-Ddubbo.application.logger=jdk",
       ...tlsProperties,

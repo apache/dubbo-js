@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createHash } from 'node:crypto'
+import { randomInt } from 'node:crypto'
 import { parseAdaptiveFeedback } from './adaptive-load.js'
 import type { AdaptiveFeedback } from './adaptive-load.js'
 import type { ServiceEndpoint } from './metadata.js'
+import { compareJavaStrings, javaInteropDigest } from './java-interop.js'
 
 const algorithms = ['random', 'roundrobin', 'leastactive', 'shortestresponse', 'consistenthash', 'adaptive'] as const
 export type LoadBalance = typeof algorithms[number]
@@ -38,6 +39,12 @@ export type LoadBalanceSelector = (context: {
 
 export function isLoadBalance(value: string): value is LoadBalance {
   return (algorithms as readonly string[]).includes(value)
+}
+
+const randomRange = 2 ** 48 - 1
+
+function randomFraction(): number {
+  return randomInt(randomRange) / randomRange
 }
 
 const responseWindowMs = 30_000
@@ -252,8 +259,8 @@ export class LoadBalancer {
     const total = weights.reduce((sum, weight) => sum + weight, 0)
     if (algorithm !== 'roundrobin') {
       if (total <= 0)
-        return endpoints[Math.floor(Math.random() * endpoints.length)]
-      let remaining = Math.random() * total
+        return endpoints[randomInt(endpoints.length)]
+      let remaining = randomFraction() * total
       for (const [index, endpoint] of endpoints.entries()) {
         remaining -= weights[index]
         if (remaining < 0) return endpoint
@@ -287,8 +294,8 @@ export class LoadBalancer {
     timeoutMs: number
   ): ServiceEndpoint {
     // Sample two distinct endpoints before comparing their current load.
-    const first = Math.floor(Math.random() * endpoints.length)
-    const other = Math.floor(Math.random() * (endpoints.length - 1))
+    const first = randomInt(endpoints.length)
+    const other = randomInt(endpoints.length - 1)
     const left = endpoints[first]
     const right = endpoints[other < first ? other : other + 1]
     const a = this.adaptive.get(left.url)
@@ -311,7 +318,7 @@ export class LoadBalancer {
     const scoreB = adaptiveScore(b, weightB, comparable ? loadB : undefined, now, horizon)
     if (scoreA !== scoreB) return scoreA < scoreB ? left : right
     const total = weightA + weightB
-    return Math.random() * (total || 2) < (total ? weightA : 1) ? left : right
+    return randomFraction() * (total || 2) < (total ? weightA : 1) ? left : right
   }
 
   private hash(
@@ -321,7 +328,7 @@ export class LoadBalancer {
     replicas: number
   ): ServiceEndpoint {
     const byUrl = new Map(endpoints.map((endpoint) => [endpoint.url, endpoint]))
-    const urls = [...byUrl.keys()].sort()
+    const urls = [...byUrl.keys()].sort(compareJavaStrings)
     const key = JSON.stringify([replicas, urls])
     let ring = this.rings.get(method)
     if (ring?.key !== key) {
@@ -330,9 +337,7 @@ export class LoadBalancer {
         const address = new URL(url)
         const port = address.port || (address.protocol === 'https:' ? '443' : '80')
         for (let index = 0; index < Math.floor(replicas / 4); index++) {
-          const digest = createHash('md5')
-            .update(`${address.hostname}:${port}${index}`)
-            .digest()
+          const digest = javaInteropDigest(`${address.hostname}:${port}${index}`)
           for (let offset = 0; offset < 16; offset += 4)
             nodes.push({ hash: digest.readUInt32LE(offset), url })
         }
@@ -341,7 +346,7 @@ export class LoadBalancer {
       ring = { key, nodes }
       this.rings.set(method, ring)
     }
-    const hash = createHash('md5').update(value).digest().readUInt32LE()
+    const hash = javaInteropDigest(value).readUInt32LE()
     let left = 0
     let right = ring.nodes.length
     while (left < right) {

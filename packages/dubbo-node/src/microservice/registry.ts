@@ -14,6 +14,7 @@
 // limitations under the License.
 
 import { abortWithReason } from '@apachedubbo/dubbo/protocol'
+import { compareJavaStrings } from './java-interop.js'
 
 export interface RegistryConfig {
   address: string
@@ -239,7 +240,7 @@ export function applications(content?: string): string[] {
         .map((name) => name.trim())
         .filter(Boolean) ?? []
     )
-  ].sort()
+  ].sort(compareJavaStrings)
 }
 
 export function assertPathSegment(segment: string): string {

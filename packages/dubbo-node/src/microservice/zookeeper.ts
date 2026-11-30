@@ -42,6 +42,7 @@ import {
 } from './registry.js'
 import { ZookeeperWatches } from './zookeeper-watches.js'
 import type { PathWatch } from './zookeeper-watches.js'
+import { compareJavaStrings } from './java-interop.js'
 
 type WatchPath = (path: string) => PathWatch | undefined
 
@@ -372,7 +373,7 @@ export class ZookeeperRegistry implements Registry {
         const instanceReads = this.instanceReads
         const children = (
           await this.children(client, path, watchPath, signal)
-        ).sort()
+        ).sort(compareJavaStrings)
         const records = new Array<NodeValue | undefined>(children.length)
         let next = 0
         const readNext = async () => {
@@ -453,7 +454,7 @@ export class ZookeeperRegistry implements Registry {
       const current = await this.read(path)
       const names = applications(current?.data.toString('utf8'))
       if (names.includes(app)) return
-      const value = Buffer.from([...names, app].sort().join(','))
+      const value = Buffer.from([...names, app].sort(compareJavaStrings).join(','))
       try {
         if (current) await this.set(client, path, value, current.stat.version)
         else await this.create(client, path, value, CreateMode.PERSISTENT)

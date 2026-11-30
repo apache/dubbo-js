@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createPrivateKey, X509Certificate } from 'node:crypto'
+import { createPrivateKey, randomInt, X509Certificate } from 'node:crypto'
 import { Socket, createConnection, isIP } from 'node:net'
 import { TLSSocket, connect as connectTls, createSecureContext } from 'node:tls'
 import type { ConnectionOptions as TlsConnectionOptions } from 'node:tls'
@@ -619,7 +619,7 @@ export class Connections {
         this.initialDelay * 2 ** Math.min(count - this.threshold, 30)
       failure.retryAt =
         Date.now() +
-        Math.min(this.maxDelay, Math.round(backoff * (1 + Math.random() * 0.2)))
+        Math.min(this.maxDelay, Math.round(backoff * (1 + randomInt(1000) / 5000)))
     }
     this.failures.set(entry.key, failure)
     if (failure.retryAt && !previous?.retryAt)
@@ -683,7 +683,7 @@ export class Connections {
       if (
         endpoints.some(
           (endpoint) =>
-            this.entries.get(connectionKey(endpoint.url, mode))?.connecting
+            this.entries.get(connectionKey(endpoint.url, mode))?.connecting !== undefined
         )
       )
         continue
@@ -717,7 +717,7 @@ function validateCertificateAuthorities(ca: ClientTlsOptions['ca']): void {
   for (const bundle of Array.isArray(ca) ? ca : [ca]) {
     const certificates = bundle.toString().match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g)
     if (!certificates?.length) throw new Error('expected a PEM certificate authority')
-    for (const certificate of certificates) new X509Certificate(certificate)
+    for (const certificate of certificates) void new X509Certificate(certificate)
   }
 }
 

@@ -106,7 +106,7 @@ export function findTrailerError(
     if (grpcStatus === grpcStatusOk) {
       return undefined;
     }
-    const code = parseInt(grpcStatus, 10);
+    const code = Number.parseInt(grpcStatus, 10);
     if (code in Code) {
       return new DubboError(
         decodeURIComponent(headerOrTrailer.get(headerGrpcMessage) ?? ""),
