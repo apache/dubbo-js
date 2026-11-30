@@ -13,16 +13,23 @@
 // limitations under the License.
 
 import { findTrailerError } from "./trailer-status.js";
+import { headerGrpcStatus } from "./headers.js";
+import { Code } from "../code.js";
+import { DubboError } from "../dubbo-error.js";
 
 /**
  * Validates a trailer for the gRPC and the gRPC-web protocol.
- * Throws a DubboError if the trailer contains an error status.
+ * Throws a DubboError for an error status or when the response has no status.
+ * The optional header must already have been validated for trailers-only.
  *
  * @private Internal code, does not follow semantic versioning.
  */
-export function validateTrailer(trailer: Headers): void {
+export function validateTrailer(trailer: Headers, header?: Headers): void {
   const err = findTrailerError(trailer);
   if (err) {
     throw err;
+  }
+  if (!trailer.has(headerGrpcStatus) && !header?.has(headerGrpcStatus)) {
+    throw new DubboError("missing grpc-status in response", Code.Unknown, trailer);
   }
 }

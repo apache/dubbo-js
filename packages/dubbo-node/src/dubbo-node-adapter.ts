@@ -14,7 +14,10 @@
 
 import { Code, DubboError, createDubboRouter } from "@apachedubbo/dubbo";
 import type { DubboRouter, DubboRouterOptions } from "@apachedubbo/dubbo";
-import type { UniversalHandler } from "@apachedubbo/dubbo/protocol";
+import type {
+  UniversalHandler,
+  UniversalServerRequest,
+} from "@apachedubbo/dubbo/protocol";
 import type { ExpandHandler } from "@apachedubbo/dubbo/protocol-triple";
 import { uResponseNotFound } from "@apachedubbo/dubbo/protocol";
 import {
@@ -74,23 +77,41 @@ export function dubboNodeAdapter(
   const prefix = options.requestPathPrefix ?? "";
   const paths = new Map<string, UniversalHandler & ExpandHandler>();
   for (const uHandler of router.handlers) {
-    paths.set(prefix + uHandler.requestPath + uHandler.serviceVersion + uHandler.serviceGroup, uHandler);
+    paths.set(
+      routeKey(prefix + uHandler.requestPath, uHandler.serviceVersion, uHandler.serviceGroup),
+      uHandler
+    );
   }
   return function nodeRequestHandler(
     req: NodeServerRequest,
     res: NodeServerResponse
   ): void {
     // Strip the query parameter when matching paths.
-    const uHandler = paths.get((req.url?.split("?", 2)[0] ?? "") + (req.headers['tri-service-version'] ?? "") + (req.headers['tri-service-group'] ?? ""));
+    const uHandler = paths.get(routeKey(
+      req.url?.split("?", 2)[0] ?? "",
+      req.headers["tri-service-version"] ?? "",
+      req.headers["tri-service-group"] ?? ""
+    ));
     if (!uHandler) {
       (options.fallback ?? fallback)(req, res);
       return;
     }
-    const uReq = universalRequestFromNodeRequest(req, undefined);
+    let uReq: UniversalServerRequest;
+    try {
+      uReq = universalRequestFromNodeRequest(req, undefined, res);
+    } catch (error) {
+      if (!(error instanceof DubboError) || error.code !== Code.InvalidArgument) {
+        throw error;
+      }
+      res.statusCode = 400;
+      res.end();
+      return;
+    }
     uHandler(uReq)
       .then((uRes) => universalResponseToNodeResponse(uRes, res))
       .catch((reason) => {
-        if (DubboError.from(reason).code == Code.Aborted) {
+        const { code } = DubboError.from(reason);
+        if (code === Code.Aborted || code === Code.DeadlineExceeded) {
           return;
         }
         // eslint-disable-next-line no-console
@@ -100,6 +121,10 @@ export function dubboNodeAdapter(
         );
       });
   };
+}
+
+function routeKey(path: string, version: string | string[], group: string | string[]): string {
+  return JSON.stringify([path, version, group]);
 }
 
 const fallback: NodeHandlerFn = (request, response) => {

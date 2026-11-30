@@ -136,7 +136,8 @@ export function createClientMethodSerializers<
   method: MethodInfo<I, O>,
   useBinaryFormat: boolean,
   jsonOptions?: JsonSerializationOptions,
-  binaryOptions?: BinarySerializationOptions
+  binaryOptions?: BinarySerializationOptions,
+  limits?: { readMaxBytes: number; writeMaxBytes: number }
 ) {
   function normalize(input: PartialMessage<I>): I {
     return input instanceof method.I ? input : new method.I(input);
@@ -147,7 +148,11 @@ export function createClientMethodSerializers<
   const output = useBinaryFormat
     ? createBinarySerialization(method.O, binaryOptions)
     : createJsonSerialization(method.O, jsonOptions);
-  return { normalize, parse: output.parse, serialize: input.serialize };
+  return {
+    normalize,
+    parse: limits ? limitSerialization(output, limits).parse : output.parse,
+    serialize: limits ? limitSerialization(input, limits).serialize : input.serialize,
+  };
 }
 
 /**

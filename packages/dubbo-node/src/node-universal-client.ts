@@ -26,14 +26,19 @@ import {
   dubboErrorFromNodeReason,
   getNodeErrorProps,
   H2Code,
+  Http2RequestUnprocessedError,
+  Http2ResponseStartedError,
+  Http2SessionClosedError,
   unwrapNodeErrorChain,
 } from "./node-error.js";
 import type {
+  ClientRequestDispatch,
   UniversalClientFn,
   UniversalClientRequest,
   UniversalClientResponse,
+  RequestTimeoutHeader,
 } from "@apachedubbo/dubbo/protocol";
-import { getAbortSignalReason } from "@apachedubbo/dubbo/protocol";
+import { abortSignalError, checkCallSignal, prepareRequestTimeout } from "@apachedubbo/dubbo/protocol";
 import { Http2SessionManager } from "./http2-session-manager.js";
 
 /**
@@ -95,13 +100,16 @@ export interface NodeHttp2ClientSessionManager {
   authority: string;
 
   /**
-   * Issue a request.
+   * Issue a request. The signal can prevent opening a stream for a canceled call.
    */
   request(
     method: string,
     path: string,
     headers: http2.OutgoingHttpHeaders,
-    options: Omit<http2.ClientSessionRequestOptions, "signal">
+    options: Omit<http2.ClientSessionRequestOptions, "signal">,
+    signal?: AbortSignal,
+    timeoutHeader?: RequestTimeoutHeader,
+    dispatch?: ClientRequestDispatch
   ): Promise<http2.ClientHttp2Stream>;
 
   /**
@@ -127,6 +135,10 @@ function createNodeHttp1Client(
     req: UniversalClientRequest
   ): Promise<UniversalClientResponse> {
     const sentinel = createSentinel(req.signal);
+    const timeoutHeader = req.timeoutHeader;
+    const timeout = timeoutHeader && prepareRequestTimeout(
+      timeoutHeader, req.signal, req.header.get(timeoutHeader)
+    );
     return new Promise<UniversalClientResponse>((resolve, reject) => {
       sentinel.catch((e) => {
         reject(e);
@@ -155,7 +167,11 @@ function createNodeHttp1Client(
               trailer,
             });
           });
-        }
+        },
+        timeoutHeader && timeout
+          ? (request) => request.setHeader(timeoutHeader, timeout())
+          : undefined,
+        req.dispatch
       );
     });
   };
@@ -186,15 +202,22 @@ function createNodeHttp2Client(
         req.url,
         req.method,
         webHeaderToNodeHeaders(req.header),
-        {},
-        (stream) => {
+        req.signal,
+        req.timeoutHeader,
+        req.dispatch,
+        (stream, closed) => {
           void sinkRequest(req, stream, sentinel);
           stream.on("response", (headers) => {
             const response: UniversalClientResponse = {
               status: headers[":status"] ?? 0,
               header: nodeHeaderToWebHeader(headers),
-              body: h2ResponseIterable(sentinel, stream, sessionManager),
+              body: h2ResponseIterable(sentinel, stream, closed, sessionManager),
               trailer: h2ResponseTrailer(stream),
+              onBodyError(listener) {
+                void sentinel.catch((error: DubboError) => {
+                  if (!req.signal?.aborted) listener(error);
+                });
+              },
             };
             resolve(response);
           });
@@ -210,8 +233,11 @@ function h1Request(
   options:
     | Omit<http.RequestOptions, "signal">
     | Omit<https.RequestOptions, "signal">,
-  onRequest: (request: http.ClientRequest) => void
+  onRequest: (request: http.ClientRequest) => void,
+  prepareHeaders?: (request: http.ClientRequest) => void,
+  dispatch?: ClientRequestDispatch
 ): void {
+  if (sentinel.isRejected()) return;
   let request: http.ClientRequest;
   if (new URL(url).protocol.startsWith("https")) {
     request = https.request(url, options);
@@ -221,24 +247,35 @@ function h1Request(
   sentinel.catch((reason) =>
     request.destroy(dubboErrorFromNodeReason(reason))
   );
-  // Node.js will only send headers with the first request body byte by default.
-  // We force it to send headers right away for consistent behavior between
-  // HTTP/1.1 and HTTP/2.2 clients.
-  request.flushHeaders();
-
   request.on("error", sentinel.reject);
   request.on("socket", function onRequestSocket(socket: net.Socket) {
     function onSocketConnect() {
-      socket.off("connect", onSocketConnect);
+      if (sentinel.isRejected()) return;
+      try {
+        prepareHeaders?.(request);
+        dispatch?.beforeDispatch();
+        // Send headers before reading the body. Waiting for the socket keeps
+        // a call canceled during socket assignment from queuing a write.
+        request.flushHeaders();
+        dispatch?.onDispatch();
+      } catch (error) {
+        sentinel.reject(error);
+        return;
+      }
       onRequest(request);
     }
 
     // If readyState is open, then socket is already open due to keepAlive, so
     // the 'connect' event will never fire so call onRequest explicitly
-    if (socket.readyState === "open") {
-      onRequest(request);
+    if (
+      prepareHeaders && "encrypted" in socket && socket.encrypted &&
+      (socket.connecting || ("secureConnecting" in socket && socket.secureConnecting))
+    ) {
+      socket.once("secureConnect", onSocketConnect);
+    } else if (socket.readyState === "open") {
+      onSocketConnect();
     } else {
-      socket.on("connect", onSocketConnect);
+      socket.once("connect", onSocketConnect);
     }
   });
 }
@@ -253,7 +290,8 @@ function h1ResponseIterable(
     [Symbol.asyncIterator]() {
       return {
         async next(): Promise<IteratorResult<Uint8Array>> {
-          const r = await sentinel.race(inner.next());
+          if (sentinel.isResolved()) return { done: true, value: undefined };
+          const r = await sentinel.waitForRead(inner.next());
           if (r.done === true) {
             nodeHeaderToWebHeader(response.trailers).forEach((value, key) => {
               trailer.set(key, value);
@@ -272,24 +310,75 @@ function h1ResponseIterable(
   };
 }
 
+const http2Sessions = new WeakMap<
+  http2.Http2Session,
+  { lastStreamId: number; requests: Set<Sentinel["reject"]> }
+>();
+
 function h2Request(
   sentinel: Sentinel,
   sm: NodeHttp2ClientSessionManager,
   url: string,
   method: string,
   headers: http2.OutgoingHttpHeaders,
-  options: Omit<http2.ClientSessionRequestOptions, "signal">,
-  onStream: (stream: http2.ClientHttp2Stream) => void
+  signal: AbortSignal | undefined,
+  timeoutHeader: RequestTimeoutHeader | undefined,
+  dispatch: ClientRequestDispatch | undefined,
+  onStream: (stream: http2.ClientHttp2Stream, closed: Promise<void>) => void
 ): void {
+  if (sentinel.isRejected()) return;
   const requestUrl = new URL(url, sm.authority);
   if (requestUrl.origin !== sm.authority) {
     const message = `cannot make a request to ${requestUrl.origin}: the http2 session is connected to ${sm.authority}`;
     sentinel.reject(new DubboError(message, Code.Internal));
     return;
   }
-  sm.request(method, requestUrl.pathname + requestUrl.search, headers, {}).then(
+  const path = requestUrl.pathname + requestUrl.search;
+  sm.request(method, path, headers, {}, signal, timeoutHeader, dispatch).then(
     (stream) => {
-      stream.session?.on("error", sentinel.reject);
+      const session = stream.session;
+      let receivedResponse = false;
+      let state = session && http2Sessions.get(session);
+      if (session) {
+        if (state === undefined) {
+          const requests = new Set<Sentinel["reject"]>();
+          const sessionState = { lastStreamId: Infinity, requests };
+          http2Sessions.set(session, sessionState);
+          session.on("goaway", (_, lastStreamId) => {
+            sessionState.lastStreamId = Math.min(
+              sessionState.lastStreamId, lastStreamId
+            );
+          });
+          session.on("error", (reason) => {
+            const failure = h2ConnectionFailure(reason);
+            for (const reject of requests) reject(failure);
+          });
+          state = sessionState;
+        }
+        const { requests } = state;
+        requests.add(sentinel.reject);
+        stream.once("close", () => requests.delete(sentinel.reject));
+      }
+
+      sentinel.mapError = (reason) => {
+        const error = dubboErrorFromNodeReason(reason);
+        if (signal?.aborted) return error;
+        if (receivedResponse) return new Http2ResponseStartedError(error);
+        if (stream.rstCode === H2Code.REFUSED_STREAM) {
+          const reset = dubboErrorFromH2ResetCode(H2Code.REFUSED_STREAM);
+          return new Http2RequestUnprocessedError(
+            reset?.rawMessage ?? error.rawMessage,
+            error
+          );
+        }
+        if (state && stream.id !== undefined && stream.id > state.lastStreamId) {
+          return new Http2RequestUnprocessedError(
+            "http/2 peer sent GOAWAY before processing the request",
+            error
+          );
+        }
+        return error;
+      };
 
       sentinel
         .catch((reason) => {
@@ -302,20 +391,21 @@ function h2Request(
           // close with code CANCEL.
           // See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#errors
           // See https://www.rfc-editor.org/rfc/rfc7540#section-7
-          const rstCode =
-            reason instanceof DubboError && reason.code == Code.Canceled
-              ? H2Code.CANCEL
-              : H2Code.INTERNAL_ERROR;
+          const canceled =
+            reason instanceof DubboError &&
+            (reason.code === Code.Canceled ||
+              reason.code === Code.DeadlineExceeded);
+          const rstCode = canceled ? H2Code.CANCEL : H2Code.INTERNAL_ERROR;
           return new Promise<void>((resolve) => stream.close(rstCode, resolve));
-        })
-        .finally(() => {
-          stream.session?.off("error", sentinel.reject);
         })
         .catch(() => {
           // We intentionally swallow sentinel rejection - errors must
           // propagate through the request or response iterables.
         });
 
+      stream.once("response", () => {
+        receivedResponse = true;
+      });
       stream.on("error", function h2StreamError(e: unknown) {
         if (
           stream.writableEnded &&
@@ -325,21 +415,61 @@ function h2Request(
         ) {
           return;
         }
-        sentinel.reject(e);
+        if (getNodeErrorProps(e).code === "ERR_HTTP2_STREAM_ERROR") {
+          // Node emits this error before close. Preserve the peer's reset status.
+          const reset = dubboErrorFromH2ResetCode(stream.rstCode);
+          if (reset) {
+            reset.cause = e;
+            sentinel.reject(reset);
+            return;
+          }
+        }
+        sentinel.reject(h2ConnectionFailure(e));
       });
 
       stream.on("close", function h2StreamClose() {
+        // Node can tear down pending streams with CANCEL or NO_ERROR when the session goes away.
+        if (
+          (session?.destroyed ||
+            (session?.closed && session.socket?.destroyed)) &&
+          (stream.rstCode === H2Code.CANCEL ||
+            (stream.rstCode === 0 && !stream.readableEnded))
+        ) {
+          sentinel.reject(new Http2SessionClosedError());
+          return;
+        }
         const err = dubboErrorFromH2ResetCode(stream.rstCode);
         if (err) {
           sentinel.reject(err);
+        } else if (
+          stream.rstCode === http2.constants.NGHTTP2_NO_ERROR &&
+          !receivedResponse
+        ) {
+          sentinel.reject(
+            new DubboError(
+              "http/2 stream closed with NO_ERROR before response headers",
+              Code.Internal
+            )
+          );
         }
       });
-      onStream(stream);
+      if (!sentinel.isRejected()) {
+        const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+        onStream(stream, closed);
+      }
     },
     (reason) => {
       sentinel.reject(reason);
     }
   );
+}
+
+function h2ConnectionFailure(reason: unknown): unknown {
+  // Node can emit the TCP error on the stream before closing the session.
+  const { code } = getNodeErrorProps(reason);
+  return code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE"
+    ? new Http2SessionClosedError(reason)
+    : reason;
 }
 
 function h2ResponseTrailer(response: http2.ClientHttp2Stream): Headers {
@@ -358,6 +488,7 @@ function h2ResponseTrailer(response: http2.ClientHttp2Stream): Headers {
 function h2ResponseIterable(
   sentinel: Sentinel,
   response: http2.ClientHttp2Stream,
+  closed: Promise<void>,
   sm?: NodeHttp2ClientSessionManager
 ): AsyncIterable<Uint8Array> {
   const inner: AsyncIterator<Uint8Array> = response[Symbol.asyncIterator]();
@@ -365,8 +496,12 @@ function h2ResponseIterable(
     [Symbol.asyncIterator]() {
       return {
         async next(): Promise<IteratorResult<Uint8Array>> {
-          const r = await sentinel.race(inner.next());
+          if (sentinel.isResolved()) return { done: true, value: undefined };
+          const r = await sentinel.waitForRead(inner.next());
           if (r.done === true) {
+            // Once the upload finishes, wait for native stream credit before
+            // reporting EOF to a caller that may immediately issue another RPC.
+            if (response.writableFinished) await sentinel.waitForRead(closed);
             sentinel.resolve();
             await sentinel;
           }
@@ -382,61 +517,84 @@ function h2ResponseIterable(
   };
 }
 
-async function sinkRequest(
+function sinkRequest(
   request: UniversalClientRequest,
   nodeRequest: http.ClientRequest | http2.ClientHttp2Stream,
   sentinel: Sentinel
 ) {
+  if (sentinel.isRejected() || sentinel.isResolved()) return;
   if (request.body === undefined) {
-    await new Promise<void>((resolve) => nodeRequest.end(resolve));
+    nodeRequest.end();
     return;
   }
-  const it = request.body[Symbol.asyncIterator]();
-  return new Promise<void>((resolve) => {
-    writeNext();
+  let it: AsyncIterator<Uint8Array>;
+  try {
+    if (request.signal) checkCallSignal(request.signal);
+    it = request.body[Symbol.asyncIterator]();
+  } catch (reason) {
+    sentinel.reject(reason);
+    return;
+  }
+  let finished = false;
 
-    function writeNext() {
-      if (sentinel.isRejected()) {
+  function stop(reason: unknown) {
+    if (finished) return;
+    finished = true;
+    void closeBody(reason).catch(() => undefined);
+  }
+
+  async function closeBody(reason: unknown) {
+    if (it.throw !== undefined) {
+      await it.throw(reason);
+    } else {
+      await it.return?.();
+    }
+  }
+
+  void sentinel
+    .then(() => {
+      if (finished) return;
+      stop(new DubboError("response ended before the request body", Code.Canceled));
+      if (!nodeRequest.writableEnded && !nodeRequest.destroyed) {
+        nodeRequest.end();
+      }
+    }, stop)
+    .catch(sentinel.reject);
+
+  void writeNext();
+  async function writeNext() {
+    if (finished || sentinel.isRejected() || sentinel.isResolved()) return;
+    try {
+      if (request.signal) checkCallSignal(request.signal);
+      const result = await it.next();
+      if (finished || sentinel.isRejected() || sentinel.isResolved()) return;
+      if (request.signal) checkCallSignal(request.signal);
+      if (result.done === true) {
+        finished = true;
+        nodeRequest.end();
         return;
       }
-      it.next().then(
-        (r) => {
-          if (r.done === true) {
-            nodeRequest.end(resolve);
-            return;
-          }
-          nodeRequest.write(r.value, "binary", function (e) {
-            if (e) {
-              if (
-                nodeRequest.writableEnded &&
-                unwrapNodeErrorChain(e)
-                  .map(getNodeErrorProps)
-                  .some((p) => p.code == "ERR_STREAM_WRITE_AFTER_END") &&
-                it.throw !== undefined
-              ) {
-                // If the server responds and closes the connection before the client has written the entire response
-                // body, we get an ERR_STREAM_WRITE_AFTER_END error code from Node.js here.
-                // We do want to notify the iterable of the error condition, but we do not want to reject our sentinel,
-                // because that would also affect the reading side.
-                it.throw(new DubboError("stream closed", Code.Aborted)).catch(
-                  () => {
-                    //
-                  }
-                );
-                return;
-              }
-              sentinel.reject(e);
-            } else {
-              writeNext();
-            }
-          });
-        },
-        (e) => {
-          sentinel.reject(e);
+      nodeRequest.write(result.value, "binary", (error) => {
+        if (!error) {
+          void writeNext();
+          return;
         }
-      );
+        if (
+          nodeRequest.writableEnded &&
+          unwrapNodeErrorChain(error)
+            .map(getNodeErrorProps)
+            .some((p) => p.code === "ERR_STREAM_WRITE_AFTER_END")
+        ) {
+          // The peer may still have a valid response buffered on the read side.
+          stop(new DubboError("stream closed", Code.Aborted));
+          return;
+        }
+        sentinel.reject(error);
+      });
+    } catch (reason) {
+      sentinel.reject(reason);
     }
-  });
+  }
 }
 
 type Sentinel = Promise<void> & {
@@ -453,35 +611,32 @@ type Sentinel = Promise<void> & {
    */
   reject: (reason: DubboError | unknown) => void;
 
+  mapError?: (reason: unknown) => DubboError;
+
   isRejected(): boolean;
 
   /**
-   * Race a promise against the sentinel.
-   *
-   * Returns the outcome of the promise if it resolves or rejects faster than
-   * the sentinel.
-   *
-   * Rejects if the sentinel is faster, even if the sentinel resolved
-   * successfully.
+   * Wait for the native stream read or reject when the call fails.
    */
-  race<T>(promise: PromiseLike<T>): Promise<Awaited<T>>;
+  waitForRead<T>(read: Promise<T>): Promise<T>;
 };
 
 function createSentinel(signal?: AbortSignal): Sentinel {
   let res: (() => void) | undefined;
   let rej: ((reason: DubboError | unknown) => void) | undefined;
   let resolved = false;
-  let rejected = false;
+  let failure: DubboError | undefined;
+  const pendingReads = new Set<(reason: DubboError) => void>();
   const p = new Promise<void>((resolve, reject) => {
     res = resolve;
     rej = reject;
   });
   const c: Pick<
     Sentinel,
-    "resolve" | "isResolved" | "reject" | "isRejected" | "race"
+    "resolve" | "isResolved" | "reject" | "isRejected" | "waitForRead"
   > = {
     resolve(): void {
-      if (!resolved && !rejected) {
+      if (!resolved && !failure) {
         resolved = true;
         res?.();
       }
@@ -490,31 +645,48 @@ function createSentinel(signal?: AbortSignal): Sentinel {
       return resolved;
     },
     reject(reason): void {
-      if (!resolved && !rejected) {
-        rejected = true;
-        rej?.(dubboErrorFromNodeReason(reason));
+      if (!resolved && !failure) {
+        failure = s.mapError?.(reason) ?? dubboErrorFromNodeReason(reason);
+        rej?.(failure);
+        for (const reject of pendingReads) reject(failure);
+        pendingReads.clear();
       }
     },
     isRejected() {
-      return rejected;
+      return failure !== undefined;
     },
-    async race<T>(promise: PromiseLike<T>): Promise<Awaited<T>> {
-      const r = await Promise.race([promise, p]);
-      if (r === undefined && resolved) {
-        throw new DubboError("sentinel completed early", Code.Internal);
+    waitForRead(read) {
+      if (failure) {
+        void read.catch(() => undefined);
+        return Promise.reject(failure);
       }
-      return r as Awaited<T>;
+      if (resolved) return read;
+      return new Promise((resolve, reject) => {
+        // Keep only pending reads. Racing each read against the lifetime
+        // promise retains one reaction per chunk until the response ends.
+        pendingReads.add(reject);
+        void read.then(
+          (value) => {
+            pendingReads.delete(reject);
+            resolve(value);
+          },
+          (reason) => {
+            pendingReads.delete(reject);
+            reject(reason);
+          }
+        );
+      });
     },
   };
-  const s = Object.assign(p, c);
+  const s: Sentinel = Object.assign(p, c);
 
   function onSignalAbort(this: AbortSignal) {
-    c.reject(getAbortSignalReason(this));
+    c.reject(abortSignalError(this));
   }
 
   if (signal) {
     if (signal.aborted) {
-      c.reject(getAbortSignalReason(signal));
+      c.reject(abortSignalError(signal));
     } else {
       signal.addEventListener("abort", onSignalAbort);
     }

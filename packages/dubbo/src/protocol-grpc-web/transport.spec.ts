@@ -65,6 +65,54 @@ describe("gRPC-web transport", function () {
     useBinaryFormat: true,
     writeMaxBytes: 0xffffff,
   };
+  describe("unary response trailers", function () {
+    const message = encodeEnvelope(
+      0,
+      new StringValue({ value: "abc" }).toBinary()
+    );
+    const ok = encodeEnvelope(
+      trailerFlag,
+      trailerSerialize(new Headers({ "grpc-status": "0" }))
+    );
+    for (const [name, envelopes, code] of [
+      ["data after trailers", [ok, message], Code.InvalidArgument],
+      [
+        "trailers without grpc-status",
+        [
+          message,
+          encodeEnvelope(
+            trailerFlag,
+            trailerSerialize(new Headers({ "x-metadata": "test" }))
+          ),
+        ],
+        Code.Unknown,
+      ],
+    ] as const) {
+      it(`should reject ${name}`, async function () {
+        const transport = createTransport({
+          ...defaultOptions,
+          httpClient: async () => ({
+            status: 200,
+            header: new Headers({
+              "content-type": "application/grpc-web+proto",
+            }),
+            body: createAsyncIterable([...envelopes]),
+            trailer: new Headers(),
+          }),
+        });
+        await expectAsync(
+          transport.unary(
+            TestService,
+            TestService.methods.unary,
+            undefined,
+            undefined,
+            undefined,
+            {}
+          )
+        ).toBeRejectedWith(jasmine.objectContaining({ code }));
+      });
+    }
+  });
   describe("against server responding with an error", function () {
     let httpRequestAborted = false;
     let transport: Transport = null as unknown as Transport;

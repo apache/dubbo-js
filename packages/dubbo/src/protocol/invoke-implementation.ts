@@ -18,6 +18,7 @@ import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
 import type { HandlerContext, MethodImplSpec } from "../implementation.js";
 import type { AsyncIterableTransform } from "./async-iterable.js";
+import { iterateWithSignal, runWithSignal } from "./signals.js";
 
 /**
  * Invoke a user-provided implementation of a unary RPC. Returns a normalized
@@ -33,7 +34,9 @@ export async function invokeUnaryImplementation<
   context: HandlerContext,
   input: I
 ): Promise<O> {
-  const output = await spec.impl(input, context);
+  const output = await runWithSignal(context.signal, () =>
+    spec.impl(input, context)
+  );
   return normalizeOutput(spec, output);
 }
 
@@ -51,57 +54,62 @@ export function transformInvokeImplementation<
   spec: MethodImplSpec<I, O>,
   context: HandlerContext
 ): AsyncIterableTransform<I, O> {
+  const { signal } = context;
   switch (spec.kind) {
     case MethodKind.Unary:
-      return async function* unary(input: AsyncIterable<I>) {
-        const inputIt = input[Symbol.asyncIterator]();
-        const input1 = await inputIt.next();
-        if (input1.done === true) {
-          throw new DubboError(
-            "protocol error: missing input message for unary method",
-            Code.InvalidArgument
-          );
-        }
-        yield normalizeOutput(spec, await spec.impl(input1.value, context));
-        const input2 = await inputIt.next();
-        if (input2.done !== true) {
-          throw new DubboError(
-            "protocol error: received extra input message for unary method",
-            Code.InvalidArgument
-          );
-        }
-      };
     case MethodKind.ServerStreaming: {
-      return async function* serverStreaming(input: AsyncIterable<I>) {
-        const inputIt = input[Symbol.asyncIterator]();
-        const input1 = await inputIt.next();
-        if (input1.done === true) {
-          throw new DubboError(
-            "protocol error: missing input message for server-streaming method",
-            Code.InvalidArgument
-          );
-        }
-        for await (const o of spec.impl(input1.value, context)) {
-          yield normalizeOutput(spec, o);
-        }
-        const input2 = await inputIt.next();
-        if (input2.done !== true) {
-          throw new DubboError(
-            "protocol error: received extra input message for server-streaming method",
-            Code.InvalidArgument
-          );
+      return async function* (input: AsyncIterable<I>) {
+        const requests = iterateWithSignal(() => input, signal);
+        const kind =
+          spec.kind === MethodKind.Unary ? "unary" : "server-streaming";
+        try {
+          const first = await requests.next();
+          if (first.done === true) {
+            throw new DubboError(
+              `protocol error: missing input message for ${kind} method`,
+              Code.InvalidArgument
+            );
+          }
+          if (spec.kind === MethodKind.Unary) {
+            yield await invokeUnaryImplementation(spec, context, first.value);
+          } else {
+            const responses = iterateWithSignal(
+              () => spec.impl(first.value, context),
+              signal
+            );
+            for await (const response of responses) {
+              yield normalizeOutput(spec, response);
+            }
+          }
+          if (!(await requests.next()).done) {
+            throw new DubboError(
+              `protocol error: received extra input message for ${kind} method`,
+              Code.InvalidArgument
+            );
+          }
+        } finally {
+          await requests.return();
         }
       };
     }
     case MethodKind.ClientStreaming: {
       return async function* clientStreaming(input: AsyncIterable<I>) {
-        yield normalizeOutput(spec, await spec.impl(input, context));
+        const requests = iterateWithSignal(() => input, signal);
+        const response = await runWithSignal(signal, () =>
+          spec.impl(requests, context)
+        );
+        yield normalizeOutput(spec, response);
       };
     }
     case MethodKind.BiDiStreaming:
       return async function* biDiStreaming(input: AsyncIterable<I>) {
-        for await (const o of spec.impl(input, context)) {
-          yield normalizeOutput(spec, o);
+        const requests = iterateWithSignal(() => input, signal);
+        const responses = iterateWithSignal(
+          () => spec.impl(requests, context),
+          signal
+        );
+        for await (const response of responses) {
+          yield normalizeOutput(spec, response);
         }
       };
   }

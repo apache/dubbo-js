@@ -77,11 +77,12 @@ export function expressDubboMiddleware(
     if (!uHandler) {
       return next();
     }
-    const uReq = universalRequestFromNodeRequest(req, getPreparsedBody(req));
+    const uReq = universalRequestFromNodeRequest(req, getPreparsedBody(req), res);
     uHandler(uReq)
       .then((uRes) => universalResponseToNodeResponse(uRes, res))
       .catch((reason) => {
-        if (DubboError.from(reason).code == Code.Aborted) {
+        const { code } = DubboError.from(reason);
+        if (code === Code.Aborted || code === Code.DeadlineExceeded) {
           return;
         }
         // eslint-disable-next-line no-console

@@ -25,6 +25,13 @@ import type {
 import type { Compression } from "./compression.js";
 import { contentTypeMatcher } from "./content-type-matcher.js";
 import { Headers } from "undici";
+import { ProviderMeterCollector } from "@apachedubbo/dubbo-observable";
+import { Code } from "../code.js";
+import { DubboError } from "../dubbo-error.js";
+import { createDubboRouter } from "../router.js";
+import { createAsyncIterable, readAllBytes } from "./async-iterable.js";
+import { encodeEnvelope } from "./envelope.js";
+import { createUniversalHandlerClient } from "./universal-handler-client.js";
 
 describe("validateUniversalHandlerOptions()", function () {
   it("should set defaults", function () {
@@ -231,4 +238,151 @@ describe("negotiateProtocol()", function () {
       });
     });
   });
+
+  describe("provider outcomes", function () {
+    for (const contentType of [
+      "application/grpc+proto",
+      "application/grpc-web+proto",
+      "application/connect+proto",
+    ]) {
+      it(`records a late ${contentType} error only once the stream ends`, async function () {
+        const succeed = spyOn(
+          ProviderMeterCollector.prototype,
+          "providerRequestSucceed"
+        );
+        const failed = spyOn(
+          ProviderMeterCollector.prototype,
+          "providerRequestFailed"
+        );
+        const duration = spyOn(
+          ProviderMeterCollector.prototype,
+          "providerRequestDuration"
+        );
+        const method = {
+          ...testService.methods.foo,
+          kind: MethodKind.ServerStreaming,
+        } as const;
+        const router = createDubboRouter().rpc(
+          testService,
+          method,
+          async function* () {
+            yield new StringValue({ value: "first" });
+            throw new DubboError(
+              "tenant id and request details",
+              Code.PermissionDenied
+            );
+          },
+          { serviceGroup: "fixtures" }
+        );
+        const client = createUniversalHandlerClient(router.handlers);
+        const response = await client({
+          method: "POST",
+          url: `http://localhost/${testService.typeName}/${method.name}`,
+          header: new Headers({
+            "content-type": contentType,
+            "tri-service-group": "caller-group",
+          }),
+          body: createAsyncIterable([
+            encodeEnvelope(0, new Int32Value({ value: 5 }).toBinary()),
+          ]),
+        });
+        const body = response.body[Symbol.asyncIterator]();
+        expect((await body.next()).done).toBeFalse();
+        expect(succeed).not.toHaveBeenCalled();
+        expect(failed).not.toHaveBeenCalled();
+        expect(duration).not.toHaveBeenCalled();
+        const afterFirst = performance.now();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const waited = performance.now() - afterFirst;
+        while (!(await body.next()).done) {
+          /* Read through the terminal status. */
+        }
+        expect(succeed).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledOnceWith(
+          jasmine.objectContaining({
+            "rpc.status_code": "PERMISSION_DENIED",
+            serviceGroup: "fixtures",
+          })
+        );
+        expect(failed.calls.mostRecent()?.args[0]?.error).toBeUndefined();
+        expect(duration.calls.count()).toBe(1);
+        expect(duration.calls.mostRecent()?.args[0]).toBeGreaterThanOrEqual(
+          waited
+        );
+        if (contentType === "application/grpc+proto") {
+          expect(response.trailer.get("grpc-status")).toBe(
+            String(Code.PermissionDenied)
+          );
+        }
+      });
+    }
+
+    it("records the exact RPC status for unary JSON errors", async function () {
+      const succeed = spyOn(
+        ProviderMeterCollector.prototype,
+        "providerRequestSucceed"
+      );
+      const failed = spyOn(
+        ProviderMeterCollector.prototype,
+        "providerRequestFailed"
+      );
+      const method = testService.methods.foo;
+      const router = createDubboRouter().rpc(testService, method, () => {
+        throw new DubboError("quota exhausted", Code.ResourceExhausted);
+      });
+      const response = await createUniversalHandlerClient(router.handlers)({
+        method: "POST",
+        url: `http://localhost/${testService.typeName}/${method.name}`,
+        header: new Headers({ "content-type": "application/json" }),
+        body: createAsyncIterable([new TextEncoder().encode("5")]),
+      });
+      expect(response.status).toBe(429);
+      await readAllBytes(response.body, 1024);
+      expect(succeed).not.toHaveBeenCalled();
+      expect(failed).toHaveBeenCalledOnceWith(
+        jasmine.objectContaining({
+          "rpc.status_code": "RESOURCE_EXHAUSTED",
+          protocol: "connect",
+        })
+      );
+    });
+
+    it("records cancellation once when the caller leaves its response unread", async function () {
+      const failed = spyOn(
+        ProviderMeterCollector.prototype,
+        "providerRequestFailed"
+      );
+      const method = {
+        ...testService.methods.foo,
+        kind: MethodKind.ServerStreaming,
+      } as const;
+      const router = createDubboRouter().rpc(
+        testService,
+        method,
+        async function* () {
+          yield new StringValue({ value: "first" });
+        }
+      );
+      const abort = new AbortController();
+      const response = await createUniversalHandlerClient(router.handlers)({
+        method: "POST",
+        url: `http://localhost/${testService.typeName}/${method.name}`,
+        header: new Headers({ "content-type": "application/connect+proto" }),
+        body: createAsyncIterable([
+          encodeEnvelope(0, new Int32Value({ value: 5 }).toBinary()),
+        ]),
+        signal: abort.signal,
+      });
+      const body = response.body[Symbol.asyncIterator]();
+      expect((await body.next()).done).toBeFalse();
+      abort.abort();
+      await body.return?.();
+      expect(failed).toHaveBeenCalledOnceWith(
+        jasmine.objectContaining({
+          "rpc.status_code": "CANCELED",
+        })
+      );
+    });
+  });
+
 });

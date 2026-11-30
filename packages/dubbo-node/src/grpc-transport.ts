@@ -126,3 +126,17 @@ type GrpcTransportOptions = NodeTransportOptions &
 export function createGrpcTransport(options: GrpcTransportOptions): Transport {
   return createTransport(validateNodeTransportOptions(options));
 }
+
+export type TripleTransportOptions = Omit<
+  Extract<GrpcTransportOptions, { httpVersion: "2" }>,
+  "httpVersion" | "useBinaryFormat"
+>;
+
+/** Create the HTTP/2 Protobuf transport used by Apache Dubbo Java Triple. */
+export function createTripleTransport(options: TripleTransportOptions): Transport {
+  return createGrpcTransport({
+    ...options,
+    httpVersion: "2",
+    useBinaryFormat: true,
+  });
+}

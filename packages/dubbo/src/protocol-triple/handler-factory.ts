@@ -60,7 +60,10 @@ import {
 } from "./version.js";
 import {
   type Compression,
+  compressedFlag,
   compressionNegotiate,
+  compressWithSignal,
+  decompressWithLimit,
 } from "../protocol/compression.js";
 import {
   type MethodSerializationLookup,
@@ -96,6 +99,11 @@ import {
 } from "../protocol/async-iterable.js";
 import { contentTypeMatcher } from "../protocol/content-type-matcher.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
+import {
+  getSignalDeadline,
+  iterateWithSignal,
+  runWithSignal,
+} from "../protocol/signals.js";
 import type { EnvelopedMessage } from "../protocol/envelope.js";
 import {
   invokeUnaryImplementation,
@@ -188,7 +196,7 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       ...spec,
       requestMethod: req.method,
       protocolName,
-      timeoutMs: timeout.timeoutMs,
+      timeoutMs: timeout.timeoutMs ?? opt.defaultTimeoutMs,
       shutdownSignal: opt.shutdownSignal,
       requestSignal: req.signal,
       requestHeader: req.header,
@@ -205,6 +213,7 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       headerUnaryAcceptEncoding
     );
     let status = uResponseOk.status;
+    let rpcStatus: Code | 0 = 0;
     let body: Uint8Array;
     try {
       if (opt.requireConnectProtocolHeader) {
@@ -222,20 +231,21 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       if (timeout.error) {
         throw timeout.error;
       }
-      let reqBody: Uint8Array | JsonValue;
-      if (isGet) {
-        reqBody = await readUnaryMessageFromQuery(
-          opt.readMaxBytes,
-          compression.request,
-          queryParams
-        );
-      } else {
-        reqBody = await readUnaryMessageFromBody(
-          opt.readMaxBytes,
-          compression.request,
-          req
-        );
-      }
+      const reqBody = await runWithSignal(context.signal, () =>
+        isGet
+          ? readUnaryMessageFromQuery(
+              opt.readMaxBytes,
+              compression.request,
+              queryParams,
+              context.signal
+            )
+          : readUnaryMessageFromBody(
+              opt.readMaxBytes,
+              compression.request,
+              req,
+              context.signal
+            )
+      );
       const input = parseUnaryMessage(
         spec.method,
         type.binary,
@@ -244,6 +254,17 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       );
       const output = await invokeUnaryImplementation(spec, context, input);
       body = serialization.getO(type.binary).serialize(output);
+      if (compression.response && body.byteLength >= opt.compressMinBytes) {
+        body = await compressWithSignal(
+          compression.response,
+          body,
+          context.signal
+        );
+        context.responseHeader.set(
+          headerUnaryEncoding,
+          compression.response.name
+        );
+      }
     } catch (e) {
       let error: DubboError | undefined;
       if (e instanceof DubboError) {
@@ -257,7 +278,8 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
           e
         );
       }
-      status = codeToHttpStatus(error.code);
+      rpcStatus = error.code;
+      status = codeToHttpStatus(rpcStatus);
       context.responseHeader.set(headerContentType, contentTypeUnaryJson);
       error.metadata.forEach((value, key) => {
         context.responseHeader.set(key, value);
@@ -266,19 +288,14 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
     } finally {
       context.abort();
     }
-    if (compression.response && body.byteLength >= opt.compressMinBytes) {
-      body = await compression.response.compress(body);
-      context.responseHeader.set(
-        headerUnaryEncoding,
-        compression.response.name
-      );
-    }
     const header = trailerMux(context.responseHeader, context.responseTrailer);
     header.set(headerUnaryContentLength, body.byteLength.toString(10));
     return {
       status,
       body: createAsyncIterable([body]),
       header,
+      writeDeadline: getSignalDeadline(context.signal),
+      getRpcStatus: () => rpcStatus,
     };
   };
 }
@@ -286,30 +303,38 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
 async function readUnaryMessageFromBody(
   readMaxBytes: number,
   compression: Compression | null,
-  request: UniversalServerRequest
+  request: UniversalServerRequest,
+  signal: AbortSignal
 ): Promise<Uint8Array | JsonValue> {
+  const body = request.body;
   if (
-    typeof request.body == "object" &&
-    request.body !== null &&
-    Symbol.asyncIterator in request.body
+    typeof body == "object" &&
+    body !== null &&
+    Symbol.asyncIterator in body
   ) {
     let reqBytes = await readAllBytes(
-      request.body,
+      iterateWithSignal(() => body, signal),
       readMaxBytes,
       request.header.get(headerUnaryContentLength)
     );
     if (compression) {
-      reqBytes = await compression.decompress(reqBytes, readMaxBytes);
+      reqBytes = await decompressWithLimit(
+        compression,
+        reqBytes,
+        readMaxBytes,
+        signal
+      );
     }
     return reqBytes;
   }
-  return request.body;
+  return body;
 }
 
 async function readUnaryMessageFromQuery(
   readMaxBytes: number,
   compression: Compression | null,
-  queryParams: URLSearchParams
+  queryParams: URLSearchParams,
+  signal: AbortSignal
 ): Promise<Uint8Array> {
   const base64 = queryParams.get(paramBase64);
   const message = queryParams.get(paramMessage) ?? "";
@@ -320,7 +345,12 @@ async function readUnaryMessageFromQuery(
     decoded = new TextEncoder().encode(message);
   }
   if (compression) {
-    decoded = await compression.decompress(decoded, readMaxBytes);
+    decoded = await decompressWithLimit(
+      compression,
+      decoded,
+      readMaxBytes,
+      signal
+    );
   }
   return decoded;
 }
@@ -372,7 +402,7 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
       ...spec,
       requestMethod: req.method,
       protocolName,
-      timeoutMs: timeout.timeoutMs,
+      timeoutMs: timeout.timeoutMs ?? opt.defaultTimeoutMs,
       shutdownSignal: opt.shutdownSignal,
       requestSignal: req.signal,
       requestHeader: req.header,
@@ -394,6 +424,7 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
         compression.response.name
       );
     }
+    let rpcStatus: Code | 0 = 0;
     const outputIt = pipe(
       req.body,
       transformPrepend<Uint8Array>(() => {
@@ -406,8 +437,12 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
         if (timeout.error) throw timeout.error;
         return undefined;
       }),
-      transformSplitEnvelope(opt.readMaxBytes),
-      transformDecompressEnvelope(compression.request, opt.readMaxBytes),
+      transformSplitEnvelope(opt.readMaxBytes, compressedFlag | endStreamFlag),
+      transformDecompressEnvelope(
+        compression.request,
+        opt.readMaxBytes,
+        context.signal
+      ),
       transformParseEnvelope(
         serialization.getI(type.binary),
         endStreamFlag
@@ -416,6 +451,12 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
       ),
       transformInvokeImplementation<I, O>(spec, context),
       transformSerializeEnvelope(serialization.getO(type.binary)),
+      transformCompressEnvelope(
+        compression.response,
+        opt.compressMinBytes,
+        context.signal
+      ),
+      // Emit the end-stream response even if the compressor failed or timed out.
       transformCatchFinally<EnvelopedMessage>((e) => {
         context.abort();
         const end: EndStreamResponse = {
@@ -432,12 +473,12 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
             e
           );
         }
+        rpcStatus = end.error?.code ?? 0;
         return {
           flags: endStreamFlag,
           data: endStreamSerialization.serialize(end),
         };
       }),
-      transformCompressEnvelope(compression.response, opt.compressMinBytes),
       transformJoinEnvelopes()
     );
     return {
@@ -447,6 +488,8 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
       // them to the wire.
       body: await untilFirst(outputIt),
       header: context.responseHeader,
+      writeDeadline: getSignalDeadline(context.signal),
+      getRpcStatus: () => rpcStatus,
     };
   };
 }

@@ -18,7 +18,7 @@
 import { QpsCounter } from "./qps-counter.js";
 
 describe("QpsCounter", function () {
-  let qpsCounter = new QpsCounter();
+  let qpsCounter: QpsCounter;
 
   beforeEach(function () {
     jasmine.clock().install();
@@ -28,7 +28,6 @@ describe("QpsCounter", function () {
 
   afterEach(function () {
     jasmine.clock().uninstall();
-    qpsCounter.stop();
   });
 
   it("should initialize counter correctly", function () {
@@ -45,5 +44,13 @@ describe("QpsCounter", function () {
     jasmine.clock().tick(1000);
 
     expect(qpsCounter.getQps()).toBe(3);
+    qpsCounter.increment();
+    expect(qpsCounter.getQps()).toBe(3);
+
+    jasmine.clock().tick(1000);
+    expect(qpsCounter.getQps()).toBe(1);
+
+    jasmine.clock().tick(1000);
+    expect(qpsCounter.getQps()).toBe(0);
   });
 });

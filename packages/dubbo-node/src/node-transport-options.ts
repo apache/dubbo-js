@@ -44,7 +44,10 @@ export type DeprecatedNodeTransportOptions = {
 /**
  * Options specific to Node.js client transports.
  */
-export type NodeTransportOptions =
+export type NodeTransportOptions = {
+  /** Opt in to OpenTelemetry measurements for completed calls. */
+  observableOptions?: CommonTransportOptions["observableOptions"];
+} & (
   | {
       httpVersion: "1.1";
       /**
@@ -73,7 +76,8 @@ export type NodeTransportOptions =
       nodeOptions?:
         | http2.ClientSessionOptions
         | http2.SecureClientSessionOptions;
-    } & Http2SessionOptions);
+    } & Http2SessionOptions)
+);
 
 /**
  * Asserts that the options are within sane limits, and returns default values
@@ -94,12 +98,7 @@ export function validateNodeTransportOptions(
     } else {
       sessionManager = new Http2SessionManager(
         options.baseUrl,
-        {
-          pingIntervalMs: options.pingIntervalMs,
-          pingIdleConnection: options.pingIdleConnection,
-          pingTimeoutMs: options.pingTimeoutMs,
-          idleConnectionTimeoutMs: options.idleConnectionTimeoutMs,
-        },
+        options,
         options.nodeOptions
       );
     }

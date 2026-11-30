@@ -15,7 +15,10 @@
  * limitations under the License.
  */
 
-import { NodeSDK } from "@opentelemetry/sdk-node";
+import { metrics } from "@opentelemetry/api";
+import { MeterProvider } from "@opentelemetry/sdk-metrics";
+import type { MetricReader } from "@opentelemetry/sdk-metrics";
+import { core, NodeSDK, resources } from "@opentelemetry/sdk-node";
 import type { NodeSDKConfiguration } from "@opentelemetry/sdk-node";
 
 export type ObservableOptions = {
@@ -35,18 +38,51 @@ export type ObservableOptions = {
  * Observability service management for managing the complete lifecycle of OT services
  */
 export class Observable {
-  private sdk?: NodeSDK;
+  private readonly sdk: NodeSDK;
+  private readonly config: Partial<NodeSDKConfiguration>;
+  private meterProvider?: MeterProvider;
 
   constructor(options?: ObservableOptions) {
-    const config = validateOpenTelemetryOption(options);
-    this.sdk = new NodeSDK(config);
+    this.config = validateOpenTelemetryOption(options);
+    const { metricReader, ...config } = this.config;
+    this.sdk = new NodeSDK(metricReader ? { ...config, views: undefined } : config);
   }
   start(){
-    this.sdk?.start();
+    this.meterProvider = getMetricReaderProvider(this.config);
+    if (this.meterProvider) metrics.setGlobalMeterProvider(this.meterProvider);
+    this.sdk.start();
   }
-  shutdown() {
-    return this.sdk?.shutdown();
+  async shutdown(): Promise<void> {
+    await Promise.all([this.sdk.shutdown(), this.meterProvider?.shutdown()]);
   }
+}
+
+const meterProviders = new WeakMap<MetricReader, MeterProvider>();
+
+/** @private Internal code, does not follow semantic versioning. */
+export function getMetricReaderProvider(
+  configuration?: ObservableOptions["configuration"]
+): MeterProvider | undefined {
+  const reader = configuration?.metricReader;
+  if (!reader || core.getEnvWithoutDefaults().OTEL_SDK_DISABLED) return;
+  const existing = meterProviders.get(reader);
+  if (existing) return existing;
+
+  const config = validateOpenTelemetryOption({ configuration });
+  let resource = config.resource ?? resources.Resource.empty();
+  if (config.autoDetectResources !== false) {
+    resource = resource.merge(resources.detectResourcesSync({
+      detectors: config.resourceDetectors ?? [
+        resources.envDetector, resources.processDetector, resources.hostDetector,
+      ],
+    }));
+  }
+  if (config.serviceName !== undefined) {
+    resource = resource.merge(new resources.Resource({ "service.name": config.serviceName }));
+  }
+  const provider = new MeterProvider({ resource, views: config.views, readers: [reader] });
+  meterProviders.set(reader, provider);
+  return provider;
 }
 
 /**

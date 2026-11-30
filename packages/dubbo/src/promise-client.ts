@@ -27,7 +27,11 @@ import { makeAnyClient } from "./any-client.js";
 import type { CallOptions } from "./call-options.js";
 import { DubboError } from "./dubbo-error.js";
 import { Code } from "./code.js";
-import { createAsyncIterable } from "./protocol/async-iterable.js";
+import {
+  createAsyncIterable,
+  transformNormalizeMessage,
+} from "./protocol/async-iterable.js";
+import { notifyStreamHeader } from "./protocol/run-call.js";
 import type { TripleClientServiceOptions } from './protocol-triple/client-service-options.js';
 
 // prettier-ignore
@@ -36,12 +40,12 @@ import type { TripleClientServiceOptions } from './protocol-triple/client-servic
  * methods. Methods will produce a promise for the response message,
  * or an asynchronous iterable of response messages.
  */
-export type PromiseClient<T extends ServiceType> = {
+export type PromiseClient<T extends ServiceType, Options extends CallOptions = CallOptions> = {
   [P in keyof T["methods"]]:
-    T["methods"][P] extends MethodInfoUnary<infer I, infer O>           ? (request: PartialMessage<I>, options?: CallOptions) => Promise<O>
-  : T["methods"][P] extends MethodInfoServerStreaming<infer I, infer O> ? (request: PartialMessage<I>, options?: CallOptions) => AsyncIterable<O>
-  : T["methods"][P] extends MethodInfoClientStreaming<infer I, infer O> ? (request: AsyncIterable<PartialMessage<I>>, options?: CallOptions) => Promise<O>
-  : T["methods"][P] extends MethodInfoBiDiStreaming<infer I, infer O>   ? (request: AsyncIterable<PartialMessage<I>>, options?: CallOptions) => AsyncIterable<O>
+    T["methods"][P] extends MethodInfoUnary<infer I, infer O>           ? (request: PartialMessage<I>, options?: Options) => Promise<O>
+  : T["methods"][P] extends MethodInfoServerStreaming<infer I, infer O> ? (request: PartialMessage<I>, options?: Options) => AsyncIterable<O>
+  : T["methods"][P] extends MethodInfoClientStreaming<infer I, infer O> ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => Promise<O>
+  : T["methods"][P] extends MethodInfoBiDiStreaming<infer I, infer O>   ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => AsyncIterable<O>
   : never;
 };
 
@@ -49,7 +53,7 @@ export type PromiseClient<T extends ServiceType> = {
  * Create a PromiseClient for the given service, invoking RPCs through the
  * given transport.
  */
-export function createPromiseClient<T extends ServiceType>(
+export function createPromiseClient<T extends ServiceType, Options extends CallOptions = CallOptions>(
   service: T,
   transport: Transport,
   serviceOptions?: TripleClientServiceOptions
@@ -59,15 +63,15 @@ export function createPromiseClient<T extends ServiceType>(
       case MethodKind.Unary:
         return createUnaryFn(transport, service, method, serviceOptions);
       case MethodKind.ServerStreaming:
-        return createServerStreamingFn(transport, service, method);
+        return createServerStreamingFn(transport, service, method, serviceOptions);
       case MethodKind.ClientStreaming:
-        return createClientStreamingFn(transport, service, method);
+        return createClientStreamingFn(transport, service, method, serviceOptions);
       case MethodKind.BiDiStreaming:
-        return createBiDiStreamingFn(transport, service, method);
+        return createBiDiStreamingFn(transport, service, method, serviceOptions);
       default:
         return null;
     }
-  }) as PromiseClient<T>;
+  }) as PromiseClient<T, Options>;
 }
 
 /**
@@ -92,7 +96,8 @@ function createUnaryFn<I extends Message<I>, O extends Message<O>>(
       options?.timeoutMs,
       options?.headers,
       input,
-      serviceOptions
+      serviceOptions,
+      options
     );
     options?.onHeader?.(response.header);
     options?.onTrailer?.(response.trailer);
@@ -115,7 +120,8 @@ export function createServerStreamingFn<
 >(
   transport: Transport,
   service: ServiceType,
-  method: MethodInfo<I, O>
+  method: MethodInfo<I, O>,
+  serviceOptions?: TripleClientServiceOptions
 ): ServerStreamingFn<I, O> {
   return async function* (input, options): AsyncIterable<O> {
     const inputMessage =
@@ -126,9 +132,11 @@ export function createServerStreamingFn<
       options?.signal,
       options?.timeoutMs,
       options?.headers,
-      createAsyncIterable([inputMessage])
+      createAsyncIterable([inputMessage]),
+      serviceOptions,
+      options
     );
-    options?.onHeader?.(response.header);
+    notifyStreamHeader(response, options);
     yield* response.message;
     options?.onTrailer?.(response.trailer);
   };
@@ -149,26 +157,24 @@ export function createClientStreamingFn<
 >(
   transport: Transport,
   service: ServiceType,
-  method: MethodInfo<I, O>
+  method: MethodInfo<I, O>,
+  serviceOptions?: TripleClientServiceOptions
 ): ClientStreamingFn<I, O> {
   return async function (
     request: AsyncIterable<PartialMessage<I>>,
     options?: CallOptions
   ): Promise<O> {
-    async function* input() {
-      for await (const partial of request) {
-        yield partial instanceof method.I ? partial : new method.I(partial);
-      }
-    }
     const response = await transport.stream<I, O>(
       service,
       method,
       options?.signal,
       options?.timeoutMs,
       options?.headers,
-      input()
+      transformNormalizeMessage(method.I)(request),
+      serviceOptions,
+      options
     );
-    options?.onHeader?.(response.header);
+    notifyStreamHeader(response, options);
     let singleMessage: O | undefined;
     for await (const message of response.message) {
       singleMessage = message;
@@ -199,26 +205,24 @@ export function createBiDiStreamingFn<
 >(
   transport: Transport,
   service: ServiceType,
-  method: MethodInfo<I, O>
+  method: MethodInfo<I, O>,
+  serviceOptions?: TripleClientServiceOptions
 ): BiDiStreamingFn<I, O> {
   return async function* (
     request: AsyncIterable<PartialMessage<I>>,
     options?: CallOptions
   ): AsyncIterable<O> {
-    async function* input() {
-      for await (const partial of request) {
-        yield partial instanceof method.I ? partial : new method.I(partial);
-      }
-    }
     const response = await transport.stream<I, O>(
       service,
       method,
       options?.signal,
       options?.timeoutMs,
       options?.headers,
-      input()
+      transformNormalizeMessage(method.I)(request),
+      serviceOptions,
+      options
     );
-    options?.onHeader?.(response.header);
+    notifyStreamHeader(response, options);
     yield* response.message;
     options?.onTrailer?.(response.trailer);
   };

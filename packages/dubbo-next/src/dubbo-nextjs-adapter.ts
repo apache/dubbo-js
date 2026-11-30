@@ -84,7 +84,7 @@ export function nextJsApiRouter(options: NextJsApiRouterOptions): ApiRoute {
     }
     try {
       const uRes = await uHandler(
-        universalRequestFromNodeRequest(req, req.body as JsonValue | undefined)
+        universalRequestFromNodeRequest(req, req.body as JsonValue | undefined, res)
       );
       await universalResponseToNodeResponse(uRes, res);
     } catch (e) {

@@ -15,6 +15,7 @@
 import type { Message } from "@bufbuild/protobuf";
 import type { MethodImplSpec } from "../implementation.js";
 import { createHandlerContext } from "../implementation.js";
+import { getSignalDeadline } from "../protocol/signals.js";
 import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
 import {
@@ -44,7 +45,7 @@ import {
   transformCatchFinally,
   untilFirst,
 } from "../protocol/async-iterable.js";
-import { compressionNegotiate } from "../protocol/compression.js";
+import { compressedFlag, compressionNegotiate } from "../protocol/compression.js";
 import { contentTypeMatcher } from "../protocol/content-type-matcher.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
 import { transformInvokeImplementation } from "../protocol/invoke-implementation.js";
@@ -118,7 +119,7 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       ...spec,
       requestMethod: req.method,
       protocolName,
-      timeoutMs: timeout.timeoutMs,
+      timeoutMs: timeout.timeoutMs ?? opt.defaultTimeoutMs,
       shutdownSignal: opt.shutdownSignal,
       requestSignal: req.signal,
       requestHeader: req.header,
@@ -147,12 +148,20 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
         if (timeout.error) throw timeout.error;
         return undefined;
       }),
-      transformSplitEnvelope(opt.readMaxBytes),
-      transformDecompressEnvelope(compression.request, opt.readMaxBytes),
+      transformSplitEnvelope(opt.readMaxBytes, compressedFlag),
+      transformDecompressEnvelope(
+        compression.request,
+        opt.readMaxBytes,
+        context.signal
+      ),
       transformParseEnvelope(serialization.getI(type.binary)),
       transformInvokeImplementation<I, O>(spec, context),
       transformSerializeEnvelope(serialization.getO(type.binary)),
-      transformCompressEnvelope(compression.response, opt.compressMinBytes),
+      transformCompressEnvelope(
+        compression.response,
+        opt.compressMinBytes,
+        context.signal
+      ),
       transformJoinEnvelopes(),
       transformCatchFinally<Uint8Array>((e): void => {
         context.abort();
@@ -181,6 +190,9 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       body: await untilFirst(outputIt),
       header: context.responseHeader,
       trailer: context.responseTrailer,
+      writeDeadline: getSignalDeadline(context.signal),
+      getRpcStatus: () =>
+        Number(context.responseTrailer.get(headerGrpcStatus)) as Code | 0,
     };
   };
 }

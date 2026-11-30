@@ -29,8 +29,10 @@ import type {
   UniversalServerResponse,
 } from "../protocol/index.js";
 import {
+  abortWithReason,
   createAsyncIterable,
   createUniversalHandlerClient,
+  getAbortSignalReason,
   encodeEnvelope,
   pipeTo,
   readAllBytes,
@@ -284,7 +286,7 @@ describe("createHandlerFactory()", function () {
           {},
           async (req, ctx) => {
             await new Promise((r) => setTimeout(r, timeoutMs + 50));
-            ctx.signal.throwIfAborted();
+            if (ctx.signal.aborted) throw getAbortSignalReason(ctx.signal);
             return { value: req.value.toString(10) };
           }
         );
@@ -335,7 +337,7 @@ describe("createHandlerFactory()", function () {
           {},
           async function* (req, ctx) {
             await new Promise((r) => setTimeout(r, timeoutMs + 50));
-            ctx.signal.throwIfAborted();
+            if (ctx.signal.aborted) throw getAbortSignalReason(ctx.signal);
             yield { value: req.value.toString(10) };
           }
         );
@@ -388,9 +390,9 @@ describe("createHandlerFactory()", function () {
           fail("expected error");
         } catch (e) {
           expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe(
-            "[invalid_argument] timeout 2000ms must be <= 1000"
-          );
+          const error = DubboError.from(e);
+          expect(error.code).toBe(Code.InvalidArgument);
+          expect(error.rawMessage).toMatch(/^timeout \d+ms must be <= 1000$/);
         }
         expect(implementationCalled)
           .withContext("did not expect implementation to be called")
@@ -408,9 +410,9 @@ describe("createHandlerFactory()", function () {
           shutdownSignal: shutdown.signal,
         },
         async (_req, ctx) => {
-          shutdown.abort(new DubboError("shutting down", Code.Unavailable));
+          abortWithReason(shutdown, new DubboError("shutting down", Code.Unavailable));
           expect(ctx.signal.aborted).toBeTrue();
-          ctx.signal.throwIfAborted();
+          if (ctx.signal.aborted) throw getAbortSignalReason(ctx.signal);
           return Promise.resolve(new StringValue());
         }
       );
@@ -436,16 +438,16 @@ describe("createHandlerFactory()", function () {
   describe("request abort signal", function () {
     describe("with unary RPC", function () {
       it("should trigger handler context signal", async function () {
-        let handlerContextSignal: AbortSignal | undefined;
+        let entered!: (signal: AbortSignal) => void;
+        const started = new Promise<AbortSignal>((resolve) => {
+          entered = resolve;
+        });
         const { handler, service, method } = setupTestHandler(
           testService.methods.unary,
           {},
           async (req, ctx) => {
-            handlerContextSignal = ctx.signal;
-            for (;;) {
-              await new Promise((r) => setTimeout(r, 1));
-              ctx.signal.throwIfAborted();
-            }
+            entered(ctx.signal);
+            return new Promise<never>(() => undefined);
           }
         );
         const ac = new AbortController();
@@ -457,26 +459,27 @@ describe("createHandlerFactory()", function () {
           body: createAsyncIterable([new Uint8Array(0)]),
           signal: ac.signal,
         });
-        ac.abort("test-reason");
+        const handlerContextSignal = await started;
+        abortWithReason(ac, "test-reason");
         await resPromise;
         expect(handlerContextSignal).toBeDefined();
         expect(handlerContextSignal?.aborted).toBeTrue();
-        expect(handlerContextSignal?.reason).toBe("test-reason");
+        expect(handlerContextSignal && getAbortSignalReason(handlerContextSignal)).toBe("test-reason");
       });
     });
     describe("with streaming RPC", function () {
       it("should trigger handler context signal", async function () {
-        let handlerContextSignal: AbortSignal | undefined;
+        let entered!: (signal: AbortSignal) => void;
+        const started = new Promise<AbortSignal>((resolve) => {
+          entered = resolve;
+        });
         const { handler, service, method } = setupTestHandler(
           testService.methods.serverStreaming,
           {},
           // eslint-disable-next-line require-yield
           async function* (req, ctx) {
-            handlerContextSignal = ctx.signal;
-            for (;;) {
-              await new Promise((r) => setTimeout(r, 1));
-              ctx.signal.throwIfAborted();
-            }
+            entered(ctx.signal);
+            await new Promise<never>(() => undefined);
           }
         );
         const ac = new AbortController();
@@ -488,11 +491,12 @@ describe("createHandlerFactory()", function () {
           body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
           signal: ac.signal,
         });
-        ac.abort("test-reason");
+        const handlerContextSignal = await started;
+        abortWithReason(ac, "test-reason");
         await resPromise;
         expect(handlerContextSignal).toBeDefined();
         expect(handlerContextSignal?.aborted).toBeTrue();
-        expect(handlerContextSignal?.reason).toBe("test-reason");
+        expect(handlerContextSignal && getAbortSignalReason(handlerContextSignal)).toBe("test-reason");
       });
     });
   });

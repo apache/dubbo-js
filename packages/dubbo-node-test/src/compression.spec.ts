@@ -40,6 +40,24 @@ describe("compression", () => {
         const equal = payload.every((value, index) => b[index] === value);
         expect(equal).toBeTrue();
       });
+      it("cancels native compression and decompression", async () => {
+        const controller = new AbortController();
+        const encoded = compression.compress(payload, controller.signal);
+        const decoded = compression.decompress(
+          payloadCompressed,
+          payload.byteLength,
+          controller.signal
+        );
+        controller.abort();
+        await Promise.all([
+          expectAsync(encoded).toBeRejectedWith(
+            jasmine.objectContaining({ code: "ABORT_ERR" })
+          ),
+          expectAsync(decoded).toBeRejectedWith(
+            jasmine.objectContaining({ code: "ABORT_ERR" })
+          ),
+        ]);
+      });
       it("should raise resource_exhausted if maxReadBytes exceeded", async () => {
         try {
           await compression.decompress(payloadCompressed, 2);
@@ -68,8 +86,8 @@ describe("compression", () => {
       it("should raise internal error on excessive readMaxBytes", async () => {
         try {
           await compression.decompress(
-            new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
-            Number.MAX_SAFE_INTEGER
+            payloadCompressed,
+            Number.MAX_SAFE_INTEGER + 1
           );
           fail("excepted an error");
         } catch (e) {

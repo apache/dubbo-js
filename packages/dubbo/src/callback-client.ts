@@ -26,6 +26,8 @@ import { Code } from "./code.js";
 import { makeAnyClient } from "./any-client.js";
 import type { CallOptions } from "./call-options.js";
 import { createAsyncIterable } from "./protocol/async-iterable.js";
+import { notifyStreamHeader } from "./protocol/run-call.js";
+import { abortWithReason } from "./protocol/signals.js";
 import type { TripleClientServiceOptions } from './protocol-triple/client-service-options.js';
 
 // prettier-ignore
@@ -69,7 +71,7 @@ export function createCallbackClient<T extends ServiceType>(
       case MethodKind.Unary:
         return createUnaryFn(transport, service, method, serviceOptions);
       case MethodKind.ServerStreaming:
-        return createServerStreamingFn(transport, service, method);
+        return createServerStreamingFn(transport, service, method, serviceOptions);
       default:
         return null;
     }
@@ -137,7 +139,8 @@ type ServerStreamingFn<I extends Message<I>, O extends Message<O>> = (
 function createServerStreamingFn<I extends Message<I>, O extends Message<O>>(
   transport: Transport,
   service: ServiceType,
-  method: MethodInfo<I, O>
+  method: MethodInfo<I, O>,
+  serviceOptions?: TripleClientServiceOptions
 ): ServerStreamingFn<I, O> {
   return function (input, onResponse, onClose, options) {
     const abort = new AbortController();
@@ -151,9 +154,10 @@ function createServerStreamingFn<I extends Message<I>, O extends Message<O>>(
         options.signal,
         options.timeoutMs,
         options.headers,
-        createAsyncIterable([inputMessage])
+        createAsyncIterable([inputMessage]),
+        serviceOptions
       );
-      options.onHeader?.(response.header);
+      notifyStreamHeader(response, options);
       for await (const message of response.message) {
         onResponse(message);
       }
@@ -162,7 +166,10 @@ function createServerStreamingFn<I extends Message<I>, O extends Message<O>>(
     }
     run().catch((reason) => {
       const err = DubboError.from(reason, Code.Internal);
-      if (err.code === Code.Canceled && abort.signal.aborted) {
+      const canceledByUser = err.code === Code.Canceled && abort.signal.aborted;
+      // A user callback can fail while the response is still open.
+      abortWithReason(abort, err);
+      if (canceledByUser) {
         // As documented, discard Canceled errors if canceled by the user,
         // but do invoke the close-callback.
         onClose(undefined);

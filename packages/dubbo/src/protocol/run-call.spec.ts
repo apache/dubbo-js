@@ -26,6 +26,8 @@ import type {
   UnaryResponse,
 } from "../interceptor.js";
 import { createAsyncIterable } from "./async-iterable.js";
+import { Code } from "../code.js";
+import { DubboError } from "../dubbo-error.js";
 
 const TestService = {
   typeName: "TestService",
@@ -125,6 +127,44 @@ describe("runUnaryCall()", function () {
       "[deadline_exceeded] the operation timed out"
     );
   });
+  it("expires while an interceptor is waiting and prevents late dispatch", async function () {
+    const next = jasmine.createSpy("dispatch unary");
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const fallback = setTimeout(release, 200);
+    try {
+      const result = runUnaryCall<Int32Value, StringValue>({
+        req: makeReq(),
+        timeoutMs: 10,
+        next,
+        interceptors: [(invoke) => async (req) => {
+          await waiting;
+          return invoke(req);
+        }],
+      });
+      await expectAsync(result).toBeRejectedWith(
+        jasmine.objectContaining({ code: Code.DeadlineExceeded })
+      );
+      release();
+      await waiting;
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      clearTimeout(fallback);
+      release();
+    }
+  });
+  it("does not dispatch a pre-canceled call and retains the cancellation cause", async function () {
+    const userAbort = new AbortController();
+    const cause = new Error("request no longer needed");
+    userAbort.abort(cause);
+    const next = jasmine.createSpy("dispatch canceled unary");
+    await expectAsync(runUnaryCall<Int32Value, StringValue>({
+      req: makeReq(), signal: userAbort.signal, next,
+    })).toBeRejectedWith(jasmine.objectContaining({
+      code: Code.Canceled, rawMessage: cause.message, cause,
+    }));
+    expect(next).not.toHaveBeenCalled();
+  });
 });
 
 describe("runStreamingCall()", function () {
@@ -154,6 +194,124 @@ describe("runStreamingCall()", function () {
       ]),
       trailer: new Headers(),
     };
+  }
+
+  it("records a late status only once, after response messages", async function () {
+    const onComplete = jasmine.createSpy("completion");
+    const opt = {
+      req: makeReq(),
+      onComplete,
+      async next(req: StreamRequest<Int32Value, StringValue>) {
+        return {
+          ...makeRes(req),
+          message: (async function* () {
+            yield new StringValue({ value: "first" });
+            throw new DubboError("late failure", Code.ResourceExhausted);
+          })(),
+        };
+      },
+    };
+    const res = await runStreamingCall(opt);
+    const body = res.message[Symbol.asyncIterator]();
+    expect((await body.next()).value?.value).toBe("first");
+    expect(onComplete).not.toHaveBeenCalled();
+    await expectAsync(body.next()).toBeRejectedWith(
+      jasmine.objectContaining({ code: Code.ResourceExhausted })
+    );
+    await body.return?.();
+    expect(onComplete).toHaveBeenCalledOnceWith(
+      Code.ResourceExhausted,
+      jasmine.objectContaining({ code: Code.ResourceExhausted })
+    );
+  });
+
+  it("records a deadline even when the caller leaves the response unread", async function () {
+    const onComplete = jasmine.createSpy("completion");
+    let signal: AbortSignal | undefined;
+    const opt = {
+      req: makeReq(),
+      timeoutMs: 30,
+      onComplete,
+      async next(req: StreamRequest<Int32Value, StringValue>) {
+        signal = req.signal;
+        return makeRes(req);
+      },
+    };
+    const res = await runStreamingCall(opt);
+    if (!signal?.aborted) {
+      await new Promise<void>((resolve) =>
+        signal?.addEventListener("abort", () => resolve(), { once: true })
+      );
+    }
+    expect(onComplete).toHaveBeenCalledOnceWith(
+      Code.DeadlineExceeded,
+      jasmine.objectContaining({ code: Code.DeadlineExceeded })
+    );
+    await expectAsync(
+      res.message[Symbol.asyncIterator]().next()
+    ).toBeRejectedWith(jasmine.objectContaining({ code: Code.DeadlineExceeded }));
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("records an explicitly abandoned response as canceled", async function () {
+    const onComplete = jasmine.createSpy("completion");
+    const opt = {
+      req: makeReq(),
+      onComplete,
+      next: async (req: StreamRequest<Int32Value, StringValue>) => makeRes(req),
+    };
+    const res = await runStreamingCall(opt);
+    const body = res.message[Symbol.asyncIterator]();
+    await body.next();
+    await body.return?.();
+    await body.return?.();
+    expect(onComplete).toHaveBeenCalledOnceWith(Code.Canceled, undefined);
+  });
+
+  it("records success once when the caller reads through the terminal response", async function () {
+    const onComplete = jasmine.createSpy("completion");
+    const res = await runStreamingCall({
+      req: makeReq(),
+      onComplete,
+      next: async (req) => makeRes(req),
+    });
+    const body = res.message[Symbol.asyncIterator]();
+    while (!(await body.next()).done) {
+      expect(onComplete).not.toHaveBeenCalled();
+    }
+    await body.return?.();
+    expect(onComplete).toHaveBeenCalledOnceWith(0, undefined);
+  });
+
+  for (const [responses, code] of [
+    [0, Code.Internal],
+    [2, Code.InvalidArgument],
+  ]) {
+    it(`reports a client-streaming protocol error for ${responses} replies`, async function () {
+      const onComplete = jasmine.createSpy("completion");
+      const req = makeReq();
+      const res = await runStreamingCall({
+        req: {
+          ...req,
+          method: { ...req.method, kind: MethodKind.ClientStreaming },
+        },
+        onComplete,
+        next: async (req) => ({
+          ...makeRes(req),
+          message: createAsyncIterable(
+            Array.from({ length: responses }, () => new StringValue())
+          ),
+        }),
+      });
+      const body = res.message[Symbol.asyncIterator]();
+      if (responses > 0) await body.next();
+      await expectAsync(body.next()).toBeRejectedWith(
+        jasmine.objectContaining({ code })
+      );
+      expect(onComplete).toHaveBeenCalledOnceWith(
+        code, jasmine.objectContaining({ code })
+      );
+    });
   }
 
   it("should return the response", async function () {
@@ -187,6 +345,61 @@ describe("runStreamingCall()", function () {
       expect(m).toBeDefined();
     }
     expect(signal?.aborted).toBeTrue();
+  });
+  it("should trigger the signal when the response iterator is returned early", async function () {
+    let signal: AbortSignal | undefined;
+    const res = await runStreamingCall<Int32Value, StringValue>({
+      req: makeReq(),
+      async next(req) {
+        signal = req.signal;
+        return makeRes(req);
+      },
+    });
+    const messages = res.message[Symbol.asyncIterator]();
+    expect((await messages.next()).value).toEqual(new StringValue({ value: "1" }));
+    await messages.return?.();
+    expect(signal?.aborted).toBeTrue();
+  });
+  it("notifies an interceptor-supplied request source while a send is pending", async function () {
+    const controller = new AbortController();
+    const cause = new Error("stop request producer");
+    let reading!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      reading = resolve;
+    });
+    const fail = jasmine.createSpy("fail request source").and.callFake(
+      () => new Promise<IteratorResult<Int32Value>>(() => undefined)
+    );
+    const message = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            reading();
+            return new Promise<IteratorResult<Int32Value>>(() => undefined);
+          },
+          throw: fail,
+        };
+      },
+    };
+    const call = runStreamingCall<Int32Value, StringValue>({
+      req: makeReq(),
+      signal: controller.signal,
+      interceptors: [(next) => (req) =>
+        req.stream ? next({ ...req, message }) : next(req)],
+      async next(req) {
+        await req.message[Symbol.asyncIterator]().next();
+        return makeRes(req);
+      },
+    });
+    const canceled = expectAsync(call).toBeRejectedWith(
+      jasmine.objectContaining({ code: Code.Canceled, cause })
+    );
+    await pending;
+    controller.abort(cause);
+    await canceled;
+    expect(fail).toHaveBeenCalledOnceWith(
+      jasmine.objectContaining({ code: Code.Canceled, cause })
+    );
   });
   it("should raise Code.Canceled on user abort", async function () {
     const userAbort = new AbortController();

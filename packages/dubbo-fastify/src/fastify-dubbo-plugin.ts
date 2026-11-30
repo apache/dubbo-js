@@ -112,7 +112,8 @@ export function fastifyDubboPlugin(
           const uRes = await uHandler(
             universalRequestFromNodeRequest(
               req.raw,
-              req.body as JsonValue | undefined
+              req.body as JsonValue | undefined,
+              reply.raw
             )
           );
           // Fastify maintains response headers on the reply object and only moves them to
@@ -125,7 +126,8 @@ export function fastifyDubboPlugin(
           }
           await universalResponseToNodeResponse(uRes, reply.raw);
         } catch (e) {
-          if (DubboError.from(e).code == Code.Aborted) {
+          const { code } = DubboError.from(e);
+          if (code === Code.Aborted || code === Code.DeadlineExceeded) {
             return;
           }
           // eslint-disable-next-line no-console

@@ -21,6 +21,11 @@ import {
 } from "./headers.js";
 import { contentTypeJson, contentTypeProto } from "./content-type.js";
 import type { Compression } from "../protocol/compression.js";
+import { formatRequestTimeout } from "../protocol/request-timeout.js";
+import {
+  applyTripleServiceHeaders,
+  type TripleClientServiceOptions,
+} from "../protocol-triple/client-service-options.js";
 
 /**
  * Creates headers for a gRPC request.
@@ -41,8 +46,8 @@ export function requestHeader(
   // user-agent string.
   // https://github.com/grpc/grpc/blob/c462bb8d485fc1434ecfae438823ca8d14cf3154/doc/PROTOCOL-HTTP2.md#user-agents
   result.set(headerUserAgent, "@apachedubbo/dubbo-web");
-  if (timeoutMs !== undefined) {
-    result.set(headerTimeout, `${timeoutMs}m`);
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+    result.set(headerTimeout, formatRequestTimeout("grpc-timeout", timeoutMs));
   }
   // The gRPC-HTTP2 specification requires this - it flushes out proxies that
   // don't support HTTP trailers.
@@ -60,9 +65,11 @@ export function requestHeaderWithCompression(
   timeoutMs: number | undefined,
   userProvidedHeaders: HeadersInit | undefined,
   acceptCompression: Compression[],
-  sendCompression: Compression | null
+  sendCompression: Compression | null,
+  serviceOptions?: TripleClientServiceOptions
 ): Headers {
   const result = requestHeader(useBinaryFormat, timeoutMs, userProvidedHeaders);
+  applyTripleServiceHeaders(result, serviceOptions);
   if (sendCompression != null) {
     result.set(headerEncoding, sendCompression.name);
   }

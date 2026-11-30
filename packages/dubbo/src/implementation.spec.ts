@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { createHandlerContext } from "./implementation.js";
+import { abortWithReason, getAbortSignalReason } from "./protocol/signals.js";
 import { Int32Value, MethodKind, StringValue } from "@bufbuild/protobuf";
 
 const TestService = {
@@ -47,31 +48,35 @@ describe("createHandlerContext()", function () {
         timeoutMs: 0,
       });
       expect(ctx.signal.aborted).toBeTrue();
-      expect(String(ctx.signal.reason)).toBe(
+      expect(String(getAbortSignalReason(ctx.signal))).toBe(
         "DubboError: [deadline_exceeded] the operation timed out"
       );
     });
     it("should trigger on request signal", function () {
+      const request = new AbortController();
+      abortWithReason(request, "request-signal");
       const ctx = createHandlerContext({
         ...standardOptions,
-        requestSignal: AbortSignal.abort("request-signal"),
+        requestSignal: request.signal,
       });
       expect(ctx.signal.aborted).toBeTrue();
-      expect(ctx.signal.reason).toBe("request-signal");
+      expect(getAbortSignalReason(ctx.signal)).toBe("request-signal");
     });
     it("should trigger on shutdown signal", function () {
+      const shutdown = new AbortController();
+      abortWithReason(shutdown, "shutdown-signal");
       const ctx = createHandlerContext({
         ...standardOptions,
-        shutdownSignal: AbortSignal.abort("shutdown-signal"),
+        shutdownSignal: shutdown.signal,
       });
       expect(ctx.signal.aborted).toBeTrue();
-      expect(ctx.signal.reason).toBe("shutdown-signal");
+      expect(getAbortSignalReason(ctx.signal)).toBe("shutdown-signal");
     });
     it("should trigger on abort", function () {
       const ctx = createHandlerContext({ ...standardOptions });
       ctx.abort("test-reason");
       expect(ctx.signal.aborted).toBeTrue();
-      expect(ctx.signal.reason).toBe("test-reason");
+      expect(getAbortSignalReason(ctx.signal)).toBe("test-reason");
     });
   });
 

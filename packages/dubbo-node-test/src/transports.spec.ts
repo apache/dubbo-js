@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Code, DubboError } from "@apachedubbo/dubbo";
+import { createServer } from "node:http2";
 import {
   createDubboTransport,
   Http2SessionManager,
@@ -68,24 +68,19 @@ describe("createDubboTransport()", function () {
 
 describe("using a session manager to open a connection before starting an application", function () {
   it("should work", async function () {
-    const sm = new Http2SessionManager("https://demo.connect.build");
-    for (let backoff = 1; ; backoff++) {
-      const state = await sm.connect();
-      if (state == "error") {
-        // For a transient error, we can retry here
-        const reason = sm.error();
-        if (DubboError.from(reason).code !== Code.Unavailable) {
-          throw sm.error();
-        }
-        await new Promise<void>((resolve) =>
-          setTimeout(resolve, backoff * 1000)
-        );
-      } else {
-        // we are connected (either open or idle), break the loop
-        break;
-      }
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("local HTTP/2 fixture is not listening");
     }
-    // here we would enter the application logic, and start calling RPCs
+    const sm = new Http2SessionManager(`http://127.0.0.1:${address.port}`);
+    try {
+      expect(await sm.connect()).toBe("idle");
+    } finally {
+      sm.abort();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

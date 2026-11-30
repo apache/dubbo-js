@@ -10,32 +10,42 @@
   "scripts": {
     "clean": "rm -rf ./dist/cjs/* ./dist/esm/* ./dist/types/*",
     "build": "npm run build:cjs && npm run build:esm+types",
-    "build:cjs": "tsc --project tsconfig.json --module commonjs --outDir ./dist/cjs && echo >./dist/cjs/package.json '{\"type\":\"commonjs\"}'",
+    "build:cjs": "tsc --project tsconfig.json --module commonjs --declaration --outDir ./dist/cjs && echo >./dist/cjs/package.json '{\"type\":\"commonjs\"}'",
     "build:esm+types": "tsc --project tsconfig.json --module ES2015 --verbatimModuleSyntax --outDir ./dist/esm --declaration --declarationDir ./dist/types",
     "jasmine": "jasmine --config=jasmine.json"
   },
   "main": "./dist/cjs/index.js",
+  "browser": {
+    "./dist/cjs/observable.js": "./dist/cjs/observable-browser.js",
+    "./dist/esm/observable.js": "./dist/esm/observable-browser.js"
+  },
   "type": "module",
   "types": "./dist/types/index.d.ts",
   "exports": {
-    "types": "./dist/types/index.d.ts",
-    "import": "./dist/esm/index.js",
-    "require": "./dist/cjs/index.js"
+    "import": {
+      "types": "./dist/types/index.d.ts",
+      "default": "./dist/esm/index.js"
+    },
+    "require": {
+      "types": "./dist/cjs/index.d.ts",
+      "default": "./dist/cjs/index.js"
+    }
   },
   "engines": {
     "node": ">=16.0.0"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.8.0",
-    "@opentelemetry/sdk-metrics": "^1.23.0",
+    "@opentelemetry/sdk-metrics": "1.23.0",
     "@opentelemetry/sdk-node": "^0.50.0",
-    "@opentelemetry/sdk-trace-node": "^1.23.0"
+    "@opentelemetry/sdk-trace-node": "1.23.0"
   },
   "devDependencies": {
     "@types/jasmine": "^4.3.1",
     "jasmine": "^5.0.0"
   },
   "files": [
-    "dist/**"
+    "dist/**",
+    "!dist/**/*.spec.*"
   ]
 }

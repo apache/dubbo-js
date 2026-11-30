@@ -10,24 +10,33 @@
   "scripts": {
     "clean": "rm -rf ./dist/cjs/* ./dist/esm/* ./dist/types/*",
     "build": "npm run build:cjs && npm run build:esm+types",
-    "build:cjs": "tsc --project tsconfig.json --module commonjs --outDir ./dist/cjs && echo >./dist/cjs/package.json '{\"type\":\"commonjs\"}'",
-    "build:esm+types": "tsc --project tsconfig.json --module ES2015 --verbatimModuleSyntax --outDir ./dist/esm --declaration --declarationDir ./dist/types",
+    "build:cjs": "tsc --project tsconfig.json --module commonjs --declaration --outDir ./dist/cjs && echo >./dist/cjs/package.json '{\"type\":\"commonjs\"}'",
+    "build:esm+types": "tsc --project tsconfig.json --module ES2020 --verbatimModuleSyntax --outDir ./dist/esm --declaration --declarationDir ./dist/types",
     "jasmine": "jasmine --config=jasmine.json"
   },
   "main": "./dist/cjs/index.js",
   "type": "module",
   "types": "./dist/types/index.d.ts",
   "exports": {
-    "types": "./dist/types/index.d.ts",
-    "import": "./dist/esm/index.js",
-    "require": "./dist/cjs/index.js"
+    "import": {
+      "types": "./dist/types/index.d.ts",
+      "default": "./dist/esm/index.js"
+    },
+    "require": {
+      "types": "./dist/cjs/index.d.ts",
+      "default": "./dist/cjs/index.js"
+    }
   },
   "engines": {
     "node": ">=16.0.0"
   },
   "dependencies": {
     "@apachedubbo/dubbo": "3.0.0-alpha",
-    "headers-polyfill": "^3.1.2"
+    "headers-polyfill": "^3.1.2",
+    "hessian.js": "2.11.0",
+    "lossless-json": "^4.3.4",
+    "node-zookeeper-client": "1.2.1",
+    "yaml": "^2.9.1"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^1.2.1"
@@ -35,9 +44,11 @@
   "devDependencies": {
     "@apachedubbo/dubbo-observable": "3.0.0-alpha",
     "@types/jasmine": "^4.3.1",
+    "@types/node-zookeeper-client": "1.1.0",
     "jasmine": "^5.0.0"
   },
   "files": [
-    "dist/**"
+    "dist/**",
+    "!dist/**/*.spec.*"
   ]
 }

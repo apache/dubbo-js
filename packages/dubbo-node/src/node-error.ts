@@ -14,6 +14,53 @@
 
 import { Code, DubboError } from "@apachedubbo/dubbo";
 
+export class Http2SessionClosedError extends DubboError {
+  constructor(cause?: unknown) {
+    super(
+      "http/2 session closed before the stream completed",
+      Code.Unavailable,
+      undefined,
+      undefined,
+      cause
+    );
+  }
+}
+
+export class Http2StreamLimitError extends DubboError {
+  constructor() {
+    super("HTTP/2 session has no stream capacity", Code.ResourceExhausted);
+  }
+}
+
+export class Http2RequestUnprocessedError extends DubboError {
+  constructor(message: string, cause: unknown) {
+    super(message, Code.Unavailable, undefined, undefined, cause);
+  }
+}
+
+export class Http2ResponseStartedError extends DubboError {
+  constructor(error: DubboError) {
+    super(error.rawMessage, error.code, error.metadata, undefined, error);
+    this.details = error.details;
+  }
+}
+
+export const connectionSetupErrorCodes: ReadonlySet<string> = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
 /**
  * Similar to DubboError.from(), this function turns any value into
  * a DubboError, but special cases some Node.js specific error codes and
@@ -39,23 +86,14 @@ export function dubboErrorFromNodeReason(reason: unknown): DubboError {
       (p) =>
         p.code == "ERR_STREAM_DESTROYED" ||
         p.code == "ERR_HTTP2_INVALID_STREAM" ||
-        p.code == "ECONNRESET"
+        p.code == "ECONNRESET" ||
+        p.code == "EPIPE"
     )
   ) {
     // A handler whose stream is suddenly destroyed usually means the client
     // hung up. This behavior is triggered by the crosstest "cancel_after_begin".
     code = Code.Aborted;
-  } else if (
-    chain.some(
-      (p) =>
-        p.code == "ENOTFOUND" ||
-        p.code == "EAI_AGAIN" ||
-        p.code == "ECONNREFUSED"
-    )
-  ) {
-    // Calling an unresolvable host should raise a DubboError with
-    // Code.Aborted.
-    // This behavior is covered by the crosstest "unresolvable_host".
+  } else if (chain.some((p) => p.code !== undefined && connectionSetupErrorCodes.has(p.code))) {
     code = Code.Unavailable;
   }
   const ce = DubboError.from(reason, code);

@@ -25,8 +25,10 @@ import type {
 import { DubboError } from "./dubbo-error.js";
 import { Code } from "./code.js";
 import {
+  abortWithReason,
   createDeadlineSignal,
   createLinkedAbortController,
+  getSignalDeadline,
 } from "./protocol/signals.js";
 
 // prettier-ignore
@@ -149,29 +151,26 @@ interface HandlerContextController extends HandlerContext {
 export function createHandlerContext(
   init: HandlerContextInit
 ): HandlerContextController {
-  let timeoutMs: () => undefined | number;
-  if (init.timeoutMs !== undefined) {
-    const date = new Date(Date.now() + init.timeoutMs);
-    timeoutMs = () => date.getTime() - Date.now();
-  } else {
-    timeoutMs = () => undefined;
-  }
   const deadline = createDeadlineSignal(init.timeoutMs);
   const abortController = createLinkedAbortController(
     deadline.signal,
     init.requestSignal,
     init.shutdownSignal
   );
+  const { signal } = abortController;
+  if (signal.aborted) deadline.cleanup();
+  else signal.addEventListener("abort", deadline.cleanup, { once: true });
+  const deadlineAt = getSignalDeadline(signal);
   return {
     ...init,
-    signal: abortController.signal,
-    timeoutMs,
+    signal,
+    timeoutMs: () =>
+      deadlineAt === undefined ? undefined : deadlineAt - performance.now(),
     requestHeader: new Headers(init.requestHeader),
     responseHeader: new Headers(init.responseHeader),
     responseTrailer: new Headers(init.responseTrailer),
     abort(reason?: unknown) {
-      deadline.cleanup();
-      abortController.abort(reason);
+      abortWithReason(abortController, reason);
     },
   };
 }

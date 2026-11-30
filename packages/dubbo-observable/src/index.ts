@@ -16,7 +16,7 @@
  */
 
 export type { ObservableOptions, Observable } from "./observable.js";
-export { createObservable } from "./observable.js";
+export { createObservable, getMetricReaderProvider } from "./observable.js";
 
 export type { MeterCollectorOptions, MetricOptions } from "./meter-collector.js";
 export { MeterCollector, ProviderMeterCollector, ConsumerMeterCollector, ValueType  } from "./meter-collector.js";

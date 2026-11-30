@@ -1,0 +1,101 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Dubbo Java interoperability
+
+on:
+  push:
+    branches: [dubbo3]
+  pull_request:
+    branches: [dubbo3]
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+    inputs:
+      java_runtime_version:
+        description: Java runtime artifact for the strict TLS discovery cases
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  java-interop:
+    name: Dubbo Java ${{ matrix.dubbo }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        dubbo: ['3.3.0', '3.3.7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: packages/dubbo-node-test/java/pom.xml
+      - name: Install locked workspace dependencies
+        env:
+          npm_config_registry: https://registry.npmjs.org
+        run: |
+          npm install --global pnpm@8.15.9
+          pnpm install --frozen-lockfile
+      - name: Install protoc and build packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          npm run build
+          npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-es
+      - name: Verify installed npm packages
+        if: matrix.dubbo == '3.3.7'
+        env:
+          DUBBO_JAVA_VERSION: ${{ matrix.dubbo }}
+          npm_config_registry: https://registry.npmjs.org
+        run: |
+          npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-web
+          npm run test:package --workspace=@apachedubbo/dubbo-node-test
+      - name: Check fragmented RPC messages and HTTP/2 stream retention
+        if: matrix.dubbo == '3.3.7'
+        run: |
+          npm run test:envelope-fragments --workspace=@apachedubbo/dubbo-node-test
+          npm run test:stream-retention --workspace=@apachedubbo/dubbo-node-test
+      - name: Check Web message limits and Fetch cancellation
+        if: matrix.dubbo == '3.3.7'
+        run: |
+          npm run build --workspace=@apachedubbo/dubbo-web-test
+          npm run jasmine --workspace=@apachedubbo/dubbo-web-test -- '--filter=custom fetch'
+      - name: Prepare Nacos 3.2.4
+        run: |
+          archive="$RUNNER_TEMP/nacos-server-3.2.4.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" \
+            https://github.com/alibaba/nacos/releases/download/3.2.4/nacos-server-3.2.4.zip
+          printf '%s  %s\n' 99cd598207b3680f53f589493358761518c03454cf6365352dce28ec6e9c9f55 "$archive" |
+            sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          printf 'DUBBO_NACOS_HOME=%s/nacos\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Run Java protocol and registry interoperability
+        env:
+          DUBBO_JAVA_VERSION: ${{ matrix.dubbo }}
+          DUBBO_JAVA_RUNTIME_VERSION: ${{ matrix.dubbo == '3.3.7' && inputs.java_runtime_version || '' }}
+        run: npm run test:interop:nacos --workspace=@apachedubbo/dubbo-node-test

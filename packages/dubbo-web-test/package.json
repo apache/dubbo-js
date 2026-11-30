@@ -23,7 +23,7 @@
     "@apachedubbo/dubbo-web": "3.0.0-alpha",
     "@apachedubbo/dubbo": "3.0.0-alpha",
     "@types/jasmine": "^4.3.0",
-    "esbuild": "^0.16.12",
+    "esbuild": "^0.25.12",
     "jasmine": "^5.0.0",
     "@bufbuild/protoc-gen-es": "^1.2.1",
     "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha",

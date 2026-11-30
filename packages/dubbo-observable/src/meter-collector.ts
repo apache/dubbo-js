@@ -21,6 +21,7 @@ import type {
   Histogram,
   Meter,
   MeterOptions,
+  MeterProvider,
   MetricOptions,
   ObservableCounter,
   UpDownCounter,
@@ -54,9 +55,8 @@ export class MeterCollector {
 
   /**
    * Meter to collector metrics.
-   * @private
    */
-  private readonly meter: Meter | undefined;
+  protected readonly meter: Meter | undefined;
 
   /**
    * Meter cache
@@ -69,9 +69,8 @@ export class MeterCollector {
    * If no options to provided, default option <code>{name: 'dubbo-js', version: '0.0.1'}</code> is used.
    * @param options
    */
-  constructor(options?: MeterCollectorOptions) {
-    // Get a meter from the global meter provider.
-    this.meter = metrics.getMeter(options?.name || "dubbo-js", options?.version || "0.0.1", options);
+  constructor(options?: MeterCollectorOptions, provider = metrics.getMeterProvider()) {
+    this.meter = provider.getMeter(options?.name || "dubbo-js", options?.version || "0.0.1", options);
     this.meter_cache = {} as MeterCache;
   }
 
@@ -161,6 +160,8 @@ export class ProviderMeterCollector extends MeterCollector {
    */
   private providerRequestFailedTotal: Counter | undefined
 
+  private readonly providerRequestDurationHistogram: Histogram | undefined;
+
   /**
    * The counter of number of requests received by the provider per second counter
    * @private
@@ -191,6 +192,14 @@ export class ProviderMeterCollector extends MeterCollector {
         description: `The total number of unsuccessfully received requests by the provider`,
         valueType: ValueType.INT
       });
+
+    this.providerRequestDurationHistogram = this.meter?.createHistogram(
+      "dubbo_provider_request_duration",
+      {
+        description: "Duration of an incoming RPC through the server response",
+        unit: "ms",
+      }
+    );
 
     this.providerRequestQps = this.getObservableCounter("dubbo_provider_qps_total", {
       description: "The number of requests received by the provider per second",
@@ -233,12 +242,8 @@ export class ProviderMeterCollector extends MeterCollector {
     this.providerRequestFailedTotal?.add(1, attributes);
   }
 
-  /**
-   * Stop collector metrics.
-   */
-  override shutdown() {
-    super.shutdown();
-    this.qpsCounter?.stop();
+  providerRequestDuration(durationMs: number, attributes?: Attributes) {
+    this.providerRequestDurationHistogram?.record(durationMs, attributes);
   }
 }
 
@@ -264,6 +269,8 @@ export class ConsumerMeterCollector extends MeterCollector {
    */
   private consumerRequestFailedTotal: Counter | undefined
 
+  private readonly consumerRequestDurationHistogram: Histogram | undefined;
+
   /**
    * The counter of number of requests received by the consumer per second counter
    * @private
@@ -276,8 +283,8 @@ export class ConsumerMeterCollector extends MeterCollector {
    */
   private qpsCounter: QpsCounter | undefined;
 
-  constructor(options?: MeterCollectorOptions) {
-    super(options)
+  constructor(options?: MeterCollectorOptions, provider?: MeterProvider) {
+    super(options, provider)
     this.consumerRequestTotal = this.getCounter("dubbo_consumer_requests_total", {
       description: `The total number of received requests by the consumer`,
       valueType: ValueType.INT
@@ -294,6 +301,11 @@ export class ConsumerMeterCollector extends MeterCollector {
         description: `The total number of unsuccessfully received requests by the consumer`,
         valueType: ValueType.INT
       });
+
+    this.consumerRequestDurationHistogram = this.meter?.createHistogram(
+      "dubbo_consumer_request_duration",
+      { description: "Duration of an outgoing RPC", unit: "ms" }
+    );
 
     this.consumerRequestQps = this.getObservableCounter("dubbo_consumer_qps_total", {
       description: "The number of requests received by the consumer per second",
@@ -334,12 +346,8 @@ export class ConsumerMeterCollector extends MeterCollector {
     this.consumerRequestFailedTotal?.add(1, attributes);
   }
 
-  /**
-   * Stop collector metrics.
-   */
-  override shutdown() {
-    super.shutdown();
-    this.qpsCounter?.stop();
+  consumerRequestDuration(durationMs: number, attributes?: Attributes) {
+    this.consumerRequestDurationHistogram?.record(durationMs, attributes);
   }
 }
 

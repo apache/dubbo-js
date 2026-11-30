@@ -14,8 +14,16 @@
 
 import * as http2 from "http2";
 import * as http from "http";
-import { DubboError } from "@apachedubbo/dubbo";
-import { createAsyncIterable } from "@apachedubbo/dubbo/protocol";
+import { once } from "node:events";
+import * as net from "node:net";
+import { Code, DubboError } from "@apachedubbo/dubbo";
+import {
+  abortWithReason,
+  createAsyncIterable,
+  createDeadlineSignal,
+} from "@apachedubbo/dubbo/protocol";
+import { Http2SessionManager } from "./http2-session-manager.js";
+import { getNodeErrorProps } from "./node-error.js";
 import { createNodeHttpClient } from "./node-universal-client.js";
 import { useNodeServer } from "./use-node-server-helper.spec.js";
 
@@ -63,6 +71,373 @@ describe("node http/2 client closing with RST_STREAM with code CANCEL", function
 });
 
 describe("universal node http client", function () {
+  describe("HTTP/2 upload deadline", function () {
+    let receivedBytes: number;
+    let finished: () => void;
+    const server = useNodeServer(() =>
+      http2.createServer().on("stream", (stream) => {
+        stream.on("error", () => undefined);
+        stream.on("data", (chunk: Buffer) => { receivedBytes += chunk.length; });
+        stream.once("close", () => finished());
+      })
+    );
+
+    it("does not write a chunk produced after the deadline", async function () {
+      receivedBytes = 0;
+      const peerClosed = new Promise<void>((resolve) => { finished = resolve; });
+      const authority = server.getUrl();
+      const sessionManager = new Http2SessionManager(authority);
+      const client = createNodeHttpClient({
+        httpVersion: "2",
+        sessionProvider: () => sessionManager,
+      });
+      expect(await sessionManager.connect()).toBe("idle");
+      const deadline = createDeadlineSignal(300);
+      let produced = false;
+      try {
+        await expectAsync(client({
+          url: authority,
+          method: "POST",
+          header: new Headers(),
+          signal: deadline.signal,
+          body: {
+            async *[Symbol.asyncIterator]() {
+              const end = performance.now() + 350;
+              while (performance.now() < end) { /* Synchronous encoding work. */ }
+              produced = true;
+              yield new Uint8Array([1]);
+            },
+          },
+        })).toBeRejectedWith(jasmine.objectContaining({ code: Code.DeadlineExceeded }));
+        expect(produced).toBeTrue();
+        await peerClosed;
+        expect(receivedBytes).toBe(0);
+      } finally {
+        deadline.cleanup();
+        sessionManager.abort();
+      }
+    });
+  });
+
+  describe("HTTP/1.1 response while the request body is pending", function () {
+    const server = useNodeServer(() =>
+      http.createServer((request, response) => {
+        request.resume();
+        response.statusCode = 404;
+        response.end("missing service");
+      })
+    );
+
+    it("sends headers and preserves the early response", async function () {
+      const client = createNodeHttpClient({
+        httpVersion: "1.1",
+        nodeOptions: { agent: false },
+      });
+      let finishRead: ((result: IteratorResult<Uint8Array>) => void) | undefined;
+      const done = { done: true, value: undefined } as const;
+      const stop = jasmine.createSpy("release the producer").and.callFake(async () => {
+        finishRead?.(done);
+        return done;
+      });
+      const response = await client({
+        url: server.getUrl(),
+        method: "POST",
+        header: new Headers(),
+        body: {
+          [Symbol.asyncIterator]: () => ({
+            next: () => new Promise((resolve) => { finishRead = resolve; }),
+            return: stop,
+          }),
+        },
+      });
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of response.body) chunks.push(chunk);
+      expect(response.status).toBe(404);
+      expect(Buffer.concat(chunks).toString()).toBe("missing service");
+      expect(stop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("HTTP/2 completion while the request body is pending", function () {
+    for (const outcome of ["response", "deadline"] as const) {
+      describe(outcome, function () {
+        let onStream: (stream: http2.ServerHttp2Stream) => void;
+        const server = useNodeServer(() =>
+          http2.createServer().on("stream", (stream) => {
+            stream.on("error", () => undefined);
+            stream.resume();
+            onStream(stream);
+          })
+        );
+
+        it("stops the producer and releases the stream", async function () {
+          const authority = server.getUrl();
+          const sm = new Http2SessionManager(authority);
+          const client = createNodeHttpClient({
+            httpVersion: "2",
+            sessionProvider: () => sm,
+          });
+          const opened = new Promise<http2.ServerHttp2Stream>((resolve) => {
+            onStream = resolve;
+          });
+          const controller = new AbortController();
+          let finishRead: ((result: IteratorResult<Uint8Array>) => void) | undefined;
+          const stopped = jasmine.createSpy("stop producer");
+          const body: AsyncIterable<Uint8Array> = {
+            [Symbol.asyncIterator]() {
+              return {
+                next: () =>
+                  new Promise((resolve) => {
+                    finishRead = resolve;
+                  }),
+                throw: async (reason) => {
+                  stopped(reason);
+                  finishRead?.({ done: true, value: undefined });
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          };
+          let cleanupClose: (() => void) | undefined;
+          try {
+            const response = client({
+              url: authority,
+              method: "POST",
+              header: new Headers(),
+              body,
+              signal: controller.signal,
+            });
+            const stream = await opened;
+            expect(finishRead).toBeDefined();
+            const closeDeadline = createDeadlineSignal(500);
+            cleanupClose = closeDeadline.cleanup;
+            const closed = once(stream, "close", { signal: closeDeadline.signal });
+            let expectedCode: Code;
+            if (outcome === "response") {
+              stream.respond({ ":status": 200 });
+              const received = await response;
+              const reader = received.body[Symbol.asyncIterator]();
+              const reads = Promise.all([reader.next(), reader.next()]);
+              stream.end();
+              const end = { done: true, value: undefined } as const;
+              expect(await reads).toEqual([end, end]);
+              expectedCode = Code.Canceled;
+            } else {
+              const deadline = new DubboError("test deadline", Code.DeadlineExceeded);
+              abortWithReason(controller, deadline);
+              await expectAsync(response).toBeRejectedWith(deadline);
+              expectedCode = Code.DeadlineExceeded;
+            }
+            await closed;
+            expect(stopped).toHaveBeenCalledOnceWith(
+              jasmine.objectContaining({ code: expectedCode })
+            );
+            expect(stream.rstCode).toBe(
+              outcome === "response"
+                ? http2.constants.NGHTTP2_NO_ERROR
+                : http2.constants.NGHTTP2_CANCEL
+            );
+          } finally {
+            cleanupClose?.();
+            sm.abort();
+            finishRead?.({ done: true, value: undefined });
+          }
+        });
+      });
+    }
+  });
+
+  describe("cancellation while waiting for HTTP/2 SETTINGS", function () {
+    let paths: string[];
+    const server = useNodeServer(() => {
+      paths = [];
+      return http2.createServer().on("stream", (stream, headers) => {
+        paths.push(headers[":path"] ?? "");
+        stream.on("error", () => undefined);
+        stream.respond({ ":status": 200 });
+        stream.end();
+      });
+    });
+
+    it("does not open the canceled stream and keeps the connection available", async function () {
+      const authority = server.getUrl();
+      const sm = new Http2SessionManager(authority);
+      const client = createNodeHttpClient({
+        httpVersion: "2",
+        sessionProvider: () => sm,
+      });
+      try {
+        const controller = new AbortController();
+        const canceled = client({
+          url: authority + "/canceled",
+          method: "POST",
+          header: new Headers(),
+          signal: controller.signal,
+        });
+        expect(sm.state()).toBe("connecting");
+        abortWithReason(controller, new DubboError("test deadline", Code.DeadlineExceeded));
+        const live = client({
+          url: authority + "/live",
+          method: "POST",
+          header: new Headers(),
+        });
+        await expectAsync(canceled).toBeRejectedWith(
+          jasmine.objectContaining({ code: Code.DeadlineExceeded })
+        );
+        const response = await live;
+        expect(response.status).toBe(200);
+        expect(await response.body[Symbol.asyncIterator]().next()).toEqual({
+          done: true,
+          value: undefined,
+        });
+        expect(paths).toEqual(["/live"]);
+      } finally {
+        sm.abort();
+      }
+    });
+  });
+
+  describe("HTTP/2 streams reset before response headers", function () {
+    for (const [reset, expectedCode, reason] of [
+      [http2.constants.NGHTTP2_NO_ERROR, Code.Internal, "NO_ERROR"],
+      [http2.constants.NGHTTP2_REFUSED_STREAM, Code.Unavailable, "REFUSED_STREAM"],
+    ] as const) {
+      describe(reason, function () {
+        const server = useNodeServer(() =>
+          http2.createServer().on("stream", (stream) => {
+            stream.on("error", () => undefined);
+            stream.close(reset);
+          })
+        );
+        it("settles the request with the HTTP/2 status", async function () {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 500);
+          try {
+            await expectAsync(
+              server.getClient()({
+                url: server.getUrl(),
+                method: "POST",
+                header: new Headers(),
+                signal: controller.signal,
+              })
+            ).toBeRejectedWith(
+              jasmine.objectContaining({
+                code: expectedCode,
+                rawMessage: jasmine.stringMatching(reason),
+              })
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+        });
+      });
+    }
+  });
+
+  describe("concurrent streams on one HTTP/2 session", function () {
+    const streamCount = 16;
+    let received: Promise<void>;
+    const server = useNodeServer(() =>
+      http2.createServer().on("stream", (stream) => {
+        stream.on("error", () => undefined);
+        if (++arrivals === streamCount) allReceived();
+      })
+    );
+    let arrivals: number;
+    let allReceived: () => void;
+
+    beforeEach(() => {
+      arrivals = 0;
+      received = new Promise((resolve) => {
+        allReceived = resolve;
+      });
+    });
+
+    function clientOn(session: http2.ClientHttp2Session, authority: string) {
+      return createNodeHttpClient({
+        httpVersion: "2",
+        sessionProvider: () => ({
+          authority,
+          request: async (method, path, headers) =>
+            session.request({ ...headers, ":method": method, ":path": path }),
+          notifyResponseByteRead: () => undefined,
+        }),
+      });
+    }
+
+    for (const disconnectError of [
+      undefined,
+      new Error("test session disconnect"),
+    ]) {
+      const reason = disconnectError ? "with an error" : "without an error";
+      it(`shares the session error listener and settles every request on disconnect ${reason}`, async function () {
+        const authority = server.getUrl();
+        const session = http2.connect(authority);
+        const client = clientOn(session, authority);
+        try {
+          const results = Promise.allSettled(
+            Array.from({ length: streamCount }, () =>
+              client({ url: authority, method: "POST", header: new Headers() })
+            )
+          );
+          await received;
+          expect(session.listenerCount("error")).toBe(1);
+          session.destroy(disconnectError);
+          const failures = (await results).map((result) =>
+            result.status === "rejected"
+              ? DubboError.from(result.reason).code
+              : undefined
+          );
+          if (disconnectError) expect(failures).not.toContain(undefined);
+          else {
+            expect(failures).toEqual(Array(streamCount).fill(Code.Unavailable));
+          }
+        } finally {
+          session.destroy();
+        }
+      });
+    }
+
+    it("reports a lost socket as unavailable for every pending stream", async function () {
+      const backend = new URL(server.getUrl());
+      const sockets = new Set<net.Socket>();
+      const proxy = net.createServer((socket) => {
+        sockets.add(socket);
+        const upstream = net.connect(Number(backend.port), backend.hostname);
+        socket.on("error", () => upstream.destroy());
+        upstream.on("error", () => socket.destroy());
+        socket.once("close", () => {
+          sockets.delete(socket);
+          upstream.destroy();
+        });
+        socket.pipe(upstream).pipe(socket);
+      });
+      proxy.listen(0, "127.0.0.1");
+      await once(proxy, "listening");
+      const address = proxy.address() as net.AddressInfo;
+      const authority = `http://127.0.0.1:${address.port}`;
+      const session = http2.connect(authority);
+      const client = clientOn(session, authority);
+      try {
+        const calls = Array.from({ length: streamCount }, () =>
+          expectAsync(
+            client({ url: authority, method: "POST", header: new Headers() })
+          ).toBeRejectedWith(
+            jasmine.objectContaining({ code: Code.Unavailable })
+          )
+        );
+        await received;
+        expect(sockets.size).toBe(1);
+        for (const socket of sockets) socket.destroy();
+        await Promise.all(calls);
+      } finally {
+        session.destroy();
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      }
+    });
+  });
+
   describe("against an unresolvable host", function () {
     for (const httpVersion of ["2", "1.1"] as const) {
       describe(`over http ${httpVersion}`, function () {
@@ -132,7 +507,9 @@ describe("universal node http client", function () {
           fail("expected error");
         } catch (e) {
           expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe("[aborted] socket hang up");
+          const error = DubboError.from(e);
+          expect(error.code).toBe(Code.Aborted);
+          expect(getNodeErrorProps(error.cause).code).toBe("ECONNRESET");
         }
         expect(serverReceivedRequest).toBeTrue();
       });
@@ -141,35 +518,44 @@ describe("universal node http client", function () {
 
   describe("against a server that closes before the first response byte", function () {
     describe("over http/2", function () {
+      let serverStream: http2.ServerHttp2Stream;
       const server = useNodeServer(() =>
-        http2.createServer((req, res) => {
-          res.writeHead(200);
-          // Calling close in the same tick as writeHead appears to prevent
-          // headers from being sent. The client response promise will reject,
-          // instead of the response body.
-          setTimeout(() => res.stream.close(http2.constants.NGHTTP2_CANCEL), 0);
+        http2.createServer().on("stream", (stream) => {
+          serverStream = stream;
+          stream.respond({ ":status": 200 });
         })
       );
-      it("should reject the response promise with Code.Canceled", async function () {
+      it("reports the peer reset before a response body read", async function () {
         const client = server.getClient();
-        const res = await client({
-          url: server.getUrl(),
-          method: "POST",
-          header: new Headers(),
-        });
+        // Node 16 can finish a half-closed stream with END_STREAM before
+        // sending CANCEL. Keep the upload open so the client receives the reset.
+        let finishUpload: (() => void) | undefined;
+        const upload = new Promise<void>((resolve) => (finishUpload = resolve));
         try {
-          for await (const chunk of res.body) {
-            expect(chunk)
-              .withContext("response body iterable should be empty")
-              .toBeUndefined();
-          }
-          fail("expected error");
-        } catch (e) {
-          expect(e).toBeInstanceOf(DubboError);
-          expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe(
+          const res = await client({
+            url: server.getUrl(),
+            method: "POST",
+            header: new Headers(),
+            body: {
+              async *[Symbol.asyncIterator]() {
+                await upload;
+              },
+            },
+          });
+          expect(res.onBodyError).toBeDefined();
+          const failure = new Promise<DubboError>((resolve) =>
+            res.onBodyError?.(resolve)
+          );
+          serverStream.close(http2.constants.NGHTTP2_CANCEL);
+          const error = await failure;
+          expect(error.message).toBe(
             "[canceled] http/2 stream closed with error code CANCEL (0x8)"
           );
+          await expectAsync(
+            res.body[Symbol.asyncIterator]().next()
+          ).toBeRejectedWith(error);
+        } finally {
+          finishUpload?.();
         }
       });
     });
@@ -197,7 +583,7 @@ describe("universal node http client", function () {
           fail("expected error");
         } catch (e) {
           expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe("[aborted] aborted");
+          expect(DubboError.from(e).code).toBe(Code.Aborted);
         }
       });
     });
@@ -277,7 +663,9 @@ describe("universal node http client", function () {
           fail("expected error");
         } catch (e) {
           expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe("[aborted] socket hang up");
+          const error = DubboError.from(e);
+          expect(error.code).toBe(Code.Aborted);
+          expect(getNodeErrorProps(error.cause).code).toBe("ECONNRESET");
         }
         expect(serverReceivedBytes).toBe(32);
       });
@@ -413,6 +801,72 @@ describe("universal node http client", function () {
         }
         // request should never hit the server
         expect(serverReceivedRequest).toBeFalse();
+      });
+    });
+
+    describe("over a pooled http/1.1 connection", function () {
+      const paths: string[] = [];
+      const sockets = new Set<net.Socket>();
+      const server = useNodeServer(() =>
+        http.createServer((request, response) => {
+          paths.push(request.url ?? "");
+          sockets.add(request.socket);
+          response.end("ok");
+        })
+      );
+
+      it("keeps calls canceled before dispatch off the wire", async function () {
+        const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+        const client = createNodeHttpClient({
+          httpVersion: "1.1",
+          nodeOptions: { agent },
+        });
+        const send = (path: string, signal?: AbortSignal) =>
+          client({
+            url: server.getUrl() + path,
+            method: "POST",
+            header: new Headers(),
+            signal,
+          });
+        async function sendAndRelease(path: string) {
+          const released = once(agent, "free");
+          const response = await send(path);
+          for await (const _ of response.body) {
+            // Drain the response so the agent can reuse the socket.
+          }
+          await released;
+        }
+
+        try {
+          await sendAndRelease("/warm");
+          const canceled = new Promise((resolve, reject) => {
+            setImmediate(() => {
+              void send("/canceled", AbortSignal.abort()).then(resolve, reject);
+            });
+          });
+          await expectAsync(canceled).toBeRejectedWith(
+            jasmine.objectContaining({ code: Code.Canceled })
+          );
+          await sendAndRelease("/after");
+          expect(paths).toEqual(["/warm", "/after"]);
+          expect(sockets.size).toBe(1);
+
+          const duringAssignment = new Promise((resolve, reject) => {
+            setImmediate(() => {
+              const controller = new AbortController();
+              const result = send("/pending", controller.signal);
+              controller.abort();
+              void result.then(resolve, reject);
+            });
+          });
+          await expectAsync(duringAssignment).toBeRejectedWith(
+            jasmine.objectContaining({ code: Code.Canceled })
+          );
+          await sendAndRelease("/done");
+          expect(paths).toEqual(["/warm", "/after", "/done"]);
+        } finally {
+          agent.destroy();
+        }
       });
     });
   });

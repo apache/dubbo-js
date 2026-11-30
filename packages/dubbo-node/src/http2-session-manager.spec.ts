@@ -14,21 +14,95 @@
 
 import { useNodeServer } from "./use-node-server-helper.spec.js";
 import * as http2 from "http2";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { Http2SessionManager } from "./http2-session-manager.js";
-import { DubboError } from "@apachedubbo/dubbo";
+import { Code, DubboError } from "@apachedubbo/dubbo";
+import { createDeadlineSignal } from "@apachedubbo/dubbo/protocol";
+
+it("reports a timeout before peer HTTP/2 SETTINGS as a connection failure", async () => {
+  const peer = createServer((socket) => socket.resume());
+  await once(peer.listen(0, "127.0.0.1"), "listening");
+  const address = peer.address();
+  if (!address || typeof address === "string") {
+    peer.close();
+    throw new Error("test server has no TCP address");
+  }
+  const manager = new Http2SessionManager(`http://127.0.0.1:${address.port}`, {
+    connectTimeoutMs: 50,
+  });
+  try {
+    expect(await manager.connect()).toBe("error");
+    expect(manager.error()).toEqual(jasmine.objectContaining({
+      code: Code.Unavailable,
+      cause: jasmine.objectContaining({ code: "ETIMEDOUT" }),
+    }));
+  } finally {
+    manager.abort();
+    await new Promise<void>((resolve) => peer.close(() => resolve()));
+  }
+});
+
+it("cancels request admission before peer HTTP/2 SETTINGS without aborting the shared handshake", async () => {
+  const peer = createServer((socket) => socket.resume());
+  await once(peer.listen(0, "127.0.0.1"), "listening");
+  const address = peer.address();
+  if (!address || typeof address === "string") {
+    peer.close();
+    throw new Error("test server has no TCP address");
+  }
+  const manager = new Http2SessionManager(`http://127.0.0.1:${address.port}`, {
+    connectTimeoutMs: 4_000,
+  });
+  try {
+    const connected = once(peer, "connection");
+    const controller = new AbortController();
+    const request = manager.request("POST", "/canceled", {}, {}, controller.signal);
+    const canceled = request.catch((error: unknown) => error);
+    const shared = manager.connect();
+    const deadline = createDeadlineSignal(60);
+    const expired = manager.request("POST", "/expired", {}, {}, deadline.signal)
+      .catch((error: unknown) => error);
+    await connected;
+    controller.abort();
+    try {
+      expect(await Promise.race([canceled, delay(500, "still waiting")]))
+        .toEqual(jasmine.objectContaining({ name: "AbortError" }));
+      expect(await Promise.race([expired, delay(500, "still waiting")]))
+        .toEqual(jasmine.objectContaining({ code: Code.DeadlineExceeded }));
+      expect(manager.state()).toBe("connecting");
+    } finally {
+      deadline.cleanup();
+    }
+    manager.abort();
+    expect(await shared).toBe("error");
+  } finally {
+    manager.abort();
+    await new Promise<void>((resolve) => peer.close(() => resolve()));
+  }
+});
 
 describe("Http2SessionManager", function () {
   const serverSessions: http2.ServerHttp2Session[] = [];
   const serverReceivedPings: Buffer[] = [];
+  let onStream:
+    | ((
+        stream: http2.ServerHttp2Stream,
+        headers: http2.IncomingHttpHeaders
+      ) => void)
+    | undefined;
   const server = useNodeServer(() => {
     serverSessions.splice(0);
     serverReceivedPings.splice(0);
+    onStream = undefined;
     return http2
       .createServer()
       .on("session", (s) => serverSessions.push(s))
       .on("session", (s) =>
         s.on("ping", (payload: Buffer) => serverReceivedPings.push(payload))
       )
+      .on("stream", (stream, headers) => onStream?.(stream, headers))
       .on("request", () => {
         // without the listener, node cancels streams
       });
@@ -53,6 +127,36 @@ describe("Http2SessionManager", function () {
   });
 
   describe("first request", function () {
+    it("should preserve IPv6 brackets and explicit HTTP/2 authority", async function () {
+      const { port } = new URL(server.getUrl());
+      const sm = new Http2SessionManager(`http://[::1]:${port}`);
+      const received: http2.IncomingHttpHeaders[] = [];
+      onStream = (stream, headers) => {
+        received.push(headers);
+        stream.respond({ ":status": 204 });
+        stream.end();
+      };
+      try {
+        for (const headers of [
+          {},
+          { ":authority": "other.example" },
+          { host: "host.example" },
+        ]) {
+          const request = await sm.request("POST", "/", headers, {});
+          await new Promise<void>((resolve, reject) => {
+            request.once("error", reject);
+            request.once("end", resolve);
+            request.resume();
+            request.end();
+          });
+        }
+        expect(
+          received.map((headers) => headers[":authority"] ?? headers.host)
+        ).toEqual([`[::1]:${port}`, "other.example", "host.example"]);
+      } finally {
+        sm.abort();
+      }
+    });
     it("should update state to 'connecting', 'open', and close cleanly after closing the stream", async function () {
       const sm = new Http2SessionManager(server.getUrl());
       const reqPromise = sm.request("POST", "/", {}, {});
@@ -167,9 +271,47 @@ describe("Http2SessionManager", function () {
       sm.abort();
       expect(sm.state()).toBe("closed");
     });
+    it("cancels a request while another caller waits for the same HTTP/2 PING", async () => {
+      const sm = new Http2SessionManager(server.getUrl(), {
+        pingIntervalMs: 10,
+        pingTimeoutMs: 4000,
+      });
+      try {
+        const initial = await sm.request("POST", "/initial", {}, {});
+        const session = initial.session!;
+        await new Promise<void>((resolve) => initial.close(0, resolve));
+        type PingCallback = (err: Error | null, duration: number, payload: Buffer) => void;
+        const callbacks: PingCallback[] = [];
+        spyOn(session, "ping").and.callFake((payload: NodeJS.ArrayBufferView | PingCallback, callback?: PingCallback) => {
+          const acknowledge = typeof payload === "function" ? payload : callback;
+          if (acknowledge) callbacks.push(acknowledge);
+          return true;
+        });
+        await delay(30);
+
+        const abort = new AbortController();
+        const canceled = sm.request("POST", "/cancel", {}, {}, abort.signal)
+          .catch((error: unknown) => error);
+        const continuing = sm.request("POST", "/continue", {}, {});
+        void continuing.catch(() => undefined);
+        expect(sm.state()).toBe("verifying");
+        abort.abort();
+        expect(await Promise.race([canceled, delay(500, "still waiting")]))
+          .toEqual(jasmine.objectContaining({ name: "AbortError" }));
+        expect(callbacks.length).toBe(1);
+        const [acknowledge] = callbacks;
+        acknowledge(null, 1, Buffer.alloc(8));
+        const response = await continuing;
+        response.on("error", () => undefined);
+        expect(response.session === session).toBeTrue();
+        await new Promise<void>((resolve) => response.close(0, resolve));
+      } finally {
+        sm.abort();
+      }
+    });
     it("should open a new connection if verification for the old one fails", async function () {
       const sm = new Http2SessionManager(server.getUrl(), {
-        pingTimeoutMs: 0, // intentionally unsatisfiable
+        pingTimeoutMs: 60,
         pingIntervalMs: 10, // intentionally short to trigger verification in tests
       });
 
@@ -182,6 +324,7 @@ describe("Http2SessionManager", function () {
       expect(sm.state())
         .withContext("connection state after issuing a request and closing it")
         .toBe("idle");
+      spyOn(req1Session!, "ping").and.returnValue(false);
       await new Promise<void>((resolve) => setTimeout(resolve, 30)); // intentionally longer than pingIntervalMs
 
       // issue another request, which should verify the connection first
@@ -206,6 +349,65 @@ describe("Http2SessionManager", function () {
       sm.abort();
       expect(sm.state()).toBe("closed");
     });
+  });
+
+  it("uses a new session after normal GOAWAY without interrupting an accepted stream", async function () {
+    const sm = new Http2SessionManager(server.getUrl());
+    const accepted = new Promise<void>((resolve) => {
+      onStream = () => resolve();
+    });
+    try {
+      const first = await sm.request("POST", "/", {}, {});
+      first.on("error", () => undefined);
+      await accepted;
+      const original = first.session;
+      if (!original) throw new Error("first stream lost its session");
+      const received = new Promise<void>((resolve) =>
+        original.once("goaway", () => resolve())
+      );
+      serverSessions[0].goaway(http2.constants.NGHTTP2_NO_ERROR, first.id);
+      await received;
+      expect(sm.state()).toBe("draining");
+      const replacement = await sm.request("POST", "/", {}, {});
+      replacement.on("error", () => undefined);
+      expect(replacement.session === original).toBeFalse();
+      expect(first.destroyed).toBeFalse();
+      const retired = new Promise<void>((resolve) =>
+        original.once("close", () => resolve())
+      );
+      first.close();
+      await retired;
+      expect(sm.state()).toBe("open");
+    } finally {
+      sm.abort();
+    }
+  });
+
+  it("uses a new session when the current one closes during stream allocation", async function () {
+    const sm = new Http2SessionManager(server.getUrl());
+    const accepted = new Promise<void>((resolve) => {
+      onStream = () => resolve();
+    });
+    try {
+      const first = await sm.request("POST", "/", {}, {});
+      first.on("error", () => undefined);
+      await accepted;
+      const original = first.session as http2.ClientHttp2Session | undefined;
+      if (!original) throw new Error("first stream lost its session");
+      const request = original.request.bind(original);
+      spyOn(original, "request").and.callFake((headers, options) => {
+        original.close();
+        return request(headers, options);
+      });
+
+      const replacement = await sm.request("POST", "/", {}, {});
+      replacement.on("error", () => undefined);
+      expect(replacement.session === original).toBeFalse();
+      expect(original.request).toHaveBeenCalledTimes(1);
+      expect(first.destroyed).toBeFalse();
+    } finally {
+      sm.abort();
+    }
   });
 
   describe("receiving a GOAWAY frame with error ENHANCE_YOUR_CALM and debug data too_many_pings", function () {
@@ -449,5 +651,236 @@ describe("Http2SessionManager", function () {
       );
       sm.abort();
     });
+  });
+});
+
+describe("HTTP/2 stream admission", function () {
+  let peer: http2.Http2Server;
+  const server = useNodeServer(() => {
+    peer = http2.createServer({ settings: { maxConcurrentStreams: 1 } });
+    peer.on("stream", (stream) => {
+      stream.on("error", () => undefined);
+      // These peers use the stream API. Consume the POST before recycling the slot.
+      stream.resume();
+    });
+    return peer;
+  });
+
+  function closeStream(stream: http2.ClientHttp2Stream): Promise<void> {
+    return new Promise((resolve) =>
+      stream.close(http2.constants.NGHTTP2_NO_ERROR, resolve)
+    );
+  }
+
+  async function finishStream(
+    client: http2.ClientHttp2Stream,
+    server: http2.ServerHttp2Stream
+  ) {
+    const closed = once(client, "close");
+    const uploaded = once(server, "end");
+    client.resume();
+    client.end();
+    await uploaded;
+    server.respond({ ":status": 204 });
+    server.end();
+    await closed;
+  }
+
+  it("bounds the queue, removes canceled requests, and admits the rest in order", async function () {
+    const available = jasmine.createSpy("request available");
+    const manager = new Http2SessionManager(
+      server.getUrl(),
+      { maxPendingRequests: 2 },
+      undefined,
+      available
+    );
+    const abort = new AbortController();
+    try {
+      const firstObserved = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const [peerFirst] = await firstObserved;
+      const canceled = manager.request("POST", "/cancel", {}, {}, abort.signal);
+      const second = manager.request("POST", "/second", {}, {});
+      await expectAsync(
+        manager.request("POST", "/overflow", {}, {})
+      ).toBeRejectedWithError(DubboError, /resource_exhausted/);
+      expect(manager.hasRequestCapacity()).toBeFalse();
+      expect(available).not.toHaveBeenCalled();
+
+      abort.abort();
+      await expectAsync(canceled).toBeRejected();
+      expect(manager.hasRequestCapacity()).toBeTrue();
+      expect(available).toHaveBeenCalledOnceWith();
+      expect(first.closed).toBeFalse();
+      const third = manager.request("POST", "/third", {}, {});
+      const original = first.session;
+      const secondObserved = once(peer, "stream");
+      await finishStream(first, peerFirst);
+      const secondStream = await second;
+      expect(secondStream.session === original).toBeTrue();
+      const [peerSecond, secondHeaders] = await secondObserved;
+      expect(secondHeaders[":path"]).toBe("/second");
+
+      const thirdObserved = once(peer, "stream");
+      await finishStream(secondStream, peerSecond);
+      const thirdStream = await third;
+      expect(thirdStream.session === original).toBeTrue();
+      const [peerThird, thirdHeaders] = await thirdObserved;
+      expect(thirdHeaders[":path"]).toBe("/third");
+      await finishStream(thirdStream, peerThird);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("admits a queued request after resetting the active stream", async function () {
+    const manager = new Http2SessionManager(server.getUrl(), {
+      maxPendingRequests: 1,
+    });
+    try {
+      const firstObserved = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      await firstObserved;
+      const observed = once(peer, "stream");
+      const queued = manager.request("POST", "/queued", {}, {});
+      await expectAsync(
+        manager.request("POST", "/overflow", {}, {})
+      ).toBeRejectedWithError(DubboError, /resource_exhausted/);
+      const closed = once(first, "close");
+      first.close(http2.constants.NGHTTP2_CANCEL);
+      await closed;
+      const replacement = await queued;
+      const [peerReplacement, headers] = await observed;
+      expect(headers[":path"]).toBe("/queued");
+      await finishStream(replacement, peerReplacement);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("owns a peer GOAWAY error when the manager is aborted from a stream error", async function () {
+    const manager = new Http2SessionManager(server.getUrl());
+    try {
+      const opened = once(peer, "session");
+      const observed = once(peer, "stream");
+      const stream = await manager.request("POST", "/aborted", {}, {});
+      const [peerSession] = (await opened) as [http2.ServerHttp2Session];
+      await observed;
+      peerSession.on("error", () => undefined);
+      const session = stream.session;
+      if (!session) throw new Error("missing HTTP/2 session");
+      // events.once() would install an error handler and mask the regression.
+      const sessionClosed = new Promise<void>((resolve) =>
+        session.once("close", resolve)
+      );
+      const streamError = new Promise<Error>((resolve) => {
+        stream.once("error", (error) => {
+          manager.abort();
+          resolve(error);
+        });
+      });
+      peerSession.goaway(http2.constants.NGHTTP2_INTERNAL_ERROR);
+      expect(await streamError).toBeInstanceOf(Error);
+      await sessionClosed;
+      expect(manager.state()).toBe("closed");
+
+      const nextObserved = once(peer, "stream");
+      const next = await manager.request("POST", "/next", {}, {});
+      next.on("error", () => undefined);
+      const [nextPeer, headers] = await nextObserved;
+      expect(next.session === session).toBeFalse();
+      expect(headers[":path"]).toBe("/next");
+      await finishStream(next, nextPeer);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("waits for capacity to reopen after peer SETTINGS set the limit to zero", async function () {
+    const manager = new Http2SessionManager(server.getUrl());
+    try {
+      const firstObserved = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const peerStream: http2.ServerHttp2Stream = (await firstObserved)[0];
+      const peerSession = peerStream.session;
+      if (!peerSession) throw new Error("missing peer session");
+      const updateSettings = (settings: http2.Settings) =>
+        new Promise<void>((resolve, reject) => {
+          peerSession.settings(settings, (error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      await updateSettings({ maxConcurrentStreams: 0 });
+      expect(first.closed).toBeFalse();
+      await closeStream(first);
+      await updateSettings({ maxHeaderListSize: 4096 });
+      const deadline = createDeadlineSignal(25);
+      try {
+        await expectAsync(
+          manager.request("POST", "/deadline", {}, {}, deadline.signal)
+        ).toBeRejectedWith(
+          jasmine.objectContaining({ code: Code.DeadlineExceeded })
+        );
+      } finally {
+        deadline.cleanup();
+      }
+      const secondObserved = once(peer, "stream");
+      const second = manager.request("POST", "/second", {}, {});
+      await updateSettings({ maxConcurrentStreams: 1 });
+      const secondStream = await second;
+      expect((await secondObserved)[1][":path"]).toBe("/second");
+      await closeStream(secondStream);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("opens a queued request on a replacement session after normal GOAWAY", async function () {
+    const manager = new Http2SessionManager(server.getUrl());
+    try {
+      const firstObserved = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const clientSession = first.session;
+      const peerStream: http2.ServerHttp2Stream = (await firstObserved)[0];
+      const waiting = manager.request("POST", "/waiting", {}, {});
+      const deadline = createDeadlineSignal(25);
+      try {
+        await expectAsync(
+          manager.request("POST", "/cancel", {}, {}, deadline.signal)
+        ).toBeRejected();
+      } finally {
+        deadline.cleanup();
+      }
+      peerStream.session?.goaway(http2.constants.NGHTTP2_NO_ERROR, peerStream.id);
+      const replacement = await waiting;
+      expect(replacement.session === clientSession).toBeFalse();
+      expect(first.closed).toBeFalse();
+      await Promise.all([closeStream(first), closeStream(replacement)]);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("rejects queued requests without reconnecting when the manager is aborted", async function () {
+    const manager = new Http2SessionManager(server.getUrl(), {
+      maxPendingRequests: 1,
+    });
+    let sessions = 0;
+    peer.on("session", () => sessions++);
+    try {
+      const first = await manager.request("POST", "/first", {}, {});
+      first.on("error", () => undefined);
+      const waiting = manager.request("POST", "/waiting", {}, {});
+      await expectAsync(
+        manager.request("POST", "/overflow", {}, {})
+      ).toBeRejectedWithError(DubboError, /resource_exhausted/);
+      manager.abort();
+      await expectAsync(waiting).toBeRejectedWithError(DubboError, /canceled/);
+      expect(manager.state()).toBe("closed");
+      expect(sessions).toBe(1);
+    } finally {
+      manager.abort();
+    }
   });
 });
