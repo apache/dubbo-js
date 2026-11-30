@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useNodeServer } from "./use-node-server-helper.spec.js";
+import { rejectDnsLookup, useNodeServer } from "./use-node-server-helper.spec.js";
 import * as http2 from "http2";
 import { once } from "node:events";
 import { createServer } from "node:net";
@@ -596,18 +596,22 @@ describe("Http2SessionManager", function () {
   describe("request against unresolvable host", function () {
     it("should reject", async function () {
       const sm = new Http2SessionManager(
-        "https://unresolvable-host.some.domain"
+        "https://unresolvable-host.invalid",
+        undefined,
+        { lookup: rejectDnsLookup }
       );
       const reqPromise = sm.request("POST", "/", {}, {});
       expect(sm.state()).toBe("connecting");
       await expectAsync(reqPromise).toBeRejectedWithError(
-        /getaddrinfo ENOTFOUND unresolvable-host.some.domain/
+        /getaddrinfo ENOTFOUND unresolvable-host\.invalid/
       );
       expect(sm.state()).toBe("error");
     });
     it("should reject if manager is aborted while connecting", async function () {
       const sm = new Http2SessionManager(
-        "https://unresolvable-host.some.domain"
+        "https://unresolvable-host.invalid",
+        undefined,
+        { lookup: rejectDnsLookup }
       );
       const reqPromise = sm.request("POST", "/", {}, {});
       expect(sm.state()).toBe("connecting");

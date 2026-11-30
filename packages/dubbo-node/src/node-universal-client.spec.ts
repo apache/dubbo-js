@@ -25,7 +25,7 @@ import {
 import { Http2SessionManager } from "./http2-session-manager.js";
 import { getNodeErrorProps } from "./node-error.js";
 import { createNodeHttpClient } from "./node-universal-client.js";
-import { useNodeServer } from "./use-node-server-helper.spec.js";
+import { rejectDnsLookup, useNodeServer } from "./use-node-server-helper.spec.js";
 
 // Polyfill the Headers API for Node versions < 18
 import "./node-headers-polyfill.js";
@@ -442,20 +442,21 @@ describe("universal node http client", function () {
     for (const httpVersion of ["2", "1.1"] as const) {
       describe(`over http ${httpVersion}`, function () {
         it("should raise Code.Unavailable", async function () {
-          const client = createNodeHttpClient({
-            httpVersion,
-          });
-          try {
-            await client({
-              url: "https://unresolvable-host.some.domain",
-              method: "POST",
-              header: new Headers(),
+          const client = httpVersion === "1.1"
+            ? createNodeHttpClient({ httpVersion, nodeOptions: { lookup: rejectDnsLookup } })
+            : createNodeHttpClient({
+              httpVersion,
+              sessionProvider: (authority) =>
+                new Http2SessionManager(authority, undefined, { lookup: rejectDnsLookup }),
             });
-          } catch (e) {
-            expect(DubboError.from(e).message).toBe(
-              "[unavailable] getaddrinfo ENOTFOUND unresolvable-host.some.domain"
-            );
-          }
+          await expectAsync(client({
+            url: "https://unresolvable-host.invalid",
+            method: "POST",
+            header: new Headers(),
+          })).toBeRejectedWithError(
+            DubboError,
+            "[unavailable] getaddrinfo ENOTFOUND unresolvable-host.invalid"
+          );
         });
       });
     }
