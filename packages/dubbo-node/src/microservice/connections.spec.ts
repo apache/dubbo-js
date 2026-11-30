@@ -21,7 +21,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Code } from '@apachedubbo/dubbo'
 import { createDubbo, defineJavaInterface, javaUnary } from '../index.js'
 import { useNodeServer } from '../use-node-server-helper.spec.js'
-import { Connections } from './connections.js'
+import { Connection, Connections } from './connections.js'
 import type { ServiceEndpoint } from './metadata.js'
 
 const service = defineJavaInterface('example.Probe', {
@@ -122,6 +122,35 @@ describe('HTTP JSON connection probes', () => {
     })
   )
 
+  it('recovers a direct startup check after a transient handshake timeout', async () => {
+    const connect = Connection.prototype.connect
+    let attempts = 0
+    spyOn(Connection.prototype, 'connect').and.callFake(function (this: Connection) {
+      if (++attempts === 1) {
+        const failure = Object.assign(new Error('handshake timed out'), { code: 'ETIMEDOUT' })
+        return Promise.reject(failure)
+      }
+      return connect.call(this)
+    })
+    const app = createDubbo({
+      application: { name: 'retry-startup-probe' },
+      connection: { recoveryInitialDelayMs: 10 }
+    })
+    try {
+      app.referenceJava(service, {
+        url: server.getUrl(),
+        encoding: 'http-json',
+        check: true,
+        checkTimeoutMs: 1000
+      })
+      await app.start()
+      expect(attempts).toBe(2)
+      expect(app.status().ready).toBeTrue()
+    } finally {
+      await app.close()
+    }
+  })
+
   it('releases a managed HTTP JSON call queued for an Agent socket before it sends headers', async () => {
     requestCount = 0
     const received = new Promise<void>((resolve) => (requestReceived = resolve))
@@ -177,7 +206,7 @@ describe('HTTP JSON connection probes', () => {
     const active = createDubbo({ application: { name: 'active-rpc' } })
     const timed = createDubbo({
       application: { name: 'probe-timeout' },
-      connection: { connectTimeoutMs: 100 }
+      connection: { connectTimeoutMs: 100, recoveryInitialDelayMs: 1000 }
     })
     const cancelled = createDubbo({ application: { name: 'probe-cancelled' } })
     try {
@@ -187,7 +216,7 @@ describe('HTTP JSON connection probes', () => {
       void call.catch(() => undefined)
       await received
 
-      timed.referenceJava(service, { ...options, check: true })
+      timed.referenceJava(service, { ...options, check: true, checkTimeoutMs: 500 })
       const timeout = await timed.start().catch((error: unknown) => error)
       expect(timeout).toEqual(
         jasmine.objectContaining({

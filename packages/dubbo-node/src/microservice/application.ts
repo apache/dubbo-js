@@ -61,7 +61,9 @@ import { waitForConnection } from '../wait-for-connection.js'
 import {
   Http2RequestUnprocessedError,
   Http2ResponseStartedError,
-  Http2StreamLimitError
+  Http2StreamLimitError,
+  getNodeErrorProps,
+  unwrapNodeErrorChain
 } from '../node-error.js'
 import { createJavaInterfaceClient } from '../java-interface-client.js'
 import type {
@@ -1299,6 +1301,11 @@ export class DubboApplication {
             : selection
         if (releaseError) return
         if (!eligible || selectionRevision !== revision) continue
+        if (
+          direct && lastFailure &&
+          eligible.some((endpoint) => this.connections.available(endpoint, mode))
+        )
+          return
         const openingWaiters: AbortController[] = []
         const attempts = eligible.flatMap((endpoint) => {
           const connection = this.connections.prepare(endpoint, mode)
@@ -1335,10 +1342,15 @@ export class DubboApplication {
               return
           } catch (error) {
             if (error === selectionChanged) continue
+            if (signal.aborted) throw error
+            if (DubboError.from(error).code === Code.DeadlineExceeded)
+              throw direct ? lastFailure ?? error : error
+            // A fixed address can recover from a handshake timeout during startup.
+            // Other direct connection errors, including TLS verification failures, are terminal.
             if (
-              direct ||
-              signal.aborted ||
-              DubboError.from(error).code === Code.DeadlineExceeded
+              direct && !unwrapNodeErrorChain(error).some(
+                (cause) => getNodeErrorProps(cause).code === 'ETIMEDOUT'
+              )
             )
               throw error
             lastFailure = error

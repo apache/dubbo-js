@@ -4059,6 +4059,7 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
     const [address, publishedPort] = (await provider.waitFor('DISCOVERY_ENDPOINT')).split(' ')
     const url = `https://${address.includes(':') ? `[${address}]` : address}:${publishedPort}`
     const sharedTls = { ca, servername: hostname }
+    const check = { check: true, checkTimeoutMs: 15_000 }
     app = createDubbo({
       application: { name: `${name}-consumer` },
       registry: { fixture: { address: zookeeperAddress, pollIntervalMs: 100 } },
@@ -4067,11 +4068,11 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
       reference: { tls: sharedTls }
     })
     const trusted = app.reference(service, {
-      application: name, group: identity.group, version: identity.version, check: true
+      application: name, ...identity, ...check
     })
-    const hessian = app.referenceJava(legacy, { ...identity, url, encoding: 'wrapper', check: true })
+    const hessian = app.referenceJava(legacy, { ...identity, ...check, url, encoding: 'wrapper' })
     const json = app.referenceJava(legacy, {
-      ...identity, url, encoding: 'http-json', httpOptions: { agent: false }, check: true
+      ...identity, ...check, url, encoding: 'http-json', httpOptions: { agent: false }
     })
     await app.start()
     assert.equal((await trusted.unary({ text: 'protobuf' })).text, 'java:protobuf')
