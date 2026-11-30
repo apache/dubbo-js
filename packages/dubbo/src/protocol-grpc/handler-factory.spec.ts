@@ -26,6 +26,7 @@ import {
   pipeTo,
   sinkAll,
 } from "../protocol/index.js";
+import { withMockDeadlineClock } from "../protocol/mock-deadline-clock.spec.js";
 import { createHandlerFactory } from "./handler-factory.js";
 import { createTransport } from "./transport.js";
 import { requestHeader } from "./request-header.js";
@@ -155,34 +156,44 @@ describe("createHandlerFactory()", function () {
 
   describe("deadlines", function () {
     it("should trigger handler context signal", async function () {
-      const timeoutMs = 1;
-      let handlerContextSignal: AbortSignal | undefined;
-      const { handler, service, method } = setupTestHandler(
-        testService.methods.unary,
-        {},
-        async (req, ctx) => {
-          handlerContextSignal = ctx.signal;
-          for (;;) {
-            await new Promise((r) => setTimeout(r, 1));
-            if (ctx.signal.aborted) throw getAbortSignalReason(ctx.signal);
+      await withMockDeadlineClock(async (advance) => {
+        const timeoutMs = 1;
+        let entered!: (signal: AbortSignal) => void;
+        const started = new Promise<AbortSignal>((resolve) => {
+          entered = resolve;
+        });
+        const { handler, service, method } = setupTestHandler(
+          testService.methods.unary,
+          {},
+          async (_request, context) => {
+            entered(context.signal);
+            return new Promise<never>(() => undefined);
           }
-        }
-      );
-      await handler({
-        httpVersion: "2.0",
-        method: "POST",
-        url: `https://example.com/${service.typeName}/${method.name}`,
-        header: requestHeader(true, timeoutMs, undefined),
-        body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
-        signal: new AbortController().signal,
+        );
+        const response = handler({
+          httpVersion: "2.0",
+          method: "POST",
+          url: `https://example.com/${service.typeName}/${method.name}`,
+          header: requestHeader(true, timeoutMs, undefined),
+          body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
+          signal: new AbortController().signal,
+        });
+        const signal = await Promise.race([
+          started,
+          response.then(() => {
+            throw new Error("deadline response before handler started");
+          }),
+        ]);
+        expect(signal.aborted).toBeFalse();
+        advance(timeoutMs);
+        expect(signal.aborted).toBeTrue();
+        const reason = getAbortSignalReason(signal);
+        expect(reason).toBeInstanceOf(DubboError);
+        expect(DubboError.from(reason).message).toBe(
+          "[deadline_exceeded] the operation timed out"
+        );
+        await response;
       });
-      expect(handlerContextSignal).toBeDefined();
-      expect(handlerContextSignal?.aborted).toBeTrue();
-      const reason = handlerContextSignal && getAbortSignalReason(handlerContextSignal);
-      expect(reason).toBeInstanceOf(DubboError);
-      expect(DubboError.from(reason).message).toBe(
-        "[deadline_exceeded] the operation timed out"
-      );
     });
     describe("exceeding configured maxTimeoutMs", function () {
       it("should raise an error with code INVALID_ARGUMENT", async function () {
