@@ -15,6 +15,7 @@
 import type { EnvelopedMessage } from "./envelope.js";
 import {
   createEnvelopeReadableStream,
+  encodeEnvelope,
   encodeEnvelopes,
   envelopeCompress,
   envelopeDecompress,
@@ -52,6 +53,50 @@ describe("createEnvelopeReadableStream()", () => {
     const r = await reader.read();
     expect(r.done).toBeTrue();
     expect(r.value).toBeUndefined();
+  });
+  it("rejects a partial payload at EOF", async () => {
+    const bytes = new Uint8Array([0, 0, 0, 0, 3, 42]);
+    const reader = createEnvelopeReadableStream(
+      createReadableByteStream(bytes, 2, 0)
+    ).getReader();
+    await expectAsync(reader.read()).toBeRejectedWith(
+      jasmine.objectContaining({ code: Code.DataLoss })
+    );
+  });
+  it("treats the payload length as unsigned without allocating missing bytes", async () => {
+    const bytes = new Uint8Array([0, 0xff, 0xff, 0xff, 0xff, 42]);
+    const reader = createEnvelopeReadableStream(
+      createReadableByteStream(bytes, 2, 0)
+    ).getReader();
+    await expectAsync(reader.read()).toBeRejectedWith(
+      jasmine.objectContaining({ code: Code.DataLoss })
+    );
+  });
+  it("cancels a pending read and releases the source reader", async () => {
+    const cancel = jasmine.createSpy("cancel byte stream");
+    const source = new ReadableStream<Uint8Array>({ cancel });
+    const reader = createEnvelopeReadableStream(source).getReader();
+    const pending = reader.read();
+    await reader.cancel("finished");
+    expect((await pending).done).toBeTrue();
+    expect(cancel).toHaveBeenCalledOnceWith("finished");
+    expect(source.locked).toBeFalse();
+  });
+  it("waits for the consumer before reading another frame", async () => {
+    const pull = jasmine.createSpy("pull byte stream").and.callFake(
+      (controller: ReadableStreamDefaultController<Uint8Array>) => {
+        controller.enqueue(encodeEnvelope(0, new Uint8Array([42])));
+      }
+    );
+    const source = new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 });
+    const reader = createEnvelopeReadableStream(source).getReader();
+    try {
+      expect((await reader.read()).value?.data).toEqual(new Uint8Array([42]));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(pull).toHaveBeenCalledTimes(1);
+    } finally {
+      await reader.cancel();
+    }
   });
   it("reads multiple messages", async () => {
     const input = [
@@ -204,6 +249,20 @@ describe("envelope compression", function () {
           "[resource_exhausted] message is larger than configured readMaxBytes 3 after decompression"
         );
       }
+    });
+    it("checks decoded length when the codec ignores the limit", async function () {
+      const codec: Compression = {
+        ...compressionReverse,
+        decompress: async () => uncompressedEnvelope.data,
+      };
+      await expectAsync(
+        envelopeDecompress(compressedEnvelope, codec, 3)
+      ).toBeRejectedWith(
+        jasmine.objectContaining({ code: Code.ResourceExhausted })
+      );
+      await expectAsync(
+        envelopeDecompress(compressedEnvelope, codec, 4)
+      ).toBeResolvedTo(uncompressedEnvelope);
     });
     it("should ignore readMaxBytes for uncompressed envelope", async function () {
       const got = await envelopeDecompress(

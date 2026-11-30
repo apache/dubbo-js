@@ -1,22 +1,53 @@
-import { fastify } from "fastify";
-import { fastifyDubboPlugin } from "@apachedubbo/dubbo-fastify";
-import routes from "./dubbo";
-import cors from "@fastify/cors";
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-async function main() {
-  const server = fastify();
-  await server.register(fastifyDubboPlugin, {
-    routes,
+import { createDubbo } from "@apachedubbo/dubbo-node";
+import { ExampleService } from "./gen/example_dubbo.js";
+import { discoveryOptions, scope } from "./settings.js";
+
+const app = createDubbo({
+  application: { name: "example-provider", metadataType: "local" },
+  ...discoveryOptions(true),
+  protocol: {
+    tri: {
+      host: process.env.DUBBO_HOST ?? "127.0.0.1",
+      advertisedHost: process.env.DUBBO_ADVERTISED_HOST,
+      port: Number(process.env.DUBBO_TRIPLE_PORT ?? "50051"),
+      httpJson: { port: Number(process.env.DUBBO_JSON_PORT ?? "8080") },
+    },
+  },
+});
+
+app.publish(ExampleService, {
+  say: ({ sentence }) => ({ sentence: `You said: ${sentence}` }),
+}, {
+  ...scope,
+  delayMs: Number(process.env.DUBBO_EXPORT_DELAY_MS ?? "0"),
+  weight: 100,
+  warmupMs: 0,
+  parameters: { team: "examples" },
+  methods: { say: { timeoutMs: 1500, executes: 16 } },
+});
+
+await app.start();
+console.log("Dubbo provider is listening", app.address());
+function stop() {
+  void app.close().catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
   });
-  await server.register(cors, {
-    origin: true,
-  });
-  server.get("/", (_, reply) => {
-    reply.type("text/plain");
-    reply.send("Hello World!");
-  });
-  await server.listen({ host: "localhost", port: 8080 });
-  console.log("server is listening at", server.addresses());
 }
-
-void main();
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);

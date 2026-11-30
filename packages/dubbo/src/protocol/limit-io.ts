@@ -45,13 +45,19 @@ export function validateReadWriteMaxBytes(
   writeMaxBytes ??= maxWriteMaxBytes;
   readMaxBytes ??= maxReadMaxBytes;
   compressMinBytes ??= defaultCompressMinBytes;
-  if (writeMaxBytes < 1 || writeMaxBytes > maxWriteMaxBytes) {
+  if (
+    !Number.isSafeInteger(writeMaxBytes) ||
+    writeMaxBytes < 1 || writeMaxBytes > maxWriteMaxBytes
+  ) {
     throw new DubboError(
       `writeMaxBytes ${writeMaxBytes} must be >= 1 and <= ${maxWriteMaxBytes}`,
       Code.Internal
     );
   }
-  if (readMaxBytes < 1 || readMaxBytes > maxReadMaxBytes) {
+  if (
+    !Number.isSafeInteger(readMaxBytes) ||
+    readMaxBytes < 1 || readMaxBytes > maxReadMaxBytes
+  ) {
     throw new DubboError(
       `readMaxBytes ${readMaxBytes} must be >= 1 and <= ${maxReadMaxBytes}`,
       Code.Internal

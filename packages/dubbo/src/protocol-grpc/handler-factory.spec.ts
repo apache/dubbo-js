@@ -18,12 +18,15 @@ import type { MethodImpl } from "../implementation.js";
 import { createMethodImplSpec } from "../implementation.js";
 import type { UniversalHandlerOptions } from "../protocol/index.js";
 import {
+  abortWithReason,
   createAsyncIterable,
   createUniversalHandlerClient,
+  getAbortSignalReason,
   encodeEnvelope,
   pipeTo,
   sinkAll,
 } from "../protocol/index.js";
+import { withMockDeadlineClock } from "../protocol/mock-deadline-clock.spec.js";
 import { createHandlerFactory } from "./handler-factory.js";
 import { createTransport } from "./transport.js";
 import { requestHeader } from "./request-header.js";
@@ -76,6 +79,35 @@ describe("createHandlerFactory()", function () {
   }
 
   describe("returned handler", function () {
+    it("should reject reserved wire flags before invoking the implementation", async function () {
+      const impl = jasmine.createSpy("impl").and.returnValue({ value: "ok" });
+      const { handler, service, method } = setupTestHandler(
+        testService.methods.unary,
+        {},
+        impl
+      );
+      const frame = encodeEnvelope(0x02, new Int32Value({ value: 1 }).toBinary());
+      const readPayload = jasmine.createSpy("read payload");
+      async function* requestBody() {
+        yield frame.subarray(0, 5);
+        readPayload();
+        yield frame.subarray(5);
+      }
+      const response = await handler({
+        httpVersion: "2.0",
+        method: "POST",
+        url: `https://example.com/${service.typeName}/${method.name}`,
+        header: requestHeader(true, undefined, undefined),
+        body: requestBody(),
+        signal: new AbortController().signal,
+      });
+      if (response.body) await pipeTo(response.body, sinkAll());
+      expect(impl).not.toHaveBeenCalled();
+      expect(readPayload).not.toHaveBeenCalled();
+      expect(response.trailer?.get("grpc-status")).toBe(
+        String(Code.InvalidArgument)
+      );
+    });
     it("should surface headers for unary", async function () {
       const { transport, service, method } = setupTestHandler(
         testService.methods.unary,
@@ -124,33 +156,44 @@ describe("createHandlerFactory()", function () {
 
   describe("deadlines", function () {
     it("should trigger handler context signal", async function () {
-      const timeoutMs = 1;
-      let handlerContextSignal: AbortSignal | undefined;
-      const { handler, service, method } = setupTestHandler(
-        testService.methods.unary,
-        {},
-        async (req, ctx) => {
-          handlerContextSignal = ctx.signal;
-          for (;;) {
-            await new Promise((r) => setTimeout(r, 1));
-            ctx.signal.throwIfAborted();
+      await withMockDeadlineClock(async (advance) => {
+        const timeoutMs = 1;
+        let entered!: (signal: AbortSignal) => void;
+        const started = new Promise<AbortSignal>((resolve) => {
+          entered = resolve;
+        });
+        const { handler, service, method } = setupTestHandler(
+          testService.methods.unary,
+          {},
+          async (_request, context) => {
+            entered(context.signal);
+            return new Promise<never>(() => undefined);
           }
-        }
-      );
-      await handler({
-        httpVersion: "2.0",
-        method: "POST",
-        url: `https://example.com/${service.typeName}/${method.name}`,
-        header: requestHeader(true, timeoutMs, undefined),
-        body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
-        signal: new AbortController().signal,
+        );
+        const response = handler({
+          httpVersion: "2.0",
+          method: "POST",
+          url: `https://example.com/${service.typeName}/${method.name}`,
+          header: requestHeader(true, timeoutMs, undefined),
+          body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
+          signal: new AbortController().signal,
+        });
+        const signal = await Promise.race([
+          started,
+          response.then(() => {
+            throw new Error("deadline response before handler started");
+          }),
+        ]);
+        expect(signal.aborted).toBeFalse();
+        advance(timeoutMs);
+        expect(signal.aborted).toBeTrue();
+        const reason = getAbortSignalReason(signal);
+        expect(reason).toBeInstanceOf(DubboError);
+        expect(DubboError.from(reason).message).toBe(
+          "[deadline_exceeded] the operation timed out"
+        );
+        await response;
       });
-      expect(handlerContextSignal).toBeDefined();
-      expect(handlerContextSignal?.aborted).toBeTrue();
-      expect(handlerContextSignal?.reason).toBeInstanceOf(DubboError);
-      expect(DubboError.from(handlerContextSignal?.reason).message).toBe(
-        "[deadline_exceeded] the operation timed out"
-      );
     });
     describe("exceeding configured maxTimeoutMs", function () {
       it("should raise an error with code INVALID_ARGUMENT", async function () {
@@ -179,9 +222,9 @@ describe("createHandlerFactory()", function () {
           fail("expected error");
         } catch (e) {
           expect(e).toBeInstanceOf(DubboError);
-          expect(DubboError.from(e).message).toBe(
-            "[invalid_argument] timeout 2000ms must be <= 1000"
-          );
+          const error = DubboError.from(e);
+          expect(error.code).toBe(Code.InvalidArgument);
+          expect(error.rawMessage).toMatch(/^timeout \d+ms must be <= 1000$/);
         }
         expect(implementationCalled)
           .withContext("did not expect implementation to be called")
@@ -199,9 +242,9 @@ describe("createHandlerFactory()", function () {
           shutdownSignal: shutdown.signal,
         },
         async (_req, ctx) => {
-          shutdown.abort(new DubboError("shutting down", Code.Unavailable));
+          abortWithReason(shutdown, new DubboError("shutting down", Code.Unavailable));
           expect(ctx.signal.aborted).toBeTrue();
-          ctx.signal.throwIfAborted();
+          if (ctx.signal.aborted) throw getAbortSignalReason(ctx.signal);
           return Promise.resolve(new StringValue());
         }
       );
@@ -226,16 +269,16 @@ describe("createHandlerFactory()", function () {
 
   describe("request abort signal", function () {
     it("should trigger handler context signal", async function () {
-      let handlerContextSignal: AbortSignal | undefined;
+      let entered!: (signal: AbortSignal) => void;
+      const started = new Promise<AbortSignal>((resolve) => {
+        entered = resolve;
+      });
       const { handler, service, method } = setupTestHandler(
         testService.methods.unary,
         {},
         async (req, ctx) => {
-          handlerContextSignal = ctx.signal;
-          for (;;) {
-            await new Promise((r) => setTimeout(r, 1));
-            ctx.signal.throwIfAborted();
-          }
+          entered(ctx.signal);
+          return new Promise<never>(() => undefined);
         }
       );
       const ac = new AbortController();
@@ -247,11 +290,12 @@ describe("createHandlerFactory()", function () {
         body: createAsyncIterable([encodeEnvelope(0, new Uint8Array(0))]),
         signal: ac.signal,
       });
-      ac.abort("test-reason");
+      const handlerContextSignal = await started;
+      abortWithReason(ac, "test-reason");
       await resPromise;
       expect(handlerContextSignal).toBeDefined();
       expect(handlerContextSignal?.aborted).toBeTrue();
-      expect(handlerContextSignal?.reason).toBe("test-reason");
+      expect(handlerContextSignal && getAbortSignalReason(handlerContextSignal)).toBe("test-reason");
     });
   });
 });

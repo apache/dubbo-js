@@ -17,6 +17,7 @@ import { Code } from "../code.js";
 import { DubboError } from "../dubbo-error.js";
 import type { EnvelopedMessage } from "./envelope.js";
 import {
+  EnvelopeDecoder,
   encodeEnvelope,
   envelopeCompress,
   envelopeDecompress,
@@ -760,15 +761,36 @@ export function transformReadAllBytes(
 export function transformNormalizeMessage<T extends Message<T>>(
   messageType: MessageType<T>
 ): AsyncIterableTransform<T | PartialMessage<T>, T> {
-  return async function* (iterable) {
-    for await (const chunk of iterable) {
-      if (chunk instanceof messageType) {
-        yield chunk;
-      } else {
-        yield new messageType(chunk as PartialMessage<T>);
+  return (iterable) => ({
+    [Symbol.asyncIterator]() {
+      const source = iterable[Symbol.asyncIterator]();
+      function normalize(
+        result: IteratorResult<T | PartialMessage<T>>
+      ): IteratorResult<T> {
+        if (result.done) return result;
+        const value = result.value;
+        return {
+          done: false,
+          value:
+            value instanceof messageType
+              ? value
+              : new messageType(value as PartialMessage<T>),
+        };
       }
-    }
-  };
+      const iterator: AsyncIterator<T> = {
+        next: () => source.next().then(normalize),
+      };
+      const close = source.return;
+      const fail = source.throw;
+      if (close) {
+        iterator.return = (value) => close.call(source, value).then(normalize);
+      }
+      if (fail) {
+        iterator.throw = (reason) => fail.call(source, reason).then(normalize);
+      }
+      return iterator;
+    },
+  });
 }
 
 /**
@@ -944,11 +966,12 @@ export function transformParseEnvelope<T, E>(
  */
 export function transformCompressEnvelope(
   compression: Compression | null,
-  compressMinBytes: number
+  compressMinBytes: number,
+  signal?: AbortSignal
 ): AsyncIterableTransform<EnvelopedMessage, EnvelopedMessage> {
   return async function* (iterable) {
     for await (const env of iterable) {
-      yield await envelopeCompress(env, compression, compressMinBytes);
+      yield await envelopeCompress(env, compression, compressMinBytes, signal);
     }
   };
 }
@@ -964,11 +987,12 @@ export function transformCompressEnvelope(
  */
 export function transformDecompressEnvelope(
   compression: Compression | null,
-  readMaxBytes: number
+  readMaxBytes: number,
+  signal?: AbortSignal
 ): AsyncIterableTransform<EnvelopedMessage, EnvelopedMessage> {
   return async function* (iterable) {
     for await (const env of iterable) {
-      yield await envelopeDecompress(env, compression, readMaxBytes);
+      yield await envelopeDecompress(env, compression, readMaxBytes, signal);
     }
   };
 }
@@ -995,6 +1019,7 @@ export function transformJoinEnvelopes(): AsyncIterableTransform<
  * them into enveloped messages.
  *
  * The iterable raises an error
+ * - if an envelope uses flags outside the allowed mask, when supplied,
  * - if the payload of an enveloped message is larger than readMaxBytes,
  * - if the stream ended before an enveloped message fully arrived,
  * - or if the stream ended with extraneous data.
@@ -1002,74 +1027,19 @@ export function transformJoinEnvelopes(): AsyncIterableTransform<
  * @private Internal code, does not follow semantic versioning.
  */
 export function transformSplitEnvelope(
-  readMaxBytes: number
+  readMaxBytes: number,
+  allowedFlags?: number
 ): AsyncIterableTransform<Uint8Array, EnvelopedMessage> {
-  // append chunk to buffer, returning updated buffer
-  function append(buffer: Uint8Array, chunk: Uint8Array): Uint8Array {
-    const n = new Uint8Array(buffer.byteLength + chunk.byteLength);
-    n.set(buffer);
-    n.set(chunk, buffer.length);
-    return n;
-  }
-
-  // tuple 0: envelope, or undefined if incomplete
-  // tuple 1: remainder of the buffer
-  function shiftEnvelope(
-    buffer: Uint8Array,
-    header: { length: number; flags: number }
-  ): [EnvelopedMessage | undefined, Uint8Array] {
-    if (buffer.byteLength < 5 + header.length) {
-      return [undefined, buffer];
-    }
-    return [
-      { flags: header.flags, data: buffer.subarray(5, 5 + header.length) },
-      buffer.subarray(5 + header.length),
-    ];
-  }
-
-  // undefined: header is incomplete
-  function peekHeader(
-    buffer: Uint8Array
-  ): { length: number; flags: number } | undefined {
-    if (buffer.byteLength < 5) {
-      return undefined;
-    }
-    const view = new DataView(
-      buffer.buffer,
-      buffer.byteOffset,
-      buffer.byteLength
-    );
-    const length = view.getUint32(1); // 4 bytes message length
-    const flags = view.getUint8(0); // first byte is flags
-    return { length, flags };
-  }
-
   return async function* (iterable): AsyncIterable<EnvelopedMessage> {
-    let buffer = new Uint8Array(0);
+    const decoder = new EnvelopeDecoder(readMaxBytes, allowedFlags);
     for await (const chunk of iterable) {
-      buffer = append(buffer, chunk);
-      for (;;) {
-        const header = peekHeader(buffer);
-        if (!header) {
-          break;
-        }
-        assertReadMaxBytes(readMaxBytes, header.length, true);
-        let env: EnvelopedMessage | undefined;
-        [env, buffer] = shiftEnvelope(buffer, header);
-        if (!env) {
-          break;
-        }
-        yield env;
+      decoder.addChunk(chunk);
+      for (let message = decoder.read(); message; message = decoder.read()) {
+        yield message;
       }
     }
-    if (buffer.byteLength > 0) {
-      const header = peekHeader(buffer);
-      let message = "protocol error: incomplete envelope";
-      if (header) {
-        message = `protocol error: promised ${
-          header.length
-        } bytes in enveloped message, got ${buffer.byteLength - 5} bytes`;
-      }
+    const message = decoder.incompleteMessage();
+    if (message) {
       throw new DubboError(message, Code.InvalidArgument);
     }
   };
@@ -1091,47 +1061,56 @@ export async function readAllBytes(
   readMaxBytes: number,
   lengthHint?: number | string | null
 ): Promise<Uint8Array> {
-  const [ok, hint] = parseLengthHint(lengthHint);
-  if (ok) {
-    if (hint > readMaxBytes) {
-      assertReadMaxBytes(readMaxBytes, hint, true);
-    }
-    const buffer = new Uint8Array(hint);
-    let offset = 0;
-    for await (const chunk of iterable) {
-      if (offset + chunk.byteLength > hint) {
+  const [hasLength, hint] = parseLengthHint(lengthHint);
+  if (hasLength) assertReadMaxBytes(readMaxBytes, hint, true);
+  const limit = hasLength ? hint : readMaxBytes;
+  let buffer = new Uint8Array(0);
+  let count = 0;
+  const iterator = iterable[Symbol.asyncIterator]();
+  for (
+    let result = await iterator.next();
+    !result.done;
+    result = await iterator.next()
+  ) {
+    const chunk = result.value;
+    const received = count + chunk.byteLength;
+    try {
+      if (hasLength && received > hint) {
         throw new DubboError(
-          `protocol error: promised ${hint} bytes, received ${
-            offset + chunk.byteLength
-          }`,
+          `protocol error: promised ${hint} bytes, received ${received}`,
           Code.InvalidArgument
         );
       }
-      buffer.set(chunk, offset);
-      offset += chunk.byteLength;
+      assertReadMaxBytes(readMaxBytes, received);
+      if (received > buffer.byteLength) {
+        // Content-Length validates the body but doesn't reserve memory on its own.
+        const capacity = Math.min(
+          limit,
+          Math.max(received, buffer.byteLength * 2)
+        );
+        const grown = new Uint8Array(capacity);
+        grown.set(buffer.subarray(0, count));
+        buffer = grown;
+      }
+      buffer.set(chunk, count);
+    } catch (error) {
+      // Explicitly close the iterator when the downlevel build rejects a chunk.
+      try {
+        await iterator.return?.();
+      } catch {
+        // Preserve the read error if cleanup fails.
+      }
+      throw error;
     }
-    if (offset < hint) {
-      throw new DubboError(
-        `protocol error: promised ${hint} bytes, received ${offset}`,
-        Code.InvalidArgument
-      );
-    }
-    return buffer;
+    count = received;
   }
-  const chunks: Uint8Array[] = [];
-  let count = 0;
-  for await (const chunk of iterable) {
-    count += chunk.byteLength;
-    assertReadMaxBytes(readMaxBytes, count);
-    chunks.push(chunk);
+  if (hasLength && count !== hint) {
+    throw new DubboError(
+      `protocol error: promised ${hint} bytes, received ${count}`,
+      Code.InvalidArgument
+    );
   }
-  const all = new Uint8Array(count);
-  let offset = 0;
-  for (let chunk = chunks.shift(); chunk; chunk = chunks.shift()) {
-    all.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return all;
+  return buffer.byteLength === count ? buffer : buffer.slice(0, count);
 }
 
 // parse the lengthHint argument of readAllBytes()
@@ -1142,7 +1121,7 @@ function parseLengthHint(
     return [false, 0];
   }
   const n =
-    typeof lengthHint == "string" ? parseInt(lengthHint, 10) : lengthHint;
+    typeof lengthHint == "string" ? Number.parseInt(lengthHint, 10) : lengthHint;
   if (!Number.isSafeInteger(n) || n < 0) {
     return [false, n];
   }

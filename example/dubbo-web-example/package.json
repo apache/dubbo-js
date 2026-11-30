@@ -7,14 +7,15 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "lint": "eslint src --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "generate": "protoc -I src/util/proto --es_out src/util/gen --es_opt target=ts,import_extension=.js --apache-dubbo-es_out src/util/gen --apache-dubbo-es_opt target=ts,import_extension=.js example.proto"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^1.2.1",
     "@bufbuild/protoc-gen-es": "^1.2.1",
-    "@apachedubbo/dubbo": "3.0.0-alpha",
-    "@apachedubbo/dubbo-web": "3.0.0-alpha",
-    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha",
+    "@apachedubbo/dubbo": "workspace:*",
+    "@apachedubbo/dubbo-web": "workspace:*",
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "workspace:*",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },

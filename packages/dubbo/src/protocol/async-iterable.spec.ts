@@ -17,6 +17,7 @@ import {
   makeIterableAbortable,
   pipe,
   pipeTo,
+  readAllBytes as readBoundedBytes,
   transformCatch,
   transformCompressEnvelope,
   transformDecompressEnvelope,
@@ -616,10 +617,13 @@ describe("transforming asynchronous iterables", () => {
         expect(got).toEqual(goldenEnvelopes);
       });
       it("should honor readMaxBytes", async function () {
-        const it = pipe(
-          createAsyncIterableBytes(goldenBytes),
-          transformSplitEnvelope(3)
-        );
+        const readPayload = jasmine.createSpy("read payload");
+        async function* source() {
+          yield goldenBytes.subarray(0, 5);
+          readPayload();
+          yield goldenBytes.subarray(5);
+        }
+        const it = transformSplitEnvelope(3)(source());
         try {
           await readAll(it);
           fail("expected error");
@@ -629,6 +633,40 @@ describe("transforming asynchronous iterables", () => {
             "[resource_exhausted] message size 4 is larger than configured readMaxBytes 3"
           );
         }
+        expect(readPayload).not.toHaveBeenCalled();
+      });
+      it("keeps empty and non-empty envelopes in order across chunk boundaries", async function () {
+        const empty = { flags: 0x80, data: new Uint8Array(0) };
+        const bytes = await readAllBytes(
+          transformJoinEnvelopes()(
+            createAsyncIterable([empty, goldenEnvelopes[0], empty])
+          )
+        );
+        for (let split = 0; split <= bytes.length; split++) {
+          const input = createAsyncIterable([
+            bytes.subarray(0, split),
+            new Uint8Array(0),
+            bytes.subarray(split),
+          ]);
+          expect(await readAll(transformSplitEnvelope(4)(input))).toEqual([
+            empty,
+            goldenEnvelopes[0],
+            empty,
+          ]);
+        }
+      });
+      it("reports the exact received size of a truncated body", async function () {
+        const input = createAsyncIterable([
+          goldenBytes.subarray(0, 4),
+          goldenBytes.subarray(4, 6),
+          goldenBytes.subarray(6, 7),
+        ]);
+        await expectAsync(readAll(transformSplitEnvelope(4)(input))).toBeRejectedWith(
+          jasmine.objectContaining({
+            code: Code.InvalidArgument,
+            rawMessage: "protocol error: promised 4 bytes in enveloped message, got 2 bytes",
+          })
+        );
       });
     });
   });
@@ -967,7 +1005,45 @@ describe("transforming asynchronous iterables", () => {
         );
       }
     });
+    it("copies chunks before an iterable can reuse its buffer", async function () {
+      async function* input() {
+        const chunk = new Uint8Array(1);
+        for (const byte of [1, 2, 3]) {
+          chunk[0] = byte;
+          yield chunk;
+        }
+      }
+      expect(await readAllBytes(pipe(input(), transformReadAllBytes(3))))
+        .toEqual(new Uint8Array([1, 2, 3]));
+    });
+    it("closes the source when the next chunk exceeds the byte limit", async function () {
+      const close = jasmine.createSpy("close input");
+      async function* input() {
+        try {
+          yield new Uint8Array(2);
+          yield new Uint8Array(3);
+          fail("read past the limit");
+        } finally {
+          close();
+        }
+      }
+      await expectAsync(readBoundedBytes(input(), 4)).toBeRejectedWith(
+        jasmine.objectContaining({ code: Code.ResourceExhausted })
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+    });
     describe("with length hint", function () {
+      it("does not allocate the advertised length before data arrives", async function () {
+        const length = Number.MAX_SAFE_INTEGER;
+        const input = pipe(
+          createAsyncIterable([new Uint8Array(1)]),
+          transformReadAllBytes(length, length)
+        );
+        await expectAsync(readAllBytes(input)).toBeRejectedWithError(
+          DubboError,
+          /promised 9007199254740991 bytes, received 1/
+        );
+      });
       describe("that matches actual length", function () {
         it("should read without error", async function () {
           const it = pipe(

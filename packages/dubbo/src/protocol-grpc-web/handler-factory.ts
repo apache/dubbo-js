@@ -17,6 +17,7 @@ import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
 import type { MethodImplSpec } from "../implementation.js";
 import { createHandlerContext } from "../implementation.js";
+import { getSignalDeadline } from "../protocol/signals.js";
 import { createTrailerSerialization, trailerFlag } from "./trailer.js";
 import {
   headerAcceptEncoding,
@@ -48,7 +49,7 @@ import {
   transformJoinEnvelopes,
   untilFirst,
 } from "../protocol/async-iterable.js";
-import { compressionNegotiate } from "../protocol/compression.js";
+import { compressedFlag, compressionNegotiate } from "../protocol/compression.js";
 import { contentTypeMatcher } from "../protocol/content-type-matcher.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
 import type { EnvelopedMessage } from "../protocol/envelope.js";
@@ -129,7 +130,7 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       ...spec,
       requestMethod: req.method,
       protocolName,
-      timeoutMs: timeout.timeoutMs,
+      timeoutMs: timeout.timeoutMs ?? opt.defaultTimeoutMs,
       shutdownSignal: opt.shutdownSignal,
       requestSignal: req.signal,
       requestHeader: req.header,
@@ -158,8 +159,12 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
         if (timeout.error) throw timeout.error;
         return undefined;
       }),
-      transformSplitEnvelope(opt.readMaxBytes),
-      transformDecompressEnvelope(compression.request, opt.readMaxBytes),
+      transformSplitEnvelope(opt.readMaxBytes, compressedFlag | trailerFlag),
+      transformDecompressEnvelope(
+        compression.request,
+        opt.readMaxBytes,
+        context.signal
+      ),
       transformParseEnvelope(
         serialization.getI(type.binary),
         trailerFlag
@@ -168,6 +173,12 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       ),
       transformInvokeImplementation<I, O>(spec, context),
       transformSerializeEnvelope(serialization.getO(type.binary)),
+      transformCompressEnvelope(
+        compression.response,
+        opt.compressMinBytes,
+        context.signal
+      ),
+      // Emit trailers even if the compressor failed or timed out.
       transformCatchFinally<EnvelopedMessage>((e) => {
         context.abort();
         if (e instanceof DubboError) {
@@ -189,7 +200,6 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
           data: trailerSerialization.serialize(context.responseTrailer),
         };
       }),
-      transformCompressEnvelope(compression.response, opt.compressMinBytes),
       transformJoinEnvelopes()
     );
     return {
@@ -199,6 +209,9 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       // them to the wire.
       body: await untilFirst(outputIt),
       header: context.responseHeader,
+      writeDeadline: getSignalDeadline(context.signal),
+      getRpcStatus: () =>
+        Number(context.responseTrailer.get(headerGrpcStatus)) as Code | 0,
     };
   };
 }

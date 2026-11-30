@@ -20,6 +20,7 @@ import type {
   ServiceType,
 } from "@bufbuild/protobuf";
 import { requestHeaderWithCompression } from "./request-header.js";
+import { headerGrpcStatus } from "./headers.js";
 import { validateResponseWithCompression } from "./validate-response.js";
 import { validateTrailer } from "./validate-trailer.js";
 import { Code } from "../code.js";
@@ -43,15 +44,19 @@ import {
   transformNormalizeMessage,
 } from "../protocol/async-iterable.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
+import { compressedFlag } from "../protocol/compression.js";
 import { runUnaryCall, runStreamingCall } from "../protocol/run-call.js";
+import { createConsumerCallMetrics } from "../protocol/rpc-metrics.js";
 import { createMethodSerializationLookup } from "../protocol/serialization.js";
 import type { CommonTransportOptions } from "../protocol/transport-options.js";
 import type { Transport } from "../transport.js";
+import type { TripleClientServiceOptions } from "../protocol-triple/client-service-options.js";
 
 /**
  * Create a Transport for the gRPC protocol.
  */
 export function createTransport(opt: CommonTransportOptions): Transport {
+  const metrics = createConsumerCallMetrics(opt.observableOptions, "grpc");
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -62,7 +67,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: PartialMessage<I>
+      input: PartialMessage<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<UnaryResponse<I, O>> {
       const serialization = createMethodSerializationLookup(
         method,
@@ -85,16 +91,20 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             timeoutMs,
             header,
             opt.acceptCompression,
-            opt.sendCompression
+            opt.sendCompression,
+            serviceOptions
           ),
           message: input instanceof method.I ? input : new method.I(input),
         },
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
             header: req.header,
+            timeoutHeader: "grpc-timeout",
             signal: req.signal,
+            dispatch: serviceOptions?.dispatch,
             body: pipe(
               createAsyncIterable([req.message]),
               transformSerializeEnvelope(
@@ -102,7 +112,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               ),
               transformCompressEnvelope(
                 opt.sendCompression,
-                opt.compressMinBytes
+                opt.compressMinBytes,
+                req.signal
               ),
               transformJoinEnvelopes(),
               {
@@ -110,19 +121,24 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               }
             ),
           });
-          const { compression } = validateResponseWithCompression(
+          const { compression, foundStatus } = validateResponseWithCompression(
             opt.acceptCompression,
             uRes.status,
             uRes.header
           );
           const message = await pipeTo(
             uRes.body,
-            transformSplitEnvelope(opt.readMaxBytes),
-            transformDecompressEnvelope(compression ?? null, opt.readMaxBytes),
+            transformSplitEnvelope(opt.readMaxBytes, compressedFlag),
+            transformDecompressEnvelope(
+              compression ?? null,
+              opt.readMaxBytes,
+              req.signal
+            ),
             transformParseEnvelope<O>(serialization.getO(opt.useBinaryFormat)),
             async (iterable) => {
               let message: O | undefined;
               for await (const chunk of iterable) {
+                assertMessageAllowed(foundStatus);
                 if (message !== undefined) {
                   throw new DubboError(
                     "protocol error: received extra output message for unary method",
@@ -135,7 +151,7 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             },
             { propagateDownStreamError: false }
           );
-          validateTrailer(uRes.trailer);
+          validateTrailer(uRes.trailer, uRes.header);
           if (message === undefined) {
             throw new DubboError(
               "protocol error: missing output message for unary method",
@@ -162,7 +178,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: AsyncIterable<I>
+      input: AsyncIterable<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
       const serialization = createMethodSerializationLookup(
         method,
@@ -170,6 +187,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
         opt.jsonOptions,
         opt
       );
+      const record = metrics?.(service.typeName, method.name, serviceOptions);
+      const onStreamComplete = serviceOptions?.onStreamComplete;
       return runStreamingCall<I, O>({
         interceptors: opt.interceptors,
         signal,
@@ -185,18 +204,25 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             timeoutMs,
             header,
             opt.acceptCompression,
-            opt.sendCompression
+            opt.sendCompression,
+            serviceOptions
           ),
-          message: pipe(input, transformNormalizeMessage(method.I), {
-            propagateDownStreamError: true,
-          }),
+          message: input,
         },
-        next: async (req: StreamRequest<I, O>) => {
+        onComplete: onStreamComplete
+          ? (code, error) => {
+              onStreamComplete(code, error);
+              record?.(code);
+            }
+          : record,
+        next: async (req: StreamRequest<I, O>, onBodyError) => {
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
             header: req.header,
+            timeoutHeader: "grpc-timeout",
             signal: req.signal,
+            dispatch: serviceOptions?.dispatch,
             body: pipe(
               req.message,
               transformNormalizeMessage(method.I),
@@ -205,7 +231,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               ),
               transformCompressEnvelope(
                 opt.sendCompression,
-                opt.compressMinBytes
+                opt.compressMinBytes,
+                req.signal
               ),
               transformJoinEnvelopes(),
               { propagateDownStreamError: true }
@@ -216,23 +243,31 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             uRes.status,
             uRes.header
           );
+          if (!foundStatus) {
+            uRes.onBodyError?.((error) => {
+              // A received gRPC status still goes through protocol validation.
+              if (!uRes.trailer.has(headerGrpcStatus)) onBodyError(error);
+            });
+          }
           const res: StreamResponse<I, O> = {
             ...req,
             header: uRes.header,
             trailer: uRes.trailer,
             message: pipe(
               uRes.body,
-              transformSplitEnvelope(opt.readMaxBytes),
+              transformSplitEnvelope(opt.readMaxBytes, compressedFlag),
               transformDecompressEnvelope(
                 compression ?? null,
-                opt.readMaxBytes
+                opt.readMaxBytes,
+                req.signal
               ),
               transformParseEnvelope(serialization.getO(opt.useBinaryFormat)),
               async function* (iterable) {
-                yield* iterable;
-                if (!foundStatus) {
-                  validateTrailer(uRes.trailer);
+                for await (const message of iterable) {
+                  assertMessageAllowed(foundStatus);
+                  yield message;
                 }
+                validateTrailer(uRes.trailer, uRes.header);
               },
               { propagateDownStreamError: true }
             ),
@@ -242,4 +277,13 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       });
     },
   };
+}
+
+function assertMessageAllowed(foundStatus: boolean): void {
+  if (foundStatus) {
+    throw new DubboError(
+      "protocol error: extra data for trailers-only response",
+      Code.InvalidArgument
+    );
+  }
 }

@@ -14,6 +14,7 @@
 
 import type * as http from "http";
 import type * as http2 from "http2";
+import { constants as http2Constants } from "http2";
 import type * as stream from "stream";
 import type { JsonValue } from "@bufbuild/protobuf";
 import { Code, DubboError } from "@apachedubbo/dubbo";
@@ -21,6 +22,7 @@ import type {
   UniversalServerRequest,
   UniversalServerResponse,
 } from "@apachedubbo/dubbo/protocol";
+import { abortWithReason, createDeadlineSignal } from "@apachedubbo/dubbo/protocol";
 import {
   nodeHeaderToWebHeader,
   webHeaderToNodeHeaders,
@@ -65,14 +67,16 @@ export type NodeServerResponse = (
 };
 
 /**
- * Converts a UniversalServerRequest to a Node.js server request.
+ * Converts a Node.js server request to a UniversalServerRequest.
+ * The response supplies the lifetime of an HTTP/1.1 call after request EOF.
  * This function helps to implement adapters to server frameworks running
  * on Node.js. Please be careful using this function in your own code, as we
  * may have to make changes to it in the future.
  */
 export function universalRequestFromNodeRequest(
   nodeRequest: NodeServerRequest,
-  parsedJsonBody: JsonValue | undefined
+  parsedJsonBody: JsonValue | undefined,
+  nodeResponse?: NodeServerResponse
 ): UniversalServerRequest {
   const encrypted =
     "encrypted" in nodeRequest.socket && nodeRequest.socket.encrypted;
@@ -81,11 +85,25 @@ export function universalRequestFromNodeRequest(
     "authority" in nodeRequest
       ? nodeRequest.authority
       : nodeRequest.headers.host;
-  const pathname = nodeRequest.url ?? "";
   if (authority === undefined) {
     throw new DubboError(
       "unable to determine request authority from Node.js server request",
-      Code.Internal
+      Code.InvalidArgument
+    );
+  }
+  let url: string;
+  try {
+    url = new URL(
+      nodeRequest.url ?? "",
+      `${protocol}://${authority}`
+    ).toString();
+  } catch (error) {
+    throw new DubboError(
+      "invalid request URL",
+      Code.InvalidArgument,
+      undefined,
+      undefined,
+      error
     );
   }
   const body =
@@ -96,32 +114,33 @@ export function universalRequestFromNodeRequest(
   if ("stream" in nodeRequest) {
     // HTTP/2 has error codes we want to honor
     nodeRequest.once("close", () => {
-      const err = dubboErrorFromH2ResetCode(nodeRequest.stream.rstCode);
-      if (err !== undefined) {
-        abortController.abort(err);
-      } else {
-        abortController.abort();
-      }
+      abortWithReason(abortController, dubboErrorFromH2ResetCode(nodeRequest.stream.rstCode));
     });
   } else {
     // HTTP/1.1 does not have error codes, but Node.js has ECONNRESET
+    // IncomingMessage closes at request EOF, which can precede the response.
+    const lifetime = nodeResponse ?? nodeRequest;
     const onH1Error = (e: Error) => {
       nodeRequest.off("error", onH1Error);
-      nodeRequest.off("close", onH1Close);
-      abortController.abort(dubboErrorFromNodeReason(e));
+      lifetime.off("close", onH1Close);
+      abortWithReason(abortController, dubboErrorFromNodeReason(e));
     };
     const onH1Close = () => {
       nodeRequest.off("error", onH1Error);
-      nodeRequest.off("close", onH1Close);
-      abortController.abort();
+      abortWithReason(
+        abortController,
+        nodeRequest.errored
+          ? dubboErrorFromNodeReason(nodeRequest.errored)
+          : undefined
+      );
     };
     nodeRequest.once("error", onH1Error);
-    nodeRequest.once("close", onH1Close);
+    lifetime.once("close", onH1Close);
   }
   return {
     httpVersion: nodeRequest.httpVersion,
     method: nodeRequest.method ?? "",
-    url: new URL(pathname, `${protocol}://${authority}`).toString(),
+    url,
     header: nodeHeaderToWebHeader(nodeRequest.headers),
     body,
     signal: abortController.signal,
@@ -145,12 +164,9 @@ export async function universalResponseToNodeResponse(
         // because we have to give the implementation a chance to
         // set response headers
         if (!nodeResponse.headersSent) {
-          nodeResponse.writeHead(
-            universalResponse.status,
-            webHeaderToNodeHeaders(universalResponse.header)
-          );
+          writeResponseHeaders(nodeResponse, universalResponse);
         }
-        await write(nodeResponse, chunk);
+        await writeResponse(nodeResponse, universalResponse.writeDeadline, chunk);
         if (
           "flush" in nodeResponse &&
           typeof nodeResponse.flush == "function"
@@ -169,75 +185,142 @@ export async function universalResponseToNodeResponse(
       }
     }
     if (!nodeResponse.headersSent) {
-      nodeResponse.writeHead(
-        universalResponse.status,
-        webHeaderToNodeHeaders(universalResponse.header)
-      );
+      writeResponseHeaders(nodeResponse, universalResponse);
     }
     if (universalResponse.trailer) {
       nodeResponse.addTrailers(
         webHeaderToNodeHeaders(universalResponse.trailer)
       );
     }
-    await new Promise<void>((resolve) => {
-      // The npm package "compression" crashes when a callback is passed to end()
-      // https://github.com/expressjs/compression/blob/ad5113b98cafe1382a0ece30bb4673707ac59ce7/index.js#L115
-      nodeResponse.once("end", resolve);
-      nodeResponse.end();
-    });
+    await writeResponse(nodeResponse, universalResponse.writeDeadline);
   } catch (e) {
-    throw dubboErrorFromNodeReason(e);
+    const error = dubboErrorFromNodeReason(e);
+    universalResponse.onComplete?.(
+      error.code === Code.Aborted ? Code.Canceled : error.code
+    );
+    throw error;
   }
+  universalResponse.onComplete?.();
 }
 
-async function* asyncIterableFromNodeServerRequest(
+function asyncIterableFromNodeServerRequest(
   request: NodeServerRequest
 ): AsyncIterable<Uint8Array> {
-  for await (const chunk of request) {
-    yield chunk;
+  // Stopping a body read must leave the response writable for the final status.
+  if (typeof request.iterator === "function") {
+    return request.iterator({
+      destroyOnReturn: false,
+    }) as AsyncIterable<Uint8Array>;
   }
+  // Node 16.0 predates Readable.iterator(). Do not forward the default
+  // iterator's return(), which would destroy the request and its socket.
+  return {
+    [Symbol.asyncIterator]() {
+      const iterator = request[Symbol.asyncIterator]() as AsyncIterator<Uint8Array>;
+      return { next: () => iterator.next() };
+    },
+  };
 }
 
-function write(stream: stream.Writable, data: Uint8Array): Promise<void> {
+function writeResponseHeaders(
+  response: NodeServerResponse,
+  universalResponse: UniversalServerResponse
+) {
+  let headers = webHeaderToNodeHeaders(universalResponse.header);
+  if (!("stream" in response) && response.req?.complete === false) {
+    // Finish writing the response before closing a connection with a body
+    // still on the wire.
+    headers = { ...headers, connection: "close" };
+  }
+  response.writeHead(universalResponse.status, headers);
+}
+
+function writeResponse(
+  response: NodeServerResponse,
+  deadline: number | undefined,
+  data?: Uint8Array
+): Promise<void> {
+  const writable: stream.Writable =
+    "stream" in response ? response.stream : response;
+  const ending = data === undefined;
+  const event = ending ? "finish" : "drain";
+  const source = ending ? writable : response;
   return new Promise<void>((resolve, reject) => {
-    if (stream.errored) {
-      return error(stream.errored);
+    let settled = false;
+    let writeTimeout: ReturnType<typeof createDeadlineSignal> | undefined;
+    if (writable.errored) return fail(writable.errored);
+    if (ending && writable.writableFinished) return complete();
+    if (writable.destroyed || (!ending && response.writableEnded)) {
+      return closed();
     }
-
-    stream.once("error", error);
-
-    stream.once("drain", drain);
-    // flushed == false: the stream wishes for the calling code to wait for
-    // the 'drain' event to be emitted before continuing to write additional
-    // data.
-    const flushed = stream.write(data, "binary", function (err) {
-      if (err && !flushed) {
-        // We are never getting a "drain" nor an "error" event if the stream
-        // has already ended (ERR_STREAM_WRITE_AFTER_END), so we have to
-        // resolve our promise in this callback.
-        error(err);
-        // However, once we do that (and remove our event listeners), we _do_
-        // get an "error" event, which ends up as an uncaught exception.
-        // We silence this error specifically with the following listener.
-        // All of this seems very fragile.
-        stream.once("error", () => {
-          //
-        });
+    writable.once("error", fail);
+    writable.once("close", closed);
+    source.once(event, complete);
+    try {
+      if (ending) {
+        // Express compression does not support a callback passed to end().
+        response.end();
+      } else if (
+        response.write(data, "binary", (error) => {
+          if (error && !settled) {
+            // The callback can precede the corresponding error event.
+            writable.once("error", () => undefined);
+            if (writable.destroyed) closed(error);
+            else fail(error);
+          }
+        })
+      ) {
+        complete();
       }
-    });
-    if (flushed) {
-      drain();
+      if (!settled && deadline !== undefined) {
+        // Try to flush a terminal status even when the handler has already
+        // timed out. Only cancel once the native write remains pending.
+        writeTimeout = createDeadlineSignal(
+          Math.max(1, deadline - performance.now())
+        );
+        writeTimeout.signal.addEventListener("abort", expire, { once: true });
+      }
+    } catch (error) {
+      fail(error);
     }
 
-    function error(err: Error) {
-      stream.off("error", error);
-      stream.off("drain", drain);
-      reject(err);
+    function cleanup() {
+      settled = true;
+      writeTimeout?.cleanup();
+      writeTimeout?.signal.removeEventListener("abort", expire);
+      writable.off("error", fail);
+      writable.off("close", closed);
+      source.off(event, complete);
     }
 
-    function drain() {
-      stream.off("error", error);
-      stream.off("drain", drain);
+    function expire() {
+      fail(new DubboError("response write deadline expired", Code.DeadlineExceeded));
+      if ("stream" in response) {
+        response.stream.close(http2Constants.NGHTTP2_CANCEL);
+      } else {
+        response.destroy();
+      }
+    }
+
+    function closed(cause?: unknown) {
+      fail(
+        new DubboError(
+          "response closed before completion",
+          Code.Aborted,
+          undefined,
+          undefined,
+          cause
+        )
+      );
+    }
+
+    function fail(error: unknown) {
+      cleanup();
+      reject(error);
+    }
+
+    function complete() {
+      cleanup();
       resolve();
     }
   });

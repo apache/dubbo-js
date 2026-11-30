@@ -19,8 +19,23 @@ dist
 lib
 /tmp
 /out-tsc
-.tmp/*
-.*.out
+.tmp/
+/work/
+*.tsbuildinfo
+*.class
+*.jar
+*.war
+*.tgz
+
+# runtime and test output
+*.out
+*.log
+*.pid
+*.jfr
+coverage/
+.nyc_output/
+*.tmp
+*.swp
 
 # dependencies
 node_modules
@@ -45,12 +60,6 @@ node_modules
 # misc
 /.sass-cache
 /connect.lock
-/coverage
-/libpeerconnection.log
-npm-debug.log
-yarn-error.log
-.pnpm-debug.log
-testem.log
 /typings
 dj_lint
 

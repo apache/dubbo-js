@@ -158,24 +158,20 @@ function whichProtocols(
   if (base && !options) {
     return base;
   }
-  const opt: DubboRouterOptions = base
-    ? {
-        ...validateUniversalHandlerOptions(base.options),
-        ...options,
-      }
-    : {
-        ...options,
-        ...validateUniversalHandlerOptions(options ?? {}),
-      };
+  const merged = { ...base?.options, ...options };
+  const opt: DubboRouterOptions = {
+    ...merged,
+    ...validateUniversalHandlerOptions(merged),
+  };
 
   const protocols: ProtocolHandlerFactory[] = [];
-  if (options?.grpc !== false) {
+  if (opt.grpc !== false) {
     protocols.push(handlerFactoryGrpc(opt));
   }
-  if (options?.grpcWeb !== false) {
+  if (opt.grpcWeb !== false) {
     protocols.push(handlerFactoryGrpcWeb(opt));
   }
-  if (options?.triple !== false) {
+  if (opt.triple !== false) {
     protocols.push(handlerFactoryTriple(opt));
   }
   if (protocols.length === 0) {

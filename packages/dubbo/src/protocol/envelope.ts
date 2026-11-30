@@ -14,8 +14,13 @@
 
 import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
-import { compressedFlag } from "./compression.js";
+import {
+  compressedFlag,
+  compressWithSignal,
+  decompressWithLimit,
+} from "./compression.js";
 import type { Compression } from "./compression.js";
+import { assertReadMaxBytes } from "./limit-io.js";
 
 /**
  * Represents an Enveloped-Message of the Triple protocol.
@@ -35,6 +40,105 @@ export interface EnvelopedMessage {
   data: Uint8Array;
 }
 
+const headerSize = 5;
+const emptyChunk = new Uint8Array(0);
+
+/**
+ * Incrementally decodes envelopes from byte chunks. Drain read() before
+ * supplying another chunk.
+ * @private Internal code, does not follow semantic versioning.
+ */
+export class EnvelopeDecoder {
+  private readonly header = new Uint8Array(headerSize);
+  private readonly headerView = new DataView(this.header.buffer);
+  private headerBytes = 0;
+  private payloadSize = 0;
+  private payloadBytes = 0;
+  private payload: Uint8Array | undefined;
+  private chunk = emptyChunk;
+  private offset = 0;
+
+  constructor(
+    private readonly readMaxBytes: number,
+    private readonly allowedFlags = 0xff
+  ) {}
+
+  addChunk(chunk: Uint8Array): void {
+    this.chunk = chunk;
+    this.offset = 0;
+  }
+
+  read(): EnvelopedMessage | undefined {
+    if (this.headerBytes < headerSize) {
+      const size = Math.min(
+        headerSize - this.headerBytes,
+        this.chunk.byteLength - this.offset
+      );
+      this.copyBytes(this.header, this.headerBytes, size);
+      this.headerBytes += size;
+      if (this.headerBytes < headerSize) return;
+      const flags = this.header[0];
+      if ((flags & ~this.allowedFlags) !== 0) {
+        throw new DubboError(
+          `protocol error: invalid envelope flags 0x${flags.toString(16).padStart(2, "0")}`,
+          Code.InvalidArgument
+        );
+      }
+      this.payloadSize = this.headerView.getUint32(1);
+      assertReadMaxBytes(this.readMaxBytes, this.payloadSize, true);
+    }
+
+    const size = Math.min(
+      this.payloadSize - this.payloadBytes,
+      this.chunk.byteLength - this.offset
+    );
+    if (size > 0) {
+      const received = this.payloadBytes + size;
+      if (this.payload === undefined || this.payload.byteLength < received) {
+        // Grow with bytes received so the length field alone cannot reserve a
+        // payload, and partial payloads only need amortized linear copying.
+        const capacity = Math.min(
+          this.payloadSize,
+          Math.max(received, (this.payload?.byteLength ?? 0) * 2)
+        );
+        const data = new Uint8Array(capacity);
+        if (this.payload) data.set(this.payload);
+        this.payload = data;
+      }
+      this.copyBytes(this.payload, this.payloadBytes, size);
+      this.payloadBytes = received;
+    }
+    if (this.payloadBytes < this.payloadSize) return;
+
+    const message = {
+      flags: this.header[0],
+      data: this.payload ?? new Uint8Array(0),
+    };
+    this.headerBytes = 0;
+    this.payloadBytes = 0;
+    this.payload = undefined;
+    return message;
+  }
+
+  incompleteMessage(): string | undefined {
+    if (this.headerBytes === 0) return;
+    if (this.headerBytes < headerSize) return "protocol error: incomplete envelope";
+    return `protocol error: promised ${this.payloadSize} bytes in enveloped message, got ${this.payloadBytes} bytes`;
+  }
+
+  private copyBytes(target: Uint8Array, targetOffset: number, size: number): void {
+    if (size === 0) return;
+    const end = this.offset + size;
+    target.set(this.chunk.subarray(this.offset, end), targetOffset);
+    if (end === this.chunk.byteLength) {
+      this.chunk = emptyChunk;
+      this.offset = 0;
+    } else {
+      this.offset = end;
+    }
+  }
+}
+
 /**
  * Create a WHATWG ReadableStream of enveloped messages from a ReadableStream
  * of bytes.
@@ -45,59 +149,61 @@ export interface EnvelopedMessage {
  * @private Internal code, does not follow semantic versioning.
  */
 export function createEnvelopeReadableStream(
-  stream: ReadableStream<Uint8Array>
+  stream: ReadableStream<Uint8Array>,
+  allowedFlags?: number,
+  readMaxBytes = 0xffffffff
 ): ReadableStream<EnvelopedMessage> {
-  let reader: ReadableStreamDefaultReader<Uint8Array>;
-  let buffer = new Uint8Array(0);
+  const decoder = new EnvelopeDecoder(readMaxBytes, allowedFlags);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined =
+    stream.getReader();
 
-  function append(chunk: Uint8Array): void {
-    const n = new Uint8Array(buffer.length + chunk.length);
-    n.set(buffer);
-    n.set(chunk, buffer.length);
-    buffer = n;
-  }
-
-  return new ReadableStream<EnvelopedMessage>({
-    start() {
-      reader = stream.getReader();
-    },
-    async pull(controller): Promise<void> {
-      let header: { length: number; flags: number } | undefined = undefined;
-      for (;;) {
-        if (header === undefined && buffer.byteLength >= 5) {
-          let length = 0;
-          for (let i = 1; i < 5; i++) {
-            length = (length << 8) + buffer[i];
+  return new ReadableStream<EnvelopedMessage>(
+    {
+      async pull(controller): Promise<void> {
+        try {
+          while (reader) {
+            const message = decoder.read();
+            if (message) {
+              controller.enqueue(message);
+              return;
+            }
+            const source = reader;
+            const result = await source.read();
+            if (reader !== source) return;
+            if (result.done) {
+              reader = undefined;
+              source.releaseLock();
+              if (decoder.incompleteMessage()) {
+                controller.error(
+                  new DubboError("premature end of stream", Code.DataLoss)
+                );
+              } else {
+                controller.close();
+              }
+              return;
+            }
+            decoder.addChunk(result.value);
           }
-          header = { flags: buffer[0], length };
+        } catch (reason) {
+          controller.error(reason);
+          void cancelSource(reason).catch(() => undefined);
         }
-        if (header !== undefined && buffer.byteLength >= header.length + 5) {
-          break;
-        }
-        const result = await reader.read();
-        if (result.done) {
-          break;
-        }
-        append(result.value);
-      }
-      if (header === undefined) {
-        if (buffer.byteLength == 0) {
-          controller.close();
-          return;
-        }
-        controller.error(
-          new DubboError("premature end of stream", Code.DataLoss)
-        );
-        return;
-      }
-      const data = buffer.subarray(5, 5 + header.length);
-      buffer = buffer.subarray(5 + header.length);
-      controller.enqueue({
-        flags: header.flags,
-        data,
-      });
+      },
+      cancel: cancelSource,
     },
-  });
+    { highWaterMark: 0 }
+  );
+
+  async function cancelSource(reason: unknown): Promise<void> {
+    const source = reader;
+    if (!source) return;
+    reader = undefined;
+    try {
+      return source.cancel(reason);
+    } finally {
+      source.releaseLock();
+    }
+  }
 }
 
 /**
@@ -110,7 +216,8 @@ export function createEnvelopeReadableStream(
 export async function envelopeCompress(
   envelope: EnvelopedMessage,
   compression: Compression | null,
-  compressMinBytes: number
+  compressMinBytes: number,
+  signal?: AbortSignal
 ): Promise<EnvelopedMessage> {
   let { flags, data } = envelope;
   if ((flags & compressedFlag) === compressedFlag) {
@@ -120,7 +227,7 @@ export async function envelopeCompress(
     );
   }
   if (compression && data.byteLength >= compressMinBytes) {
-    data = await compression.compress(data);
+    data = await compressWithSignal(compression, data, signal);
     flags = flags | compressedFlag;
   }
   return { data, flags };
@@ -131,16 +238,16 @@ export async function envelopeCompress(
  *
  * Raises InvalidArgument if an envelope is compressed, but compression is null.
  *
- * Relies on the provided Compression to raise ResourceExhausted if the
- * *decompressed* message size is larger than readMaxBytes. If the envelope is
- * not compressed, readMaxBytes is not honored.
+ * Raises ResourceExhausted if the decompressed message exceeds readMaxBytes.
+ * The envelope reader enforces the wire size limit before decompression.
  *
  * @private Internal code, does not follow semantic versioning.
  */
 export async function envelopeDecompress(
   envelope: EnvelopedMessage,
   compression: Compression | null,
-  readMaxBytes: number
+  readMaxBytes: number,
+  signal?: AbortSignal
 ): Promise<EnvelopedMessage> {
   let { flags, data } = envelope;
   if ((flags & compressedFlag) === compressedFlag) {
@@ -150,7 +257,7 @@ export async function envelopeDecompress(
         Code.InvalidArgument
       );
     }
-    data = await compression.decompress(data, readMaxBytes);
+    data = await decompressWithLimit(compression, data, readMaxBytes, signal);
     flags = flags ^ compressedFlag;
   }
   return { data, flags };

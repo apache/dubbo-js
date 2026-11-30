@@ -14,6 +14,7 @@
 
 export { createMethodUrl } from "./create-method-url.js";
 export type {
+  ClientRequestDispatch,
   UniversalClientFn,
   UniversalClientRequest,
   UniversalClientResponse,
@@ -26,12 +27,15 @@ export type { UniversalHandler } from "./universal-handler.js";
 export { createUniversalHandlerClient } from "./universal-handler-client.js";
 export { createFetchClient, createFetchHandler } from "./universal-fetch.js";
 export { runUnaryCall, runStreamingCall } from "./run-call.js";
+export { createConsumerCallMetrics } from "./rpc-metrics.js";
 
 // All exports below are private — internal code that does not follow semantic
 // versioning.
 // We will try hard to avoid breaking changes, but if you depend on the
 // following exports, we recommend that you do so with an exact version
 // constraint (no ~ or ^).
+
+export type { CallCompletion } from "./run-call.js";
 
 export {
   createMethodSerializationLookup,
@@ -88,10 +92,19 @@ export {
   transformInvokeImplementation,
 } from "./invoke-implementation.js";
 export {
+  abortSignalError,
+  abortWithReason,
+  checkCallSignal,
+  createCallDeadlineSignal,
   createLinkedAbortController,
   getAbortSignalReason,
   createDeadlineSignal,
+  createDeadlineSignalAt,
+  getSignalDeadline,
+  runWithSignal,
 } from "./signals.js";
+export { prepareRequestTimeout, requestHeadersWithTimeout } from "./request-timeout.js";
+export type { RequestTimeoutHeader } from "./request-timeout.js";
 export {
   assertByteStreamRequest,
   uResponseOk,

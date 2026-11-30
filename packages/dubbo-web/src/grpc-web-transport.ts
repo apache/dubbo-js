@@ -23,6 +23,7 @@ import type {
   ServiceType,
 } from "@bufbuild/protobuf";
 import { Message, MethodKind } from "@bufbuild/protobuf";
+import { Code, DubboError } from "@apachedubbo/dubbo";
 import type {
   Interceptor,
   StreamResponse,
@@ -32,11 +33,14 @@ import type {
 } from "@apachedubbo/dubbo";
 import {
   createClientMethodSerializers,
-  createEnvelopeReadableStream,
+  createConsumerCallMetrics,
+  type CommonTransportOptions,
   createMethodUrl,
   encodeEnvelope,
+  requestHeadersWithTimeout,
   runStreamingCall,
   runUnaryCall,
+  validateReadWriteMaxBytes,
 } from "@apachedubbo/dubbo/protocol";
 import {
   requestHeader,
@@ -46,6 +50,10 @@ import {
   validateTrailer,
 } from "@apachedubbo/dubbo/protocol-grpc-web";
 import { assertFetchApi } from "./assert-fetch-api.js";
+import {
+  openFetchEnvelopeReader,
+  validateFetchResponse,
+} from "./fetch-body.js";
 
 /**
  * Options used to configure the gRPC-web transport.
@@ -53,6 +61,9 @@ import { assertFetchApi } from "./assert-fetch-api.js";
  * See createGrpcWebTransport().
  */
 export interface GrpcWebTransportOptions {
+  /** Opt in to OpenTelemetry measurements for completed calls. */
+  observableOptions?: CommonTransportOptions["observableOptions"];
+
   /**
    * Base URI for all HTTP requests.
    *
@@ -99,6 +110,18 @@ export interface GrpcWebTransportOptions {
   binaryOptions?: Partial<BinaryReadOptions & BinaryWriteOptions>;
 
   /**
+   * Maximum payload size of each response frame, including trailers.
+   * Defaults to 2^32-1 bytes.
+   */
+  readMaxBytes?: number;
+
+  /**
+   * Maximum serialized request message size before framing.
+   * Defaults to 2^32-1 bytes.
+   */
+  writeMaxBytes?: number;
+
+  /**
    * Optional override of the fetch implementation used by the transport.
    */
   fetch?: typeof globalThis.fetch;
@@ -118,8 +141,14 @@ export function createGrpcWebTransport(
   options: GrpcWebTransportOptions
 ): Transport {
   assertFetchApi();
+  const metrics = createConsumerCallMetrics(options.observableOptions, "grpc-web");
   const useBinaryFormat = options.useBinaryFormat ?? true;
   const fetch = options.fetch ?? globalThis.fetch;
+  const limits = validateReadWriteMaxBytes(
+    options.readMaxBytes,
+    options.writeMaxBytes,
+    undefined
+  );
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -136,7 +165,8 @@ export function createGrpcWebTransport(
         method,
         useBinaryFormat,
         options.jsonOptions,
-        options.binaryOptions
+        options.binaryOptions,
+        limits
       );
       return await runUnaryCall<I, O>({
         interceptors: options.interceptors,
@@ -156,42 +186,63 @@ export function createGrpcWebTransport(
           header: requestHeader(useBinaryFormat, timeoutMs, header),
           message: normalize(message),
         },
+        onComplete: metrics?.(service.typeName, method.name),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
+          const body = encodeEnvelope(0, serialize(req.message));
           const response = await fetch(req.url, {
             ...req.init,
-            headers: req.header,
+            headers: requestHeadersWithTimeout(req.header, "grpc-timeout", req.signal),
             signal: req.signal,
-            body: encodeEnvelope(0, serialize(req.message)),
+            body,
           });
-          validateResponse(response.status, response.headers);
+          const { foundStatus } = validateFetchResponse(
+            response,
+            req.signal,
+            validateResponse
+          );
           if (!response.body) {
             throw "missing response body";
           }
-          const reader = createEnvelopeReadableStream(
-            response.body
-          ).getReader();
+          const { reader, close } = openFetchEnvelopeReader(
+            response.body,
+            req.signal,
+            trailerFlag,
+            limits.readMaxBytes
+          );
           let trailer: Headers | undefined;
           let message: O | undefined;
-          for (;;) {
-            const r = await reader.read();
-            if (r.done) {
-              break;
-            }
-            const { flags, data } = r.value;
-            if (flags === trailerFlag) {
-              if (trailer !== undefined) {
-                throw "extra trailer";
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (foundStatus) {
+                throw new DubboError(
+                  "protocol error: extra data for trailers-only response",
+                  Code.InvalidArgument
+                );
               }
-              // Unary responses require exactly one response message, but in
-              // case of an error, it is perfectly valid to have a response body
-              // that only contains error trailers.
-              trailer = trailerParse(data);
-              continue;
+              const { flags, data } = value;
+              if (flags === trailerFlag) {
+                if (trailer !== undefined) {
+                  throw "extra trailer";
+                }
+                // An error response may carry trailers as its only frame.
+                trailer = trailerParse(data);
+                continue;
+              }
+              if (trailer !== undefined) {
+                throw new DubboError(
+                  "protocol error: received extra message after trailer",
+                  Code.InvalidArgument
+                );
+              }
+              if (message !== undefined) {
+                throw "extra message";
+              }
+              message = parse(data);
             }
-            if (message !== undefined) {
-              throw "extra message";
-            }
-            message = parse(data);
+          } finally {
+            close();
           }
           if (trailer === undefined) {
             throw "missing trailer";
@@ -225,53 +276,44 @@ export function createGrpcWebTransport(
         method,
         useBinaryFormat,
         options.jsonOptions,
-        options.binaryOptions
+        options.binaryOptions,
+        limits
       );
 
       async function* parseResponseBody(
-        body: ReadableStream<Uint8Array>,
+        { reader, close }: ReturnType<typeof openFetchEnvelopeReader>,
         foundStatus: boolean,
         trailerTarget: Headers
       ) {
-        const reader = createEnvelopeReadableStream(body).getReader();
-        if (foundStatus) {
-          // A grpc-status: 0 response header was present. This is a "trailers-only"
-          // response (a response without a body and no trailers).
-          //
-          // The spec seems to disallow a trailers-only response for status 0 - we are
-          // lenient and only verify that the body is empty.
-          //
-          // > [...] Trailers-Only is permitted for calls that produce an immediate error.
-          // See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
-          if (!(await reader.read()).done) {
-            throw "extra data for trailers-only";
-          }
-          return;
-        }
         let trailerReceived = false;
-        for (;;) {
-          const result = await reader.read();
-          if (result.done) {
-            break;
-          }
-          const { flags, data } = result.value;
-          if ((flags & trailerFlag) === trailerFlag) {
-            if (trailerReceived) {
-              throw "extra trailer";
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            // A grpc-status in headers means trailers-only, even for status 0.
+            if (foundStatus) {
+              throw "extra data for trailers-only";
             }
-            trailerReceived = true;
-            const trailer = trailerParse(data);
-            validateTrailer(trailer);
-            trailer.forEach((value, key) => trailerTarget.set(key, value));
-            continue;
+            const { flags, data } = value;
+            if ((flags & trailerFlag) === trailerFlag) {
+              if (trailerReceived) {
+                throw "extra trailer";
+              }
+              trailerReceived = true;
+              const trailer = trailerParse(data);
+              validateTrailer(trailer);
+              trailer.forEach((value, key) => trailerTarget.set(key, value));
+              continue;
+            }
+            if (trailerReceived) {
+              throw "extra message";
+            }
+            yield parse(data);
           }
-          if (trailerReceived) {
-            throw "extra message";
-          }
-          yield parse(data);
-          continue;
+        } finally {
+          close();
         }
-        if (!trailerReceived) {
+        if (!foundStatus && !trailerReceived) {
           throw "missing trailer";
         }
       }
@@ -289,7 +331,7 @@ export function createGrpcWebTransport(
         return encodeEnvelope(0, serialize(r.value));
       }
 
-      return runStreamingCall<I, O>({
+      return await runStreamingCall<I, O>({
         interceptors: options.interceptors,
         signal,
         timeoutMs,
@@ -307,23 +349,35 @@ export function createGrpcWebTransport(
           header: requestHeader(useBinaryFormat, timeoutMs, header),
           message: input,
         },
+        onComplete: metrics?.(service.typeName, method.name),
         next: async (req) => {
+          const body = await createRequestBody(req.message);
           const fRes = await fetch(req.url, {
             ...req.init,
-            headers: req.header,
+            headers: requestHeadersWithTimeout(req.header, "grpc-timeout", req.signal),
             signal: req.signal,
-            body: await createRequestBody(req.message),
+            body,
           });
-          const { foundStatus } = validateResponse(fRes.status, fRes.headers);
+          const { foundStatus } = validateFetchResponse(
+            fRes,
+            req.signal,
+            validateResponse
+          );
           if (!fRes.body) {
             throw "missing response body";
           }
           const trailer = new Headers();
+          const reader = openFetchEnvelopeReader(
+            fRes.body,
+            req.signal,
+            trailerFlag,
+            limits.readMaxBytes
+          );
           const res: StreamResponse<I, O> = {
             ...req,
             header: fRes.headers,
             trailer,
-            message: parseResponseBody(fRes.body, foundStatus, trailer),
+            message: parseResponseBody(reader, foundStatus, trailer),
           };
           return res;
         },

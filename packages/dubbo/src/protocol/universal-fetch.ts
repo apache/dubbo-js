@@ -20,6 +20,9 @@ import type {
   UniversalServerRequest,
   UniversalServerResponse,
 } from "./universal.js";
+import { Code } from "../code.js";
+import { DubboError } from "../dubbo-error.js";
+import { requestHeadersWithTimeout } from "./request-timeout.js";
 
 /**
  * Create a universal client function, a minimal abstraction of an HTTP client,
@@ -65,7 +68,7 @@ function universalClientRequestToFetch(req: UniversalClientRequest): Request {
     req.body === undefined ? null : iterableToReadableStream(req.body);
   return new Request(req.url, {
     method: req.method,
-    headers: req.header,
+    headers: requestHeadersWithTimeout(req.header, req.timeoutHeader, req.signal),
     signal: req.signal,
     body,
   });
@@ -101,28 +104,38 @@ function universalServerResponseToFetch(
 ): Response {
   let body: ReadableStream<Uint8Array> | null = null;
   if (res.body !== undefined) {
-    body = iterableToReadableStream(res.body);
+    body = iterableToReadableStream(res.body, res.onComplete);
   }
-  return new Response(body, {
+  const response = new Response(body, {
     status: res.status,
     headers: res.header,
   });
+  if (!body) res.onComplete?.();
+  return response;
 }
 
 function iterableToReadableStream(
-  iterable: AsyncIterable<Uint8Array>
+  iterable: AsyncIterable<Uint8Array>,
+  onComplete?: UniversalServerResponse["onComplete"]
 ): ReadableStream<Uint8Array> {
   const it = iterable[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>(<UnderlyingSource<Uint8Array>>{
     async pull(controller: ReadableByteStreamController) {
-      const r = await it.next();
-      if (r.done === true) {
-        controller.close();
-        return;
+      try {
+        const r = await it.next();
+        if (r.done === true) {
+          controller.close();
+          onComplete?.();
+          return;
+        }
+        controller.enqueue(r.value);
+      } catch (reason) {
+        onComplete?.(DubboError.from(reason, Code.Internal).code);
+        throw reason;
       }
-      controller.enqueue(r.value);
     },
     async cancel(reason) {
+      onComplete?.(DubboError.from(reason, Code.Canceled).code);
       if (it.throw) {
         try {
           await it.throw(reason);
@@ -130,6 +143,8 @@ function iterableToReadableStream(
           // iterator.throw on a generator function rethrows unless the
           // body catches and swallows.
         }
+      } else {
+        await it.return?.();
       }
     },
   });
@@ -140,28 +155,44 @@ function iterableFromReadableStream(
 ): AsyncIterable<Uint8Array> {
   return {
     [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-      const reader = body?.getReader();
+      let reader = body?.getReader();
+      function release(current: ReadableStreamDefaultReader<Uint8Array>) {
+        if (reader === current) {
+          reader = undefined;
+          current.releaseLock();
+        }
+      }
+      async function cancel(reason?: unknown) {
+        const current = reader;
+        if (!current) return;
+        try {
+          return current.cancel(reason);
+        } finally {
+          release(current);
+        }
+      }
       return {
         async next() {
-          if (reader !== undefined) {
-            const r = await reader.read();
-            if (r.done) {
-              return {
-                done: true,
-                value: undefined,
-              };
+          const current = reader;
+          if (!current) return { done: true, value: undefined };
+          try {
+            const result = await current.read();
+            if (result.done) {
+              release(current);
+              return { done: true, value: undefined };
             }
-            return r;
+            return result;
+          } catch (error) {
+            release(current);
+            throw error;
           }
-          return {
-            done: true,
-            value: undefined,
-          };
+        },
+        async return(value: unknown) {
+          await cancel();
+          return { done: true, value };
         },
         async throw(e: unknown) {
-          if (reader !== undefined) {
-            await reader.cancel(e);
-          }
+          await cancel(e);
           return {
             done: true,
             value: undefined,

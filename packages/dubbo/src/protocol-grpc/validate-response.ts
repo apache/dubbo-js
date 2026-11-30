@@ -18,6 +18,7 @@ import { findTrailerError } from "./trailer-status.js";
 import { Code } from "../code.js";
 import { headerEncoding, headerGrpcStatus } from "./headers.js";
 import type { Compression } from "../protocol/compression.js";
+import { parseContentType } from "./content-type.js";
 
 /**
  * Validates response status and header for the gRPC protocol.
@@ -35,6 +36,11 @@ export function validateResponse(
   headers: Headers
 ): { foundStatus: boolean } {
   if (status != 200) {
+    // Dubbo Java sends trailers-only gRPC errors with a non-200 HTTP status.
+    if (parseContentType(headers.get("content-type"))) {
+      const error = findTrailerError(headers);
+      if (error) throw error;
+    }
     throw new DubboError(
       `HTTP ${status}`,
       codeFromHttpStatus(status),

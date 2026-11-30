@@ -51,95 +51,21 @@ import {
   transformParseEnvelope,
 } from "../protocol/async-iterable.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
+import {
+  compressedFlag,
+  compressWithSignal,
+  decompressWithLimit,
+} from "../protocol/compression.js";
 import { runUnaryCall, runStreamingCall } from "../protocol/run-call.js";
+import { createConsumerCallMetrics } from "../protocol/rpc-metrics.js";
 import { createMethodSerializationLookup } from "../protocol/serialization.js";
 import type { Transport } from "../transport.js";
 import type { TripleClientServiceOptions } from './client-service-options.js';
-import { ConsumerMeterCollector, createObservable } from '@apachedubbo/dubbo-observable';
-import type { Observable, ObservableOptions } from '@apachedubbo/dubbo-observable';
-
-/**
- * The Observable service instance.
- */
-let observable: Observable;
-
-/**
- * If the observable service is not initialized, initialize it
- * @param observableOptions
- */
-function initObservable(observableOptions?: ObservableOptions) {
-  if (!observable) {
-    observable = createObservable(observableOptions);
-    observable.start();
-    // TODO: observable.shutdown()
-  }
-}
-
 /**
  * Create a Transport for the Connect protocol.
  */
 export function createTransport(opt: CommonTransportOptions): Transport {
-  if (opt?.observableOptions?.enable) {
-    // Enable and init observable service.
-    initObservable(opt.observableOptions);
-
-    const consumerMeterCollector = new ConsumerMeterCollector({
-      name: "DubboJS Consumer Metrics Collector",
-      version: "v1.0.0"
-    });
-
-    opt.interceptors = opt.interceptors || [];
-    opt.interceptors.push((next) => async (req) => {
-      const contentType = req.header.get("content-type") ?? "";
-      const serviceVersion = req.header.get("tri-service-version") ?? "";
-      const serviceGroup = req.header.get("tri-service-group") ?? "";
-      const protocolVersion = req.header.get("tri-protocol-version") ?? "";
-
-      // Total number of collection send request
-      consumerMeterCollector.consumerRequest({
-        service: req.service.typeName,
-        method: req.method.name,
-        serviceVersion: serviceVersion,
-        serviceGroup: serviceGroup,
-        protocolVersion: protocolVersion,
-        protocol: contentType,
-      });
-
-      const start = new Date().getTime();
-      try {
-        const response = await next(req);
-        const end = new Date().getTime();
-        const rt = end - start;
-
-        // Total number of collection successful request
-        consumerMeterCollector.consumerRequestSucceed({
-          service: response.service.typeName,
-          method: response.method.name,
-          serviceVersion: serviceVersion,
-          serviceGroup: serviceGroup,
-          protocolVersion: protocolVersion,
-          protocol: contentType,
-          rt: rt
-        })
-        return response;
-      } catch (e) {
-        const end = new Date().getTime();
-        const rt = end - start;
-        // Total number of collection fail request
-        consumerMeterCollector.consumerRequestFailed({
-          service: req.service.typeName,
-          method: req.method.name,
-          serviceVersion: serviceVersion,
-          serviceGroup: serviceGroup,
-          protocolVersion: protocolVersion,
-          protocol: contentType,
-          rt: rt,
-          error: String(e)
-        })
-        throw e;
-      }
-    });
-  }
+  const metrics = createConsumerCallMetrics(opt.observableOptions, "connect");
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -181,6 +107,7 @@ export function createTransport(opt: CommonTransportOptions): Transport {
           message:
             message instanceof method.I ? message : new method.I(message),
         },
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
           let requestBody = serialization
             .getI(opt.useBinaryFormat)
@@ -189,7 +116,11 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             opt.sendCompression &&
             requestBody.byteLength > opt.compressMinBytes
           ) {
-            requestBody = await opt.sendCompression.compress(requestBody);
+            requestBody = await compressWithSignal(
+              opt.sendCompression,
+              requestBody,
+              req.signal
+            );
             req.header.set(headerUnaryEncoding, opt.sendCompression.name);
           } else {
             req.header.delete(headerUnaryEncoding);
@@ -211,6 +142,7 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             url: req.url,
             method: req.init.method ?? "POST",
             header: req.header,
+            timeoutHeader: "tri-service-timeout",
             signal: req.signal,
             body,
           });
@@ -231,9 +163,11 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             { propagateDownStreamError: false }
           );
           if (compression) {
-            responseBody = await compression.decompress(
+            responseBody = await decompressWithLimit(
+              compression,
               responseBody,
-              opt.readMaxBytes
+              opt.readMaxBytes,
+              req.signal
             );
           }
           if (isUnaryError) {
@@ -266,7 +200,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: AsyncIterable<I>
+      input: AsyncIterable<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
       const serialization = createMethodSerializationLookup(
         method,
@@ -297,17 +232,18 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             timeoutMs,
             header,
             opt.acceptCompression,
-            opt.sendCompression
+            opt.sendCompression,
+            serviceOptions
           ),
-          message: pipe(input, transformNormalizeMessage(method.I), {
-            propagateDownStreamError: true,
-          }),
+          message: input,
         },
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: StreamRequest<I, O>) => {
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
             header: req.header,
+            timeoutHeader: "tri-service-timeout",
             signal: req.signal,
             body: pipe(
               req.message,
@@ -317,7 +253,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               ),
               transformCompressEnvelope(
                 opt.sendCompression,
-                opt.compressMinBytes
+                opt.compressMinBytes,
+                req.signal
               ),
               transformJoinEnvelopes(),
               { propagateDownStreamError: true }
@@ -335,10 +272,11 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             trailer: new Headers(),
             message: pipe(
               uRes.body,
-              transformSplitEnvelope(opt.readMaxBytes),
+              transformSplitEnvelope(opt.readMaxBytes, compressedFlag | endStreamFlag),
               transformDecompressEnvelope(
                 compression ?? null,
-                opt.readMaxBytes
+                opt.readMaxBytes,
+                req.signal
               ),
               transformParseEnvelope(
                 serialization.getO(opt.useBinaryFormat),

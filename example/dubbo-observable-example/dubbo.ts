@@ -1,13 +1,22 @@
-import type { DubboRouter } from "@apachedubbo/dubbo";
-import { ExampleService } from "./gen/example_dubbo";
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements. See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-export default (router: DubboRouter) =>
-  // registers apache.dubbo.demo.example.v1
-  router.service(ExampleService, {
-    // implements rpc Say
-    async say(req) {
-      return {
-        sentence: `You said: ${req.sentence}`,
-      };
-    },
-  }, { serviceGroup: 'dubbo', serviceVersion: '1.0.0' });
+import type { ServiceImpl } from "@apachedubbo/dubbo";
+import type { ExampleService } from "./gen/example_dubbo.js";
+
+export const scope = { group: "dubbo", version: "1.0.0" };
+export const implementation: ServiceImpl<typeof ExampleService> = {
+  say: ({ sentence }) => ({ sentence: `You said: ${sentence}` }),
+};

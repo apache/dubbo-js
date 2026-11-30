@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import * as http2 from "http2";
+import * as http from "node:http";
+import * as http2 from "node:http2";
 import { Message, MethodKind, proto3 } from "@bufbuild/protobuf";
 import { createPromiseClient, createRouterTransport } from "@apachedubbo/dubbo";
 import type { DubboRouter } from "@apachedubbo/dubbo";
@@ -60,40 +61,72 @@ describe("node readme", function () {
     },
   } as const;
 
-  const optionsHttp2 = {
-    baseUrl: "https://demo.connect.build",
-    httpVersion: "2" as const,
-  };
-  const optionsHttp1 = {
-    baseUrl: "https://demo.connect.build",
-    httpVersion: "1.1" as const,
-  };
+  function routes(router: DubboRouter) {
+    router.rpc(ElizaService, ElizaService.methods.say, async (req) => ({
+      sentence: `you said: ${req.sentence}`,
+    }));
+  }
+  const h1 = http.createServer(dubboNodeAdapter({ routes }));
+  const h2 = http2.createServer(dubboNodeAdapter({ routes }));
+  const sessions = new Set<http2.ServerHttp2Session>();
+  h2.on("session", (session) => {
+    sessions.add(session);
+    session.once("close", () => sessions.delete(session));
+  });
+
+  beforeAll(async () => {
+    await Promise.all([
+      new Promise<void>((resolve) => h1.listen(0, "127.0.0.1", resolve)),
+      new Promise<void>((resolve) => h2.listen(0, "127.0.0.1", resolve)),
+    ]);
+  });
+  afterAll(async () => {
+    for (const session of sessions) session.destroy();
+    await Promise.all([
+      new Promise<void>((resolve) => h1.close(() => resolve())),
+      new Promise<void>((resolve) => h2.close(() => resolve())),
+    ]);
+  });
+
+  function baseUrl(server: http.Server | http2.Http2Server) {
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("local readme fixture is not listening");
+    }
+    return `http://127.0.0.1:${address.port}`;
+  }
 
   it("createDubboTransport()", async function () {
     // A transport for clients using the gRPC protocol with Node.js `http` module
     const transport = createDubboTransport({
-      baseUrl: "https://demo.connect.build",
+      baseUrl: baseUrl(h1),
       httpVersion: "1.1",
     });
     const client = createPromiseClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
-    expect(sentence).toBeDefined();
+    expect(sentence).toBe("you said: I feel happy.");
   });
 
   it("createGrpcTransport()", async function () {
     // A transport for clients using the gRPC protocol with Node.js `http2` module
-    const transport = createGrpcTransport(optionsHttp2);
+    const transport = createGrpcTransport({
+      baseUrl: baseUrl(h2),
+      httpVersion: "2",
+    });
     const client = createPromiseClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
-    expect(sentence).toBeDefined();
+    expect(sentence).toBe("you said: I feel happy.");
   });
 
   it("createGrpcWebTransport()", async function () {
     // A transport for clients using the gRPC-web protocol with Node.js `http` module
-    const transport = createGrpcWebTransport(optionsHttp1);
+    const transport = createGrpcWebTransport({
+      baseUrl: baseUrl(h1),
+      httpVersion: "1.1",
+    });
     const client = createPromiseClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
-    expect(sentence).toBeDefined();
+    expect(sentence).toBe("you said: I feel happy.");
   });
 
   it("createRouterTransport()", async function () {
@@ -107,7 +140,7 @@ describe("node readme", function () {
         });
       },
       {
-        transport: optionsHttp1,
+        transport: { baseUrl: baseUrl(h1) },
       }
     );
     const client = createPromiseClient(ElizaService, transport);
@@ -117,12 +150,6 @@ describe("node readme", function () {
 
   it("should work as well", async function () {
     let port = -1;
-
-    function routes(router: DubboRouter) {
-      router.rpc(ElizaService, ElizaService.methods.say, async (req) => ({
-        sentence: `you said: ${req.sentence}`,
-      }));
-    }
 
     function startServer() {
       return new Promise<http2.Http2Server>((resolve) => {

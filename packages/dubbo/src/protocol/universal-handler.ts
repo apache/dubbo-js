@@ -22,7 +22,11 @@ import type {
 } from '@bufbuild/protobuf'
 import { MethodKind } from '@bufbuild/protobuf'
 import type { MethodImplSpec, ServiceImplSpec } from '../implementation.js'
-import type { UniversalHandlerFn, UniversalServerRequest } from './universal.js'
+import type {
+  UniversalHandlerFn,
+  UniversalServerRequest,
+  UniversalServerResponse,
+} from './universal.js'
 import { uResponseMethodNotAllowed, uResponseUnsupportedMediaType, uResponseVersionNotSupported } from './universal.js'
 import type { ContentTypeMatcher } from './content-type-matcher.js'
 import { contentTypeMatcher } from './content-type-matcher.js'
@@ -33,6 +37,9 @@ import { DubboError } from '../dubbo-error.js'
 import { Code } from '../code.js'
 import type { ObservableOptions } from '@apachedubbo/dubbo-observable'
 import { ProviderMeterCollector } from '@apachedubbo/dubbo-observable'
+import type { ExpandHandler } from '../protocol-triple/expand-handler.js'
+import { codeFromHttpStatus } from '../protocol-triple/http-status.js'
+import { rpcMetricStatus } from './rpc-metrics.js'
 
 /**
  * Common options for handlers.
@@ -88,6 +95,9 @@ export interface UniversalHandlerOptions {
    * the server responds with the error code InvalidArgument.
    */
   maxTimeoutMs: number;
+
+  /** Server-side deadline for callers that omit the timeout header. */
+  defaultTimeoutMs?: number;
 
   /**
    * To shut down servers gracefully, this option takes an AbortSignal.
@@ -187,6 +197,9 @@ export function validateUniversalHandlerOptions(
     jsonOptions: opt.jsonOptions,
     binaryOptions: opt.binaryOptions,
     maxTimeoutMs,
+    ...(opt.defaultTimeoutMs === undefined
+      ? {}
+      : { defaultTimeoutMs: opt.defaultTimeoutMs }),
     shutdownSignal: opt.shutdownSignal,
     requireConnectProtocolHeader
   };
@@ -266,86 +279,82 @@ export function negotiateProtocol(
       Code.Internal
     );
   }
-  async function protocolNegotiatingHandler(request: UniversalServerRequest) {
+  async function protocolNegotiatingHandler(
+    request: UniversalServerRequest
+  ): Promise<UniversalServerResponse> {
+    const startedAt = performance.now();
     const contentType = request.header.get("Content-Type") ?? "";
-    const serviceVersion = request.header.get("tri-service-version") ?? "";
-    const serviceGroup = request.header.get("tri-service-group") ?? "";
-    const protocolVersion = request.header.get("tri-protocol-version") ?? "";
-
-    // Total number of collection requests
-    meterCollector?.providerRequest({
-      service: service.typeName,
-      method: method.name,
-      serviceVersion: serviceVersion,
-      serviceGroup: serviceGroup,
-      protocolVersion: protocolVersion,
-      protocol: contentType,
-    });
-
-    if (
-      method.kind == MethodKind.BiDiStreaming &&
-      request.httpVersion.startsWith("1.")
-    ) {
-      return {
-        ...uResponseVersionNotSupported,
-        // Clients coded to expect full-duplex connections may hang if they've
-        // mistakenly negotiated HTTP/1.1. To unblock them, we must close the
-        // underlying TCP connection.
-        header: new Headers({ Connection: "close" }),
-      };
-    }
     const matchingMethod = protocolHandlers.filter((h) =>
       h.allowedMethods.includes(request.method)
     );
-    if (matchingMethod.length == 0) {
-      return uResponseMethodNotAllowed;
-    }
-    // If Content-Type is unset but only one handler matches, use it.
-    if (matchingMethod.length == 1 && contentType === "") {
-      const onlyMatch = matchingMethod[0];
-      return onlyMatch(request);
-    }
-    const matchingContentTypes = matchingMethod.filter((h) =>
-      h.supportedContentType(contentType)
-    );
-    if (matchingContentTypes.length == 0) {
-      return uResponseUnsupportedMediaType;
-    }
-    const firstMatch = matchingContentTypes[0];
-    const start = new Date().getTime();
-    const result = firstMatch(request);
-    const end = new Date().getTime();
-    const rt = end - start;
+    const selected =
+      matchingMethod.length === 1 && contentType === ""
+        ? matchingMethod[0]
+        : matchingMethod.find((h) => h.supportedContentType(contentType));
+    const attributes = {
+      service: service.typeName,
+      method: method.name,
+      serviceVersion: handler.serviceVersion ?? "",
+      serviceGroup: handler.serviceGroup ?? "",
+      protocolVersion:
+        request.header.get("tri-protocol-version") === "1" ? "1" : "",
+      protocol: selected?.protocolNames[0] ?? "unknown",
+    };
+    meterCollector.providerRequest(attributes);
 
-    return result.then(response => {
-      // Total number of collection successful requests
-      meterCollector.providerRequestSucceed({
-        service: service.typeName,
-        method: method.name,
-        serviceVersion: serviceVersion,
-        serviceGroup: serviceGroup,
-        protocolVersion: protocolVersion,
-        protocol: contentType,
-        rt: rt
-      })
-      return response
-    }).catch(e => {
-      // Total number of collection failed requests
-      meterCollector.providerRequestFailed({
-        service: service.typeName,
-        method: method.name,
-        serviceVersion: serviceVersion,
-        serviceGroup: serviceGroup,
-        protocolVersion: protocolVersion,
-        protocol: contentType,
-        rt: rt,
-        error: String(e)
-      })
-      return e;
-    });
+    let completed = false;
+    function record(code: Code | 0) {
+      if (completed) return;
+      completed = true;
+      const outcome = { ...attributes, "rpc.status_code": rpcMetricStatus(code) };
+      meterCollector.providerRequestDuration(
+        performance.now() - startedAt,
+        outcome
+      );
+      if (code === 0) {
+        meterCollector.providerRequestSucceed(outcome);
+      } else {
+        meterCollector.providerRequestFailed(outcome);
+      }
+    }
+
+    let response: UniversalServerResponse;
+    try {
+      if (
+        method.kind === MethodKind.BiDiStreaming &&
+        request.httpVersion.startsWith("1.")
+      ) {
+        response = {
+          ...uResponseVersionNotSupported,
+          // Clients that expect full-duplex connections can hang on HTTP/1.1.
+          header: new Headers({ Connection: "close" }),
+        };
+      } else if (matchingMethod.length === 0) {
+        response = uResponseMethodNotAllowed;
+      } else if (selected === undefined) {
+        response = uResponseUnsupportedMediaType;
+      } else {
+        response = await selected(request);
+      }
+    } catch (reason) {
+      record(DubboError.from(reason, Code.Internal).code);
+      throw reason;
+    }
+
+    return {
+      ...response,
+      onComplete(deliveryError) {
+        if (completed) return;
+        record(
+          deliveryError ?? response.getRpcStatus?.() ??
+          (response.status >= 400 ? codeFromHttpStatus(response.status) : 0)
+        );
+        response.onComplete?.(deliveryError);
+      },
+    };
   }
 
-  return Object.assign(protocolNegotiatingHandler, {
+  const handler: UniversalHandler & Partial<ExpandHandler> = Object.assign(protocolNegotiatingHandler, {
     service,
     method,
     requestPath,
@@ -359,4 +368,5 @@ export function negotiateProtocol(
       .flatMap((h) => h.allowedMethods)
       .filter((value, index, array) => array.indexOf(value) === index),
   });
+  return handler;
 }

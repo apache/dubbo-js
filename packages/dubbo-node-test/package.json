@@ -5,7 +5,14 @@
     "clean": "rm -rf ./dist/esm/*",
     "generate": "buf generate",
     "build": "tsc --project tsconfig.json --module ES2015 --verbatimModuleSyntax --outDir ./dist/esm",
-    "jasmine": "jasmine --config=jasmine.json"
+    "jasmine": "jasmine --config=jasmine.json",
+    "test:interop": "npm run test:java && npm run test:discovery",
+    "test:interop:nacos": "node java/run-nacos-cluster.mjs",
+    "test:java": "node --test java/interop.mjs",
+    "test:discovery": "node --test java/discovery.mjs",
+    "test:stream-retention": "node --expose-gc --test stream-retention.mjs",
+    "test:envelope-fragments": "node --test envelope-fragments.mjs",
+    "test:package": "node package-smoke.mjs"
   },
   "type": "module",
   "types": "./dist/types/index.d.ts",

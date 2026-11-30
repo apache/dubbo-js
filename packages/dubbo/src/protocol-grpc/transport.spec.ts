@@ -19,7 +19,12 @@ import type {
   UniversalClientRequest,
   UniversalClientResponse,
 } from "../protocol/index.js";
-import { createAsyncIterable, encodeEnvelope } from "../protocol/index.js";
+import {
+  createAsyncIterable,
+  encodeEnvelope,
+  pipeTo,
+  sinkAll,
+} from "../protocol/index.js";
 import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
 
@@ -64,6 +69,139 @@ describe("gRPC transport", function () {
     useBinaryFormat: true,
     writeMaxBytes: 0xffffff,
   };
+  describe("response framing", function () {
+    const binary = new StringValue({ value: "abc" }).toBinary();
+
+    for (const [name, flags, header, trailer, code] of [
+      ["missing status", 0, {}, {}, Code.Unknown],
+      [
+        "reserved flags",
+        0x02,
+        {},
+        { "grpc-status": "0" },
+        Code.InvalidArgument,
+      ],
+      [
+        "body after trailers-only headers",
+        0,
+        { "grpc-status": "0" },
+        { "grpc-status": "0" },
+        Code.InvalidArgument,
+      ],
+    ] as const) {
+      it(`should reject ${name} for unary and streaming responses`, async function () {
+        const transport = createTransport({
+          ...defaultOptions,
+          httpClient: async () => ({
+            status: 200,
+            header: new Headers({
+              ...header,
+              "content-type": "application/grpc+proto",
+            }),
+            body: createAsyncIterable([encodeEnvelope(flags, binary)]),
+            trailer: new Headers(trailer),
+          }),
+        });
+        await expectAsync(
+          transport.unary(
+            TestService,
+            TestService.methods.unary,
+            undefined,
+            undefined,
+            undefined,
+            {}
+          )
+        ).toBeRejectedWith(jasmine.objectContaining({ code }));
+        const response = await transport.stream(
+          TestService,
+          TestService.methods.server,
+          undefined,
+          undefined,
+          undefined,
+          createAsyncIterable([])
+        );
+        await expectAsync(pipeTo(response.message, sinkAll())).toBeRejectedWith(
+          jasmine.objectContaining({ code })
+        );
+      });
+    }
+
+    it("should accept an empty stream with grpc-status in the response headers", async function () {
+      const transport = createTransport({
+        ...defaultOptions,
+        httpClient: async () => ({
+          status: 200,
+          header: new Headers({
+            "content-type": "application/grpc+proto",
+            "grpc-status": "0",
+          }),
+          body: createAsyncIterable([]),
+          trailer: new Headers(),
+        }),
+      });
+      const response = await transport.stream(
+        TestService,
+        TestService.methods.server,
+        undefined,
+        undefined,
+        undefined,
+        createAsyncIterable([])
+      );
+      expect(
+        (await response.message[Symbol.asyncIterator]().next()).done
+      ).toBeTrue();
+    });
+
+    it("reports a body failure before a read unless the gRPC status has arrived", async function () {
+      const transportError = new DubboError("socket reset", Code.Unavailable);
+      for (const grpcStatus of [undefined, Code.ResourceExhausted]) {
+        const trailer = new Headers();
+        let reportBodyError: ((error: DubboError) => void) | undefined;
+        const complete = jasmine.createSpy("complete");
+        const transport = createTransport({
+          ...defaultOptions,
+          httpClient: async () => ({
+            status: 200,
+            header: new Headers({ "content-type": "application/grpc+proto" }),
+            body: createAsyncIterable([]),
+            trailer,
+            onBodyError: (listener) => {
+              reportBodyError = listener;
+            },
+          }),
+        });
+        const response = await transport.stream(
+          TestService,
+          TestService.methods.server,
+          undefined,
+          undefined,
+          undefined,
+          createAsyncIterable([]),
+          { onStreamComplete: complete }
+        );
+        if (grpcStatus !== undefined) {
+          trailer.set("grpc-status", String(grpcStatus));
+        }
+        expect(reportBodyError).toBeDefined();
+        reportBodyError?.(transportError);
+        if (grpcStatus === undefined) {
+          expect(complete).toHaveBeenCalledOnceWith(
+            Code.Unavailable,
+            transportError
+          );
+        } else {
+          expect(complete).not.toHaveBeenCalled();
+        }
+        const code = grpcStatus ?? Code.Unavailable;
+        await expectAsync(response.message[Symbol.asyncIterator]().next())
+          .toBeRejectedWith(jasmine.objectContaining({ code }));
+        expect(complete).toHaveBeenCalledOnceWith(
+          code,
+          jasmine.objectContaining({ code })
+        );
+      }
+    });
+  });
   describe("against server responding with an error", function () {
     let httpRequestAborted = false;
     let transport: Transport = null as unknown as Transport;

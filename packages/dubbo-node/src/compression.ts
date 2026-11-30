@@ -23,6 +23,11 @@ const gunzip = promisify(zlib.gunzip);
 const brotliCompress = promisify(zlib.brotliCompress);
 const brotliDecompress = promisify(zlib.brotliDecompress);
 
+// Node forwards these options to the underlying Transform stream.
+type AbortableZlibOptions = Pick<zlib.ZlibOptions, "maxOutputLength"> & {
+  signal?: AbortSignal;
+};
+
 /**
  * The gzip compression algorithm, implemented with the Node.js built-in module
  * zlib. This value can be used for the `sendCompression` and `acceptCompression`
@@ -31,16 +36,16 @@ const brotliDecompress = promisify(zlib.brotliDecompress);
  */
 export const compressionGzip: Compression = {
   name: "gzip",
-  compress(bytes) {
-    return gzip(bytes, {});
+  compress(bytes, signal) {
+    const options: AbortableZlibOptions = { signal };
+    return gzip(bytes, options);
   },
-  decompress(bytes, readMaxBytes) {
-    return wrapZLibErrors(
-      gunzip(bytes, {
-        maxOutputLength: readMaxBytes,
-      }),
-      readMaxBytes
-    );
+  decompress(bytes, readMaxBytes, signal) {
+    const options: AbortableZlibOptions = {
+      maxOutputLength: readMaxBytes,
+      signal,
+    };
+    return wrapZLibErrors(gunzip(bytes, options), readMaxBytes);
   },
 };
 
@@ -52,16 +57,16 @@ export const compressionGzip: Compression = {
  */
 export const compressionBrotli: Compression = {
   name: "br",
-  compress(bytes) {
-    return brotliCompress(bytes, {});
+  compress(bytes, signal) {
+    const options: AbortableZlibOptions = { signal };
+    return brotliCompress(bytes, options);
   },
-  decompress(bytes, readMaxBytes) {
-    return wrapZLibErrors(
-      brotliDecompress(bytes, {
-        maxOutputLength: readMaxBytes,
-      }),
-      readMaxBytes
-    );
+  decompress(bytes, readMaxBytes, signal) {
+    const options: AbortableZlibOptions = {
+      maxOutputLength: readMaxBytes,
+      signal,
+    };
+    return wrapZLibErrors(brotliDecompress(bytes, options), readMaxBytes);
   },
 };
 
@@ -73,6 +78,8 @@ function wrapZLibErrors<T>(
     const { code } = getNodeErrorProps(e);
     // eslint-disable-next-line @typescript-eslint/switch-exhaustiveness-check
     switch (code) {
+      case "ABORT_ERR":
+        break;
       case "ERR_BUFFER_TOO_LARGE":
         e = new DubboError(
           `message is larger than configured readMaxBytes ${readMaxBytes} after decompression`,
@@ -81,6 +88,7 @@ function wrapZLibErrors<T>(
         break;
       case "Z_DATA_ERROR":
       case "ERR_PADDING_2":
+      case "ERR__ERROR_FORMAT_PADDING_2":
         e = new DubboError(
           "decompression failed",
           Code.InvalidArgument,

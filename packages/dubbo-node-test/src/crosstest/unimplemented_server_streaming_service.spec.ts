@@ -39,7 +39,8 @@ describe("unimplemented_server_streaming_service", function () {
         fail("expected to catch an error");
       } catch (e) {
         expect(e).toBeInstanceOf(DubboError);
-        expect(DubboError.from(e).code).toBe(Code.Unimplemented);
+        const error = DubboError.from(e);
+        expect(error.code).withContext(error.message).toBe(Code.Unimplemented);
       }
     });
     it("with callback client", function (done) {
@@ -51,7 +52,9 @@ describe("unimplemented_server_streaming_service", function () {
           fail(`expecting no response, got: ${response.toJsonString()}`);
         },
         (err: DubboError | undefined) => {
-          expect(err?.code).toBe(Code.Unimplemented);
+          expect(err?.code)
+            .withContext(err?.message ?? "missing RPC error")
+            .toBe(Code.Unimplemented);
           done();
         }
       );

@@ -21,8 +21,6 @@ import {
   headerUnaryEncoding,
   headerTimeout,
   headerProtocolVersion,
-  headerServiceVersion,
-  headerServiceGroup,
 } from "./headers.js";
 import { protocolVersion } from "./version.js";
 import {
@@ -32,7 +30,11 @@ import {
   contentTypeUnaryProto,
 } from "./content-type.js";
 import type { Compression } from "../protocol/compression.js";
-import type { TripleClientServiceOptions } from './client-service-options.js';
+import { formatRequestTimeout } from "../protocol/request-timeout.js";
+import {
+  applyTripleServiceHeaders,
+  type TripleClientServiceOptions,
+} from "./client-service-options.js";
 
 /**
  * Creates headers for a Dubbo request.
@@ -47,8 +49,8 @@ export function requestHeader(
   serviceOptions?: TripleClientServiceOptions
 ): Headers {
   const result = new Headers(userProvidedHeaders ?? {});
-  if (timeoutMs !== undefined) {
-    result.set(headerTimeout, `${timeoutMs}`);
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+    result.set(headerTimeout, formatRequestTimeout("tri-service-timeout", timeoutMs));
   }
   result.set(
     headerContentType,
@@ -61,12 +63,7 @@ export function requestHeader(
       : contentTypeStreamJson
   );
   result.set(headerProtocolVersion, protocolVersion);
-  if(serviceOptions?.serviceGroup !== undefined) {
-    result.set(headerServiceGroup, serviceOptions.serviceGroup);
-  }
-  if(serviceOptions?.serviceVersion !== undefined) {
-    result.set(headerServiceVersion, serviceOptions.serviceVersion);
-  }
+  applyTripleServiceHeaders(result, serviceOptions);
   return result;
 }
 

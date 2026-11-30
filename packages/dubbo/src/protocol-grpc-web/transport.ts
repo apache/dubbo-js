@@ -44,7 +44,9 @@ import {
   transformNormalizeMessage,
 } from "../protocol/async-iterable.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
+import { compressedFlag } from "../protocol/compression.js";
 import { runUnaryCall, runStreamingCall } from "../protocol/run-call.js";
+import { createConsumerCallMetrics } from "../protocol/rpc-metrics.js";
 import { createMethodSerializationLookup } from "../protocol/serialization.js";
 import type { CommonTransportOptions } from "../protocol/transport-options.js";
 import type { Transport } from "../transport.js";
@@ -53,6 +55,7 @@ import type { Transport } from "../transport.js";
  * Create a Transport for the gRPC-web protocol.
  */
 export function createTransport(opt: CommonTransportOptions): Transport {
+  const metrics = createConsumerCallMetrics(opt.observableOptions, "grpc-web");
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -91,11 +94,13 @@ export function createTransport(opt: CommonTransportOptions): Transport {
           message:
             message instanceof method.I ? message : new method.I(message),
         },
+        onComplete: metrics?.(service.typeName, method.name),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
             header: req.header,
+            timeoutHeader: "grpc-timeout",
             signal: req.signal,
             body: pipe(
               createAsyncIterable([req.message]),
@@ -104,7 +109,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               ),
               transformCompressEnvelope(
                 opt.sendCompression,
-                opt.compressMinBytes
+                opt.compressMinBytes,
+                req.signal
               ),
               transformJoinEnvelopes(),
               {
@@ -112,15 +118,19 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               }
             ),
           });
-          const { compression } = validateResponseWithCompression(
+          const { compression, foundStatus } = validateResponseWithCompression(
             opt.acceptCompression,
             uRes.status,
             uRes.header
           );
           const { trailer, message } = await pipeTo(
             uRes.body,
-            transformSplitEnvelope(opt.readMaxBytes),
-            transformDecompressEnvelope(compression ?? null, opt.readMaxBytes),
+            transformSplitEnvelope(opt.readMaxBytes, compressedFlag | trailerFlag),
+            transformDecompressEnvelope(
+              compression ?? null,
+              opt.readMaxBytes,
+              req.signal
+            ),
             transformParseEnvelope<O, Headers>(
               serialization.getO(opt.useBinaryFormat),
               trailerFlag,
@@ -130,6 +140,12 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               let message: O | undefined;
               let trailer: Headers | undefined;
               for await (const env of iterable) {
+                if (foundStatus) {
+                  throw new DubboError(
+                    "protocol error: extra data for trailers-only response",
+                    Code.InvalidArgument
+                  );
+                }
                 if (env.end) {
                   if (trailer !== undefined) {
                     throw new DubboError(
@@ -139,6 +155,12 @@ export function createTransport(opt: CommonTransportOptions): Transport {
                   }
                   trailer = env.value;
                 } else {
+                  if (trailer !== undefined) {
+                    throw new DubboError(
+                      "protocol error: received extra message after trailer",
+                      Code.InvalidArgument
+                    );
+                  }
                   if (message !== undefined) {
                     throw new DubboError(
                       "protocol error: received extra output message for unary method",
@@ -216,15 +238,15 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             opt.acceptCompression,
             opt.sendCompression
           ),
-          message: pipe(input, transformNormalizeMessage(method.I), {
-            propagateDownStreamError: true,
-          }),
+          message: input,
         },
+        onComplete: metrics?.(service.typeName, method.name),
         next: async (req: StreamRequest<I, O>) => {
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
             header: req.header,
+            timeoutHeader: "grpc-timeout",
             signal: req.signal,
             body: pipe(
               req.message,
@@ -234,7 +256,8 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               ),
               transformCompressEnvelope(
                 opt.sendCompression,
-                opt.compressMinBytes
+                opt.compressMinBytes,
+                req.signal
               ),
               transformJoinEnvelopes(),
               { propagateDownStreamError: true }
@@ -251,10 +274,11 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             trailer: new Headers(),
             message: pipe(
               uRes.body,
-              transformSplitEnvelope(opt.readMaxBytes),
+              transformSplitEnvelope(opt.readMaxBytes, compressedFlag | trailerFlag),
               transformDecompressEnvelope(
                 compression ?? null,
-                opt.readMaxBytes
+                opt.readMaxBytes,
+                req.signal
               ),
               transformParseEnvelope(
                 serialization.getO(opt.useBinaryFormat),

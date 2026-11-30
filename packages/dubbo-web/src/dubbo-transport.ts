@@ -31,15 +31,19 @@ import type {
   UnaryRequest,
   UnaryResponse,
 } from "@apachedubbo/dubbo";
-import { appendHeaders } from "@apachedubbo/dubbo";
+import { appendHeaders, Code, DubboError } from "@apachedubbo/dubbo";
 import {
   createClientMethodSerializers,
-  createEnvelopeReadableStream,
+  createConsumerCallMetrics,
+  type CommonTransportOptions,
   createMethodUrl,
   getJsonOptions,
   encodeEnvelope,
+  readAllBytes,
+  requestHeadersWithTimeout,
   runStreamingCall,
   runUnaryCall,
+  validateReadWriteMaxBytes,
 } from "@apachedubbo/dubbo/protocol";
 import {
   endStreamFlag,
@@ -51,6 +55,11 @@ import {
   validateResponse,
 } from "@apachedubbo/dubbo/protocol-triple";
 import { assertFetchApi } from "./assert-fetch-api.js";
+import {
+  iterateFetchBody,
+  openFetchEnvelopeReader,
+  validateFetchResponse,
+} from "./fetch-body.js";
 import type { TripleClientServiceOptions } from '@apachedubbo/dubbo/protocol-triple';
 
 /**
@@ -59,6 +68,9 @@ import type { TripleClientServiceOptions } from '@apachedubbo/dubbo/protocol-tri
  * See createDubboTransport().
  */
 export interface DubboTransportOptions {
+  /** Opt in to OpenTelemetry measurements for completed calls. */
+  observableOptions?: CommonTransportOptions["observableOptions"];
+
   /**
    * Base URI for all HTTP requests.
    *
@@ -104,6 +116,19 @@ export interface DubboTransportOptions {
   binaryOptions?: Partial<BinaryReadOptions & BinaryWriteOptions>;
 
   /**
+   * Maximum decoded response body size for unary calls, and maximum payload
+   * size of each streaming frame (including EndStreamResponse). When omitted,
+   * frames may be up to 2^32-1 bytes and native Fetch buffers unary responses.
+   */
+  readMaxBytes?: number;
+
+  /**
+   * Maximum serialized request message size, before framing or GET encoding.
+   * Defaults to 2^32-1 bytes.
+   */
+  writeMaxBytes?: number;
+
+  /**
    * Optional override of the fetch implementation used by the transport.
    */
   fetch?: typeof globalThis.fetch;
@@ -124,8 +149,36 @@ export function createDubboTransport(
   options: DubboTransportOptions
 ): Transport {
   assertFetchApi();
+  const metrics = createConsumerCallMetrics(options.observableOptions, "connect");
   const useBinaryFormat = options.useBinaryFormat ?? false;
   const fetch = options.fetch ?? globalThis.fetch;
+  const boundUnaryResponse = options.readMaxBytes !== undefined;
+  const limits = validateReadWriteMaxBytes(
+    options.readMaxBytes,
+    options.writeMaxBytes,
+    undefined
+  );
+
+  function readBody(response: Response, signal: AbortSignal): Promise<Uint8Array> {
+    // Fetch exposes decoded bytes, so the wire Content-Length is not a hint.
+    return readAllBytes(
+      iterateFetchBody(response.body, signal),
+      limits.readMaxBytes
+    );
+  }
+
+  async function readJson(
+    response: Response,
+    signal: AbortSignal,
+    useBodyReader: boolean
+  ): Promise<JsonValue> {
+    if (useBodyReader) {
+      const bytes = await readBody(response, signal);
+      return JSON.parse(new TextDecoder().decode(bytes)) as JsonValue;
+    }
+    return (await response.json()) as JsonValue;
+  }
+
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -139,11 +192,20 @@ export function createDubboTransport(
       message: PartialMessage<I>,
       serviceOptions?: TripleClientServiceOptions
     ): Promise<UnaryResponse<I, O>> {
+      // Native Fetch connects a pending body read to the request signal.
+      // With a custom implementation, manage the reader when the call can end early.
+      const useBodyReader =
+        boundUnaryResponse ||
+        (options.fetch !== undefined &&
+          (signal !== undefined ||
+            timeoutMs !== undefined ||
+            Boolean(options.interceptors?.length)));
       const { normalize, serialize, parse } = createClientMethodSerializers(
         method,
         useBinaryFormat,
         options.jsonOptions,
-        options.binaryOptions
+        options.binaryOptions,
+        limits
       );
       return await runUnaryCall<I, O>({
         interceptors: options.interceptors,
@@ -169,6 +231,7 @@ export function createDubboTransport(
           ),
           message: normalize(message),
         },
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
           const useGet =
             options.useHttpGet === true &&
@@ -185,18 +248,18 @@ export function createDubboTransport(
           }
           const response = await fetch(req.url, {
             ...req.init,
-            headers: req.header,
+            headers: requestHeadersWithTimeout(req.header, "tri-service-timeout", req.signal),
             signal: req.signal,
             body,
           });
-          const { isUnaryError, unaryError } = validateResponse(
-            method.kind,
-            response.status,
-            response.headers
+          const { isUnaryError, unaryError } = validateFetchResponse(
+            response,
+            req.signal,
+            (status, headers) => validateResponse(method.kind, status, headers)
           );
           if (isUnaryError) {
             throw errorFromJson(
-              (await response.json()) as JsonValue,
+              await readJson(response, req.signal, useBodyReader),
               appendHeaders(...trailerDemux(response.headers)),
               unaryError
             );
@@ -211,9 +274,13 @@ export function createDubboTransport(
             method,
             header: demuxedHeader,
             message: useBinaryFormat
-              ? parse(new Uint8Array(await response.arrayBuffer()))
+              ? parse(
+                  useBodyReader
+                    ? await readBody(response, req.signal)
+                    : new Uint8Array(await response.arrayBuffer())
+                )
               : method.O.fromJson(
-                  (await response.json()) as JsonValue,
+                  await readJson(response, req.signal, useBodyReader),
                   getJsonOptions(options.jsonOptions)
                 ),
             trailer: demuxedTrailer,
@@ -231,39 +298,48 @@ export function createDubboTransport(
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: AsyncIterable<I>
+      input: AsyncIterable<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
       const { serialize, parse } = createClientMethodSerializers(
         method,
         useBinaryFormat,
         options.jsonOptions,
-        options.binaryOptions
+        options.binaryOptions,
+        limits
       );
 
       async function* parseResponseBody(
-        body: ReadableStream<Uint8Array>,
+        { reader, close }: ReturnType<typeof openFetchEnvelopeReader>,
         trailerTarget: Headers
       ) {
-        const reader = createEnvelopeReadableStream(body).getReader();
         let endStreamReceived = false;
-        for (;;) {
-          const result = await reader.read();
-          if (result.done) {
-            break;
-          }
-          const { flags, data } = result.value;
-          if ((flags & endStreamFlag) === endStreamFlag) {
-            endStreamReceived = true;
-            const endStream = endStreamFromJson(data);
-            if (endStream.error) {
-              throw endStream.error;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const { flags, data } = value;
+            if (endStreamReceived) {
+              throw new DubboError(
+                "protocol error: received extra data after EndStreamResponse",
+                Code.InvalidArgument
+              );
             }
-            endStream.metadata.forEach((value, key) =>
-              trailerTarget.set(key, value)
-            );
-            continue;
+            if ((flags & endStreamFlag) === endStreamFlag) {
+              endStreamReceived = true;
+              const endStream = endStreamFromJson(data);
+              if (endStream.error) {
+                throw endStream.error;
+              }
+              endStream.metadata.forEach((value, key) =>
+                trailerTarget.set(key, value)
+              );
+              continue;
+            }
+            yield parse(data);
           }
-          yield parse(data);
+        } finally {
+          close();
         }
         if (!endStreamReceived) {
           throw "missing EndStreamResponse";
@@ -301,27 +377,41 @@ export function createDubboTransport(
             method.kind,
             useBinaryFormat,
             timeoutMs,
-            header
+            header,
+            serviceOptions
           ),
           message: input,
         },
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req) => {
+          const body = await createRequestBody(req.message);
           const fRes = await fetch(req.url, {
             ...req.init,
-            headers: req.header,
+            headers: requestHeadersWithTimeout(req.header, "tri-service-timeout", req.signal),
             signal: req.signal,
-            body: await createRequestBody(req.message),
+            body,
           });
-          validateResponse(method.kind, fRes.status, fRes.headers);
+          validateFetchResponse(
+            fRes,
+            req.signal,
+            (status, headers) =>
+              validateResponse(method.kind, status, headers)
+          );
           if (fRes.body === null) {
             throw "missing response body";
           }
           const trailer = new Headers();
+          const reader = openFetchEnvelopeReader(
+            fRes.body,
+            req.signal,
+            endStreamFlag,
+            limits.readMaxBytes
+          );
           const res: StreamResponse<I, O> = {
             ...req,
             header: fRes.headers,
             trailer,
-            message: parseResponseBody(fRes.body, trailer),
+            message: parseResponseBody(reader, trailer),
           };
           return res;
         },

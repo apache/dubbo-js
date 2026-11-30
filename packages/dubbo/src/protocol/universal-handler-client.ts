@@ -14,10 +14,11 @@
 
 import { Code } from "../code.js";
 import { DubboError } from "../dubbo-error.js";
-import { createAsyncIterable, pipe } from "./async-iterable.js";
+import { createAsyncIterable } from "./async-iterable.js";
 import type { UniversalHandler } from "./universal-handler.js";
 import type { UniversalClientFn } from "./universal.js";
-import { getAbortSignalReason } from "./signals.js";
+import { abortSignalError, raceSignal } from "./signals.js";
+import { requestHeadersWithTimeout } from "./request-timeout.js";
 
 /**
  * An in-memory UniversalClientFn that can be used to route requests to a DubboRouter
@@ -47,53 +48,70 @@ export function createUniversalHandlerClient(
         httpVersion: "2.0",
         method: uClientReq.method,
         url: uClientReq.url,
-        header: uClientReq.header,
+        header: requestHeadersWithTimeout(uClientReq.header, uClientReq.timeoutHeader, reqSignal),
         signal: reqSignal,
+      }).then((response) => {
+        // An abort can win the race before the server builds its error response.
+        if (reqSignal.aborted) {
+          response.onComplete?.(abortSignalError(reqSignal).code);
+        }
+        return response;
       })
     );
     const body = uServerRes.body ?? createAsyncIterable([]);
+    const trailer = new Headers();
+    let pendingComplete = uServerRes.onComplete;
+    function complete(deliveryError?: Code) {
+      const callback = pendingComplete;
+      if (!callback) return;
+      pendingComplete = undefined;
+      reqSignal.removeEventListener("abort", cancel);
+      callback(deliveryError);
+    }
+    function cancel() {
+      complete(abortSignalError(reqSignal).code);
+    }
+    if (reqSignal.aborted) cancel();
+    else if (pendingComplete) {
+      reqSignal.addEventListener("abort", cancel, { once: true });
+    }
+    function finish() {
+      uServerRes.trailer?.forEach((value, name) => trailer.set(name, value));
+      complete();
+    }
+    if (uServerRes.body === undefined) finish();
+
     return {
-      body: pipe(body, (iterable) => {
-        return {
-          [Symbol.asyncIterator]() {
-            const it = iterable[Symbol.asyncIterator]();
-            const w: AsyncIterator<Uint8Array> = {
-              next() {
-                return raceSignal(reqSignal, it.next());
-              },
-            };
-            if (it.throw !== undefined) {
-              // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- can't handle mutated object sensibly
-              w.throw = (e: unknown) => it.throw!(e);
-            }
-            if (it.return !== undefined) {
-              // eslint-disable-next-line @typescript-eslint/no-non-null-assertion,@typescript-eslint/no-explicit-any -- can't handle mutated object sensibly
-              w.return = (value?: any) => it.return!(value);
-            }
-            return w;
-          },
-        };
-      }),
+      body: {
+        [Symbol.asyncIterator]() {
+          const it = body[Symbol.asyncIterator]();
+          return {
+            async next() {
+              try {
+                const result = await raceSignal(reqSignal, it.next());
+                if (result.done) finish();
+                return result;
+              } catch (reason) {
+                complete(DubboError.from(reason, Code.Internal).code);
+                throw reason;
+              }
+            },
+            async return(value: unknown) {
+              complete(Code.Canceled);
+              return it.return?.(value) ?? { done: true, value };
+            },
+            async throw(reason: unknown) {
+              complete(DubboError.from(reason, Code.Canceled).code);
+              if (it.throw) return it.throw(reason);
+              await it.return?.();
+              throw reason;
+            },
+          };
+        },
+      },
       header: new Headers(uServerRes.header),
       status: uServerRes.status,
-      trailer: new Headers(uServerRes.trailer),
+      trailer,
     };
   };
-}
-
-/**
- * Wrap a promise, and reject early if the given signal triggers before the
- * promise is settled.
- */
-function raceSignal<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
-  let cleanup: (() => void) | undefined;
-  const signalPromise = new Promise<never>((_, reject) => {
-    const onAbort = () => reject(getAbortSignalReason(signal));
-    if (signal.aborted) {
-      return onAbort();
-    }
-    signal.addEventListener("abort", onAbort);
-    cleanup = () => signal.removeEventListener("abort", onAbort);
-  });
-  return Promise.race([signalPromise, promise]).finally(cleanup);
 }

@@ -15,6 +15,7 @@
 import * as http2 from "http2";
 import * as http from "http";
 import * as https from "https";
+import type { LookupFunction } from "node:net";
 import type { UniversalClientFn } from "@apachedubbo/dubbo/protocol";
 import { Http2SessionManager } from "./http2-session-manager.js";
 import { createNodeHttpClient } from "./node-universal-client.js";
@@ -146,5 +147,13 @@ function getServerUrl(
   const secure =
     typeof (server as unknown as Record<string, unknown>).setSecureContext ==
     "function";
-  return `${secure ? "https" : "http"}://localhost:${address.port}`;
+  return `${secure ? "https" : "http"}://127.0.0.1:${address.port}`;
 }
+
+export const rejectDnsLookup: LookupFunction = (hostname, _options, callback) => {
+  const error = Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
+    code: "ENOTFOUND",
+    syscall: "getaddrinfo",
+  });
+  queueMicrotask(() => callback(error, ""));
+};

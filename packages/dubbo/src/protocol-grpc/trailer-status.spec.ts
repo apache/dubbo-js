@@ -104,4 +104,11 @@ describe("findTrailerError()", function () {
     });
     expect(findTrailerError(t)?.code).toBe(Code.ResourceExhausted);
   });
+  it("should not let empty status details override an error status", function () {
+    const t = new Headers({
+      "grpc-status": "8",
+      "grpc-status-details-bin": "",
+    });
+    expect(findTrailerError(t)?.code).toBe(Code.ResourceExhausted);
+  });
 });

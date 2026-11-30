@@ -88,26 +88,25 @@ export function findTrailerError(
   const statusBytes = headerOrTrailer.get(headerStatusDetailsBin);
   if (statusBytes != null) {
     const status = decodeBinaryHeader(statusBytes, Status);
-    if (status.code == 0) {
-      return undefined;
+    if (status.code !== 0) {
+      const error = new DubboError(
+        status.message,
+        status.code,
+        headerOrTrailer
+      );
+      error.details = status.details.map((any) => ({
+        type: any.typeUrl.substring(any.typeUrl.lastIndexOf("/") + 1),
+        value: any.value,
+      }));
+      return error;
     }
-    const error = new DubboError(
-      status.message,
-      status.code,
-      headerOrTrailer
-    );
-    error.details = status.details.map((any) => ({
-      type: any.typeUrl.substring(any.typeUrl.lastIndexOf("/") + 1),
-      value: any.value,
-    }));
-    return error;
   }
   const grpcStatus = headerOrTrailer.get(headerGrpcStatus);
   if (grpcStatus != null) {
     if (grpcStatus === grpcStatusOk) {
       return undefined;
     }
-    const code = parseInt(grpcStatus, 10);
+    const code = Number.parseInt(grpcStatus, 10);
     if (code in Code) {
       return new DubboError(
         decodeURIComponent(headerOrTrailer.get(headerGrpcMessage) ?? ""),

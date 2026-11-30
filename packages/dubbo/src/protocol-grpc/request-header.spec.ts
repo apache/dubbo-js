@@ -48,6 +48,12 @@ describe("requestHeader", () => {
     expect(headers.get("Grpc-Timeout")).toBe("10m");
   });
 
+  it("should encode fractional and long timeouts as a valid gRPC duration", function () {
+    expect(requestHeader(true, 0.25, undefined).get("Grpc-Timeout")).toBe("1m");
+    expect(requestHeader(true, 2_147_483_647, undefined).get("Grpc-Timeout")).toBe("2147484S");
+    expect(requestHeader(true, Infinity, undefined).has("Grpc-Timeout")).toBeFalse();
+  });
+
   it("should create request headers with compression", () => {
     const compressionMock: Compression = {
       name: "gzip",

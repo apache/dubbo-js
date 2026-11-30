@@ -274,10 +274,6 @@ dubbonodeserverrun: $(BUILD)/dubbo-node-test
 dubbonodeserverstop: $(BUILD)/dubbo-node-test
 	PATH="$(abspath $(BIN)):$(PATH)" node18 packages/dubbo-node-test/dubbo-node-h1-server.mjs stop
 
-.PHONY: updatelocalhostcert
-updatelocalhostcert:
-	openssl req -x509 -newkey rsa:2048 -nodes -sha256 -subj '/CN=localhost' -days 300 -keyout packages/dubbo-node-test/localhost-key.pem -out packages/dubbo-node-test/localhost-cert.pem
-
 .PHONY: checkdiff
 checkdiff:
 	@# Used in CI to verify that `make` does not produce a diff

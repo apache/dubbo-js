@@ -14,9 +14,25 @@
 
 import * as http2 from "http2";
 import { Code, DubboError } from "@apachedubbo/dubbo";
-import { dubboErrorFromNodeReason } from "./node-error.js";
+import { getAbortSignalReason, prepareRequestTimeout } from "@apachedubbo/dubbo/protocol";
+import type { ClientRequestDispatch, RequestTimeoutHeader } from "@apachedubbo/dubbo/protocol";
+import {
+  dubboErrorFromNodeReason,
+  getNodeErrorProps,
+  Http2StreamLimitError,
+} from "./node-error.js";
+import { waitForConnection } from "./wait-for-connection.js";
 
 export interface Http2SessionOptions {
+  /** Time to establish the connection and receive the peer's first SETTINGS. */
+  connectTimeoutMs?: number;
+  /**
+   * Maximum requests waiting for the peer's HTTP/2 stream limit to allow a new
+   * stream. Defaults to 1024. Use 0 to reject immediately when the peer is full.
+   */
+  maxPendingRequests?: number;
+  onGoAway?: (errorCode: number, lastStreamId: number) => void;
+
   /**
    * The interval to send PING frames to keep a connection alive. The interval
    * is reset whenever a stream receives data. If a PING frame is not responded
@@ -113,15 +129,28 @@ export class Http2SessionManager {
    *   request. A PING frame is sent, and if it times out within pingTimeoutMs, a
    *   new connection is opened.
    *
+   * - "draining"
+   *   The peer sent GOAWAY. Existing streams can continue, and the next
+   *   request opens a replacement connection.
+   *
    * - "error"
    *   The connection is closed because of a transient error. A connection
    *   may have failed to reach the host, or the connection may have died,
    *   or it may have been aborted.
    */
-  state(): "closed" | "connecting" | "open" | "idle" | "verifying" | "error" {
+  state():
+    | "closed"
+    | "connecting"
+    | "open"
+    | "idle"
+    | "verifying"
+    | "draining"
+    | "error" {
     if (this.s.t == "ready") {
+      if (this.s.conn.destroyed) return "error";
       return this.s.streamCount() > 0 ? "open" : "idle";
     }
+    if (this.s.t === "closed" && this.draining.size > 0) return "draining";
     return this.s.t;
   }
 
@@ -136,12 +165,22 @@ export class Http2SessionManager {
     return undefined;
   }
 
+  /** Whether another request can join the queue, open a stream, or reconnect. */
+  hasRequestCapacity(): boolean {
+    const state = this.s;
+    const session = state.t === "verifying" ? state.previous : state;
+    return session.t !== "ready" || session.conn.closed ||
+      session.conn.destroyed || session.hasRequestCapacity();
+  }
+
   private s:
     | StateClosed
     | StateError
     | StateConnecting
     | StateVerifying
     | StateReady = closed();
+  private readonly draining = new Set<StateReady>();
+  private cancellation: { reason?: Error } = {};
 
   private readonly http2SessionOptions:
     | http2.ClientSessionOptions
@@ -155,17 +194,29 @@ export class Http2SessionManager {
     pingOptions?: Http2SessionOptions,
     http2SessionOptions?:
       | http2.ClientSessionOptions
-      | http2.SecureClientSessionOptions
+      | http2.SecureClientSessionOptions,
+    private readonly onRequestAvailable?: () => void
   ) {
     this.authority = new URL(authority).origin;
     this.http2SessionOptions = http2SessionOptions;
     this.options = {
+      connectTimeoutMs: pingOptions?.connectTimeoutMs ?? 10_000,
+      maxPendingRequests: pingOptions?.maxPendingRequests ?? 1024,
+      onGoAway: pingOptions?.onGoAway ?? (() => undefined),
       pingIntervalMs: pingOptions?.pingIntervalMs ?? Number.POSITIVE_INFINITY,
       pingTimeoutMs: pingOptions?.pingTimeoutMs ?? 1000 * 15,
       pingIdleConnection: pingOptions?.pingIdleConnection ?? false,
       idleConnectionTimeoutMs:
         pingOptions?.idleConnectionTimeoutMs ?? 1000 * 60 * 15,
     };
+    if (
+      !Number.isSafeInteger(this.options.maxPendingRequests) ||
+      this.options.maxPendingRequests < 0
+    ) {
+      throw new RangeError(
+        "maxPendingRequests must be a non-negative safe integer"
+      );
+    }
   }
 
   /**
@@ -188,6 +239,9 @@ export class Http2SessionManager {
    * an existing connection if necessary. It calls http2.ClientHttp2Session.request(),
    * and keeps track of all open http2.ClientHttp2Stream.
    *
+   * The signal prevents stream creation for a canceled call. The caller is
+   * responsible for closing streams that were already created.
+   *
    * Clients must call notifyResponseByteRead() whenever they successfully read
    * data from the http2.ClientHttp2Stream.
    */
@@ -195,19 +249,94 @@ export class Http2SessionManager {
     method: string,
     path: string,
     headers: http2.OutgoingHttpHeaders,
-    options: Omit<http2.ClientSessionRequestOptions, "signal">
+    options: Omit<http2.ClientSessionRequestOptions, "signal">,
+    signal?: AbortSignal,
+    timeoutHeader?: RequestTimeoutHeader,
+    dispatch?: ClientRequestDispatch
   ): Promise<http2.ClientHttp2Stream> {
-    const ready = await this.gotoReady();
-    const stream = ready.conn.request(
-      {
-        ...headers,
-        ":method": method,
-        ":path": path,
-      },
-      options
+    const cancellation = this.cancellation;
+    const requestHeaders: http2.OutgoingHttpHeaders = {
+      ...headers,
+      ":method": method,
+      ":path": path,
+    };
+    const sessionOptions = this.http2SessionOptions;
+    const originalTimeout = timeoutHeader && requestHeaders[timeoutHeader];
+    const timeout = timeoutHeader && prepareRequestTimeout(
+      timeoutHeader,
+      signal,
+      typeof originalTimeout === "string" ? originalTimeout : null
     );
-    ready.registerRequest(stream);
-    return stream;
+    if (
+      this.authority.includes("[") &&
+      requestHeaders[":authority"] === undefined &&
+      requestHeaders.host === undefined &&
+      !(
+        sessionOptions &&
+        "servername" in sessionOptions &&
+        sessionOptions.servername
+      )
+    ) {
+      // Node removes the IPv6 brackets when constructing its default :authority.
+      const url = new URL(this.authority);
+      const port = url.port || (url.protocol === "https:" ? "443" : "80");
+      requestHeaders[":authority"] = `${url.hostname}:${port}`;
+    }
+    let replacedSession = false;
+    for (;;) {
+      if (cancellation !== this.cancellation) throw this.cancellation.reason;
+      const ready = await this.gotoReady(signal);
+      if (cancellation !== this.cancellation) throw this.cancellation.reason;
+      if (signal?.aborted) throw getAbortSignalReason(signal);
+      const slot = ready.takeStreamSlot(signal);
+      const release = typeof slot === "function" ? slot : await slot;
+      if (release === undefined) continue;
+      let stream: http2.ClientHttp2Stream | undefined;
+      let openError: unknown;
+      try {
+        if (cancellation !== this.cancellation) throw this.cancellation.reason;
+        if (signal?.aborted) throw getAbortSignalReason(signal);
+        if (!ready.canStartStream()) continue;
+        if (timeoutHeader && timeout) requestHeaders[timeoutHeader] = timeout();
+        dispatch?.beforeDispatch();
+        try {
+          stream = ready.conn.request(requestHeaders, options);
+        } catch (reason) {
+          const { code } = getNodeErrorProps(reason);
+          if (
+            code !== "ERR_HTTP2_GOAWAY_SESSION" &&
+            code !== "ERR_HTTP2_INVALID_SESSION"
+          ) {
+            throw reason;
+          }
+          openError = reason;
+        }
+        if (stream) {
+          if (!stream.pending || (!ready.conn.closed && !ready.conn.destroyed)) {
+            ready.registerRequest(stream);
+            dispatch?.onDispatch();
+            return stream;
+          }
+          // Newer Node releases report these session errors on an unassigned stream.
+          stream.once("error", () => undefined);
+          stream.destroy();
+        }
+        // No stream was assigned on the wire, so switching sessions is safe.
+        this.retire(ready);
+      } finally {
+        release();
+      }
+      if (replacedSession) {
+        throw new DubboError(
+          "HTTP/2 session closed while opening a stream",
+          Code.Unavailable,
+          undefined,
+          undefined,
+          openError
+        );
+      }
+      replacedSession = true;
+    }
   }
 
   /**
@@ -229,32 +358,80 @@ export class Http2SessionManager {
    */
   abort(reason?: Error): void {
     const err = reason ?? new DubboError("connection aborted", Code.Canceled);
+    this.cancellation = { reason: err };
     this.s.abort?.(err);
     this.setState(closedOrError(err));
+    for (const ready of this.draining) {
+      ready.abort?.(err);
+      ready.onExitState?.();
+    }
+    this.draining.clear();
   }
 
-  private async gotoReady() {
-    if (this.s.t == "ready") {
-      if (this.s.requiresVerify()) {
-        this.setState(
-          verify(this.s, this.options, this.authority, this.http2SessionOptions)
-        );
-      }
-    } else if (this.s.t == "closed" || this.s.t == "error") {
-      this.setState(connect(this.authority, this.http2SessionOptions));
+  private async gotoReady(signal?: AbortSignal) {
+    if (signal?.aborted) throw getAbortSignalReason(signal);
+    const cancellation = this.cancellation;
+    if (this.s.t === "error") {
+      this.setState(
+        connect(
+          this.authority,
+          this.http2SessionOptions,
+          this.options.connectTimeoutMs
+        )
+      );
     }
-    while (this.s.t !== "ready") {
-      if (this.s.t === "error") {
-        throw this.s.reason;
-      }
-      if (this.s.t === "connecting") {
-        await this.s.conn;
-      }
-      if (this.s.t === "verifying") {
-        await this.s.verified;
+    for (;;) {
+      if (cancellation !== this.cancellation) throw this.cancellation.reason;
+      if (signal?.aborted) throw getAbortSignalReason(signal);
+      const state = this.s;
+      switch (state.t) {
+        case "closed":
+          this.setState(
+            connect(
+              this.authority,
+              this.http2SessionOptions,
+              this.options.connectTimeoutMs
+            )
+          );
+          break;
+        case "error":
+          throw state.reason;
+        case "connecting":
+        case "verifying": {
+          const operation = state.t === "connecting" ? state.conn : state.verified;
+          await (signal ? waitForConnection(operation, signal) : operation);
+          break;
+        }
+        case "ready":
+          if (state.conn.destroyed) {
+            this.setState(closed());
+          } else if (state.conn.closed) {
+            this.retire(state);
+          } else if (state.requiresVerify()) {
+            this.setState(verify(state));
+          } else {
+            return state;
+          }
+          break;
       }
     }
-    return this.s;
+  }
+
+  private retire(state: StateReady): void {
+    const current = this.s;
+    if (
+      current !== state &&
+      (current.t !== "verifying" || current.previous !== state)
+    )
+      return;
+    state.stopAdmission();
+    this.draining.add(state);
+    state.onClose = () => this.draining.delete(state);
+    state.onError = state.onClose;
+    state.onDrain = undefined;
+    this.setState(closed());
+    state.conn.close();
+    this.onRequestAvailable?.();
   }
 
   private setState(
@@ -266,42 +443,74 @@ export class Http2SessionManager {
       | StateVerifying
       | StateReady
   ): void {
-    this.s.onExitState?.();
+    const previous = this.s;
+    const lastReady =
+      previous.t === "verifying"
+        ? previous.previous
+        : previous.t === "ready"
+        ? previous
+        : undefined;
+    if (!lastReady) {
+      previous.onExitState?.();
+    } else if (
+      (state.t !== "verifying" || state.previous !== lastReady) &&
+      state !== lastReady &&
+      !this.draining.has(lastReady)
+    ) {
+      lastReady.onExitState?.();
+    }
+    this.s = state;
     switch (state.t) {
       case "connecting":
         state.conn.then(
           (value) => {
-            this.setState(ready(value, this.options));
+            if (this.s === state)
+              this.setState(ready(value, this.options, this.onRequestAvailable));
           },
           (reason) => {
-            this.setState(closedOrError(reason));
+            if (this.s === state) this.setState(closedOrError(reason));
           }
         );
         break;
       case "verifying":
-        state.verified.then(
-          (value) => {
-            if ("t" in value) {
-              this.setState(value);
-            } else {
-              this.setState(ready(value, this.options));
-            }
-          },
-          (reason) => {
+        void state.verified.then((alive) => {
+          if (this.s !== state) return;
+          if (alive) {
+            this.setState(state.previous);
+            return;
+          }
+          state.previous.abort?.();
+          try {
+            this.setState(
+              connect(
+                this.authority,
+                this.http2SessionOptions,
+                this.options.connectTimeoutMs
+              )
+            );
+          } catch (reason) {
             this.setState(closedOrError(reason));
           }
-        );
+        });
         break;
       case "ready":
-        state.onClose = () => this.setState(closed());
-        state.onError = (err) => this.setState(closedOrError(err));
+        state.onClose = () => {
+          if (this.s !== state) return;
+          this.setState(closed());
+          this.onRequestAvailable?.();
+        };
+        state.onError = (err) => {
+          if (this.s !== state) return;
+          this.setState(closedOrError(err));
+          this.onRequestAvailable?.();
+        };
+        state.onDrain = () => this.retire(state);
         break;
       case "closed":
         break;
       case "error":
         break;
     }
-    this.s = state;
   }
 }
 
@@ -378,7 +587,8 @@ function connect(
   http2SessionOptions:
     | http2.ClientSessionOptions
     | http2.SecureClientSessionOptions
-    | undefined
+    | undefined,
+  timeoutMs: number
 ): StateConnecting {
   let resolve: ((value: http2.ClientHttp2Session) => void) | undefined;
   let reject: ((reason: unknown) => void) | undefined;
@@ -387,8 +597,19 @@ function connect(
     reject = rej;
   });
   const newConn = http2.connect(authority, http2SessionOptions);
-  newConn.on("connect", onConnect);
-  newConn.on("error", onError);
+  const deadline = setTimeout(() => {
+    const reason = Object.assign(
+      new Error(`HTTP/2 handshake with ${authority} timed out`),
+      {
+        code: "ETIMEDOUT",
+      }
+    );
+    onError(new DubboError(reason.message, Code.Unavailable, undefined, undefined, reason));
+    newConn.destroy();
+  }, timeoutMs).unref();
+  newConn.once("remoteSettings", onConnect);
+  newConn.once("error", onError);
+  newConn.once("close", onClose);
 
   function onConnect() {
     resolve?.(newConn);
@@ -400,9 +621,20 @@ function connect(
     cleanup();
   }
 
+  function onClose() {
+    onError(
+      new DubboError(
+        "connection closed before HTTP/2 SETTINGS",
+        Code.Unavailable
+      )
+    );
+  }
+
   function cleanup() {
-    newConn.off("connect", onConnect);
+    clearTimeout(deadline);
+    newConn.off("remoteSettings", onConnect);
     newConn.off("error", onError);
+    newConn.off("close", onClose);
   }
 
   return {
@@ -412,9 +644,7 @@ function connect(
       if (!newConn.destroyed) {
         newConn.destroy(undefined, http2.constants.NGHTTP2_CANCEL);
       }
-      // According to the documentation, destroy() should immediately terminate
-      // the session and the socket, but we still receive a "connect" event.
-      // We must not resolve a broken connection, so we reject it manually here.
+      // Reject immediately even if Node has not emitted close yet.
       reject?.(reason);
     },
     onExitState() {
@@ -430,28 +660,15 @@ interface StateVerifying extends StateCommon {
    * The existing connection (StateReady) if it has been successfully verified
    * with a PING frame. A new connection otherwise.
    */
-  readonly verified: Promise<StateReady | StateConnecting>;
+  readonly verified: Promise<boolean>;
+  readonly previous: StateReady;
 }
 
-export function verify(
-  stateReady: StateReady,
-  options: Required<Http2SessionOptions>,
-  authority: string,
-  http2SessionOptions:
-    | http2.ClientSessionOptions
-    | http2.SecureClientSessionOptions
-    | undefined
-): StateVerifying {
-  const verified = stateReady.ping().then((success) => {
-    if (success) {
-      return stateReady;
-    }
-    // ping() has destroyed the old connection
-    return connect(authority, http2SessionOptions);
-  });
+function verify(stateReady: StateReady): StateVerifying {
   return {
     t: "verifying",
-    verified,
+    verified: stateReady.ping(),
+    previous: stateReady,
     abort(reason) {
       stateReady.abort?.(reason);
     },
@@ -470,6 +687,12 @@ interface StateReady extends StateCommon {
    * Returns the number of open streams.
    */
   streamCount(): number;
+  takeStreamSlot(
+    signal?: AbortSignal
+  ): StreamSlot | Promise<StreamSlot | undefined> | undefined;
+  canStartStream(): boolean;
+  hasRequestCapacity(): boolean;
+  stopAdmission(): void;
 
   /**
    * Returns true if the connection should be verified before use, because it
@@ -505,17 +728,27 @@ interface StateReady extends StateCommon {
    * Called when the connection closes with an error.
    */
   onError: ((err: Error) => void) | undefined;
+  onDrain: (() => void) | undefined;
 }
+
+type StreamSlot = () => void;
 
 function ready(
   conn: http2.ClientHttp2Session,
-  options: Required<Http2SessionOptions>
+  options: Required<Http2SessionOptions>,
+  onRequestAvailable?: () => void
 ): StateReady {
   // the last time we were sure that the connection is alive, via a PING
   // response, or via received response bytes
   let lastAliveAt = Date.now();
   // how many streams are currently open on this session
   let streamCount = 0;
+  let reservedSlots = 0;
+  let accepting = true;
+  let maxConcurrentStreams = conn.remoteSettings.maxConcurrentStreams ?? Infinity;
+  const pending = new Set<(release?: StreamSlot) => void>();
+  let resetSlots = 0;
+  let confirmingResets = false;
   // timer for the keep-alive interval
   let pingIntervalId: ReturnType<typeof setTimeout> | undefined;
   // timer for waiting for a PING response
@@ -532,12 +765,48 @@ function ready(
     streamCount() {
       return streamCount;
     },
+    takeStreamSlot(signal) {
+      if (!isAccepting()) return;
+      if (pending.size === 0 && hasStreamSlot()) {
+        reservedSlots++;
+        return releaseStreamSlot;
+      }
+      if (pending.size >= options.maxPendingRequests) {
+        throw new Http2StreamLimitError();
+      }
+      stopIdleTimeout();
+      return new Promise<StreamSlot | undefined>((resolve, reject) => {
+        function cleanupWaiter() {
+          pending.delete(finish);
+          signal?.removeEventListener("abort", onAbort);
+        }
+        function finish(release?: StreamSlot) {
+          cleanupWaiter();
+          resolve(release);
+        }
+        function onAbort() {
+          const wasFull = !hasRequestCapacity();
+          cleanupWaiter();
+          reject(signal && getAbortSignalReason(signal));
+          capacityChanged(wasFull);
+          if (idle()) resetIdleTimeout();
+        }
+        pending.add(finish);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+    canStartStream() {
+      return isAccepting() && streamCount < maxConcurrentStreams;
+    },
+    hasRequestCapacity,
+    stopAdmission,
     requiresVerify(): boolean {
       const elapsedMs = Date.now() - lastAliveAt;
       return elapsedMs > options.pingIntervalMs;
     },
     onClose: undefined,
     onError: undefined,
+    onDrain: undefined,
     registerRequest(stream: http2.ClientHttp2Stream): void {
       streamCount++;
       if (streamCount == 1) {
@@ -548,11 +817,23 @@ function ready(
         lastAliveAt = Date.now();
         resetPingInterval();
       });
+      // Recycle the peer's stream slot after native close. The readable and
+      // writable sides can finish before the HTTP/2 session releases it.
       stream.once("close", () => {
-        streamCount--;
-        if (streamCount == 0) {
-          resetPingInterval(); // reset to ping with the appropriate interval for "idle"
-          resetIdleTimeout();
+        if (
+          stream.rstCode === http2.constants.NGHTTP2_CANCEL &&
+          streamCount + reservedSlots >= maxConcurrentStreams &&
+          isAccepting()
+        ) {
+          // When the peer is at its stream limit, let it process RST_STREAM
+          // before sending replacement HEADERS for the released slot.
+          resetSlots++;
+          if (!confirmingResets) {
+            confirmingResets = true;
+            setImmediate(confirmResetSlots);
+          }
+        } else {
+          releaseClosedSlots(1);
         }
       });
     },
@@ -571,17 +852,21 @@ function ready(
     },
     ping() {
       return new Promise<boolean>((resolve) => {
-        commonPing(() => resolve(true));
-        conn.once("error", () => resolve(false));
+        const finish = (success: boolean) => {
+          conn.off("close", failed);
+          conn.off("error", failed);
+          conn.off("goaway", failed);
+          resolve(success);
+        };
+        const failed = () => finish(false);
+        conn.once("close", failed);
+        conn.once("error", failed);
+        conn.once("goaway", failed);
+        commonPing(() => finish(true), failed);
       });
     },
     abort(reason) {
       if (!conn.destroyed) {
-        conn.once("error", () => {
-          // conn.destroy() may raise an error after onExitState() was called
-          // and our error listeners are removed.
-          // We attach this one to swallow uncaught exceptions.
-        });
         conn.destroy(reason, http2.constants.NGHTTP2_CANCEL);
       }
     },
@@ -589,13 +874,101 @@ function ready(
       cleanup();
       this.onError = undefined;
       this.onClose = undefined;
+      this.onDrain = undefined;
     },
   };
+
+  function isAccepting(): boolean {
+    return accepting && !conn.closed && !conn.destroyed;
+  }
+
+  function releaseClosedSlots(count: number): void {
+    const wasFull = !hasRequestCapacity();
+    streamCount -= count;
+    capacityChanged(wasFull);
+    if (streamCount === 0) {
+      resetPingInterval();
+      resetIdleTimeout();
+    }
+  }
+
+  function confirmResetSlots(): void {
+    const count = resetSlots;
+    resetSlots = 0;
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    if (!isAccepting()) return finish(false);
+    timeout = safeSetTimeout(() => finish(false), options.pingTimeoutMs);
+    try {
+      conn.ping((error) => finish(error === null));
+    } catch {
+      finish(false);
+    }
+
+    function finish(confirmed: boolean): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (!confirmed && isAccepting()) state.onDrain?.();
+      releaseClosedSlots(count);
+      confirmingResets = resetSlots > 0;
+      if (confirmingResets) setImmediate(confirmResetSlots);
+    }
+  }
+
+  function hasStreamSlot(): boolean {
+    return isAccepting() && streamCount + reservedSlots < maxConcurrentStreams;
+  }
+
+  function hasRequestCapacity(): boolean {
+    return isAccepting() && (pending.size < options.maxPendingRequests ||
+      (pending.size === 0 && hasStreamSlot()));
+  }
+
+  function admitPending() {
+    if (pending.size === 0) return;
+    for (const finish of pending) {
+      if (!hasStreamSlot()) break;
+      reservedSlots++;
+      finish(releaseStreamSlot);
+    }
+  }
+
+  function releaseStreamSlot() {
+    const wasFull = !hasRequestCapacity();
+    reservedSlots--;
+    capacityChanged(wasFull);
+    if (idle()) resetIdleTimeout();
+  }
+
+  function stopAdmission() {
+    accepting = false;
+    for (const finish of pending) finish();
+  }
+
+  function updateStreamLimit(settings: http2.Settings) {
+    const wasFull = !hasRequestCapacity();
+    maxConcurrentStreams = settings.maxConcurrentStreams ?? maxConcurrentStreams;
+    capacityChanged(wasFull);
+  }
+
+  function capacityChanged(wasFull: boolean) {
+    admitPending();
+    if (wasFull && hasRequestCapacity()) onRequestAvailable?.();
+  }
+
+  function idle() {
+    return streamCount === 0 && reservedSlots === 0 && pending.size === 0;
+  }
 
   // start or restart the ping interval
   function resetPingInterval() {
     stopPingInterval();
-    if (streamCount > 0 || options.pingIdleConnection) {
+    if (
+      !conn.closed &&
+      !conn.destroyed &&
+      (streamCount > 0 || options.pingIdleConnection)
+    ) {
       pingIntervalId = safeSetTimeout(onPingInterval, options.pingIntervalMs);
     }
   }
@@ -609,7 +982,7 @@ function ready(
     commonPing(resetPingInterval);
   }
 
-  function commonPing(onSuccess: () => void) {
+  function commonPing(onSuccess: () => void, onFailure?: () => void) {
     clearTimeout(pingTimeoutId);
     pingTimeoutId = safeSetTimeout(() => {
       conn.destroy(
@@ -624,6 +997,7 @@ function ready(
         // connection with a pending ping.
         // We might also see other errors, but they should be picked up by the
         // "error" event listener.
+        onFailure?.();
         return;
       }
       if (duration > options.pingTimeoutMs) {
@@ -645,6 +1019,8 @@ function ready(
   }
 
   function resetIdleTimeout() {
+    stopIdleTimeout();
+    if (!idle() || !accepting || conn.closed || conn.destroyed) return;
     idleTimeoutId = safeSetTimeout(
       onIdleTimeout,
       options.idleConnectionTimeoutMs
@@ -659,12 +1035,23 @@ function ready(
   function onGoaway(
     errorCode: number,
     lastStreamID: number,
-    opaqueData: Buffer
+    opaqueData?: Buffer
   ) {
+    try {
+      options.onGoAway(errorCode, lastStreamID);
+    } catch {
+      // Observers cannot change how a GOAWAY frame is processed.
+    }
+    if (errorCode === http2.constants.NGHTTP2_NO_ERROR) {
+      stopPingInterval();
+      stopIdleTimeout();
+      state.onDrain?.();
+      return;
+    }
     const tooManyPingsAscii = Buffer.from("too_many_pings", "ascii");
     if (
       errorCode === http2.constants.NGHTTP2_ENHANCE_YOUR_CALM &&
-      opaqueData.equals(tooManyPingsAscii)
+      opaqueData?.equals(tooManyPingsAscii)
     ) {
       // double pingIntervalMs, following the last paragraph of https://github.com/grpc/proposal/blob/0ba0c1905050525f9b0aee46f3f23c8e1e515489/A8-client-side-keepalive.md#basic-keepalive
       options.pingIntervalMs = options.pingIntervalMs * 2;
@@ -674,10 +1061,13 @@ function ready(
 
   function onClose() {
     cleanup();
+    conn.off("error", onError);
     state.onClose?.();
   }
 
   function onError(err: Error) {
+    const report = state.onError;
+    if (!report) return;
     cleanup();
     if (receivedGoAwayEnhanceYourCalmTooManyPings) {
       // We cannot prevent node from destroying session and streams with its own
@@ -689,23 +1079,25 @@ function ready(
         )}), too_many_pings, doubled the interval`,
         Code.ResourceExhausted
       );
-      state.onError?.(ce);
+      report(ce);
     } else {
-      state.onError?.(dubboErrorFromNodeReason(err));
+      report(dubboErrorFromNodeReason(err));
     }
   }
 
   function cleanup() {
+    stopAdmission();
     stopPingInterval();
     stopIdleTimeout();
-    conn.off("error", onError);
-    conn.off("close", onClose);
     conn.off("goaway", onGoaway);
+    conn.off("remoteSettings", updateStreamLimit);
   }
 
+  // Node can emit a session error after the stream error has caused a state exit.
   conn.on("error", onError);
-  conn.on("close", onClose);
+  conn.once("close", onClose);
   conn.on("goaway", onGoaway);
+  conn.on("remoteSettings", updateStreamLimit);
 
   return state;
 }

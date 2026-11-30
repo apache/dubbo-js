@@ -14,6 +14,7 @@
 
 import { DubboError } from "../dubbo-error.js";
 import { Code } from "../code.js";
+import { runWithSignal } from "./signals.js";
 
 /**
  * compressedFlag indicates that the data in a EnvelopedMessage is
@@ -35,17 +36,53 @@ export interface Compression {
   name: string;
 
   /**
-   * Compress a chunk of data.
+   * Compress a chunk of data. Observe the signal when the codec can stop work.
    */
-  compress: (bytes: Uint8Array) => Promise<Uint8Array>;
+  compress: (bytes: Uint8Array, signal?: AbortSignal) => Promise<Uint8Array>;
 
   /**
    * Decompress a chunk of data.
    *
-   * Raises a DubboError with Code.InvalidArgument if the decompressed
-   * size exceeds readMaxBytes.
+   * Enforce readMaxBytes during decompression and raise Code.ResourceExhausted
+   * if the decoded data exceeds it. Observe the signal when the codec can stop work.
    */
-  decompress: (bytes: Uint8Array, readMaxBytes: number) => Promise<Uint8Array>;
+  decompress: (
+    bytes: Uint8Array,
+    readMaxBytes: number,
+    signal?: AbortSignal
+  ) => Promise<Uint8Array>;
+}
+
+/** @private Internal code, does not follow semantic versioning. */
+export function compressWithSignal(
+  compression: Compression,
+  bytes: Uint8Array,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  return signal
+    ? runWithSignal(signal, () => compression.compress(bytes, signal))
+    : compression.compress(bytes);
+}
+
+/** @private Internal code, does not follow semantic versioning. */
+export async function decompressWithLimit(
+  compression: Compression,
+  bytes: Uint8Array,
+  readMaxBytes: number,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  const decoded = await (signal
+    ? runWithSignal(signal, () =>
+        compression.decompress(bytes, readMaxBytes, signal)
+      )
+    : compression.decompress(bytes, readMaxBytes));
+  if (decoded.byteLength > readMaxBytes) {
+    throw new DubboError(
+      `message is larger than configured readMaxBytes ${readMaxBytes} after decompression`,
+      Code.ResourceExhausted
+    );
+  }
+  return decoded;
 }
 
 /**

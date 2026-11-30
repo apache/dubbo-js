@@ -71,6 +71,15 @@ describe("gRPC validateResponse()", function () {
     expect(e?.message).toBe("[unauthenticated] HTTP 401");
   });
 
+  it("should honor a Dubbo Triple gRPC error status with a non-200 HTTP status", function () {
+    const e = v(500, {
+      "content-type": "application/grpc",
+      "grpc-status": "3",
+      "grpc-message": "invalid argument",
+    });
+    expect(e?.message).toBe("[invalid_argument] invalid argument");
+  });
+
   it("should return foundStatus for grpc-status OK", function () {
     const { foundStatus } = validateResponse(
       200,

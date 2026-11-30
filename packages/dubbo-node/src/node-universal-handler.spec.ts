@@ -15,11 +15,18 @@
 import { useNodeServer } from "./use-node-server-helper.spec.js";
 import * as http2 from "http2";
 import * as http from "http";
-import { universalRequestFromNodeRequest } from "./node-universal-handler.js";
-import { DubboError } from "@apachedubbo/dubbo";
+import {
+  universalRequestFromNodeRequest,
+  universalResponseToNodeResponse,
+} from "./node-universal-handler.js";
+import type { NodeHandlerFn } from "./node-universal-handler.js";
+import { Code, DubboError } from "@apachedubbo/dubbo";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { getNodeErrorProps } from "./node-error.js";
 import {
   assertByteStreamRequest,
+  getAbortSignalReason,
   readAllBytes,
   type UniversalServerRequest,
 } from "@apachedubbo/dubbo/protocol";
@@ -27,52 +34,170 @@ import {
 // Polyfill the Headers API for Node versions < 18
 import "./node-headers-polyfill.js";
 
+describe("universalResponseToNodeResponse()", function () {
+  for (const version of ["1.1", "2"] as const) {
+    describe(`over HTTP/${version}`, function () {
+      let completion: Promise<unknown>;
+      let returned = false;
+      let pulls = 0;
+      const onComplete = jasmine.createSpy("response completion");
+      const server = useNodeServer(() => {
+        returned = false;
+        pulls = 0;
+        onComplete.calls.reset();
+        const handle: NodeHandlerFn = (request, response) => {
+          const blocked =
+            request.url === "/blocked" || request.url === "/timed";
+          const payload = blocked
+            ? new Uint8Array(8 * 1024 * 1024)
+            : new Uint8Array([42]);
+          async function* body() {
+            try {
+              pulls++;
+              yield payload;
+              if (blocked) {
+                pulls++;
+                yield payload;
+              }
+            } finally {
+              returned = true;
+            }
+          }
+          const result = {
+            status: 200,
+            body: body(),
+            writeDeadline:
+              request.url === "/timed" ? performance.now() + 400 : undefined,
+            onComplete,
+          };
+          completion = universalResponseToNodeResponse(result, response).then(
+            () => "finished",
+            (error: unknown) => error
+          );
+        };
+        return version === "2"
+          ? http2.createServer({}, handle)
+          : http.createServer(handle);
+      });
+
+      it("settles after writing the response", async function () {
+        const response = await server.getClient()({
+          url: server.getUrl(),
+          method: "GET",
+          header: new Headers(version === "1.1" ? { connection: "close" } : {}),
+        });
+        expect(await readAllBytes(response.body, 1)).toEqual(
+          new Uint8Array([42])
+        );
+        expect(await Promise.race([completion, delay(250, "pending")])).toBe(
+          "finished"
+        );
+        expect(returned).toBeTrue();
+        expect(onComplete).toHaveBeenCalledOnceWith();
+      });
+
+      it("returns the body iterator when a paused client disconnects", async function () {
+        const url = `${server.getUrl()}/blocked`;
+        async function verifyAbort() {
+          const error = await Promise.race([completion, delay(250, "pending")]);
+          expect(error).toBeInstanceOf(DubboError);
+          const failure = DubboError.from(error);
+          expect(failure.code)
+            .withContext(`${failure.message}; cause ${String(failure.cause)}`)
+            .toBe(Code.Aborted);
+          expect(returned).toBeTrue();
+          expect(pulls).toBe(1);
+          expect(onComplete).toHaveBeenCalledOnceWith(Code.Canceled);
+        }
+        if (version === "2") {
+          const session = http2.connect(url);
+          try {
+            const request = session.request({ ":path": "/blocked" });
+            await once(request, "response");
+            expect(pulls).toBe(1);
+            request.close(http2.constants.NGHTTP2_CANCEL);
+            await verifyAbort();
+            const next = session.request({ ":path": "/" });
+            expect(await readAllBytes(next, 1)).toEqual(new Uint8Array([42]));
+          } finally {
+            session.destroy();
+          }
+        } else {
+          const request = http.get(url, { agent: false });
+          const response: http.IncomingMessage = (
+            await once(request, "response")
+          )[0];
+          expect(pulls).toBe(1);
+          response.destroy();
+          await verifyAbort();
+        }
+      });
+
+      if (version === "1.1") {
+        it("closes the HTTP/1.1 connection when the response misses its write deadline", async function () {
+          const request = http.get(`${server.getUrl()}/timed`, { agent: false });
+          const response: http.IncomingMessage = (
+            await once(request, "response")
+          )[0];
+          try {
+            const error = await Promise.race([
+              completion,
+              delay(2000, "pending"),
+            ]);
+            expect(error).toBeInstanceOf(DubboError);
+            expect(DubboError.from(error).rawMessage).toBe(
+              "response write deadline expired"
+            );
+            expect(returned).toBeTrue();
+            expect(pulls).toBe(1);
+            expect(onComplete).toHaveBeenCalledOnceWith(Code.DeadlineExceeded);
+          } finally {
+            response.destroy();
+          }
+        });
+      }
+    });
+  }
+});
+
 describe("universalRequestFromNodeRequest()", function () {
   describe("with HTTP/2 stream closed with an RST code", function () {
     let serverRequest: UniversalServerRequest | undefined;
     const server = useNodeServer(() => {
       serverRequest = undefined;
-      return http2.createServer(function (request) {
+      return http2.createServer(function (request, response) {
         serverRequest = universalRequestFromNodeRequest(request, undefined);
+        response.stream.respond({ ":status": 200 });
       });
     });
     async function request(rstCode: number) {
-      await new Promise<void>((resolve) => {
-        http2.connect(server.getUrl(), (session: http2.ClientHttp2Session) => {
-          const stream = session.request(
-            {
-              ":method": "POST",
-              ":path": "/",
-            },
-            {}
-          );
-          setTimeout(() => {
-            stream.on("error", () => {
-              // Closing with _some_ codes raises an ERR_HTTP2_STREAM_ERROR
-              // error here.
-            });
-            stream.close(rstCode, () => {
-              // We are seeing a race condition in Node v16.20.0, where closing
-              // the session right after closing a stream with an RST code
-              // _sometimes_ sends an INTERNAL_ERROR code.
-              // Simply delaying the session close until the next tick like
-              // we do here seems to work around the issue.
-              setTimeout(() => session.close(resolve), 0);
-            });
-          }, 0);
+      const session = http2.connect(server.getUrl());
+      try {
+        const stream = session.request({ ":method": "POST", ":path": "/" });
+        // Wait until the server has received the request before sending RST.
+        await once(stream, "response");
+        stream.on("error", () => {
+          // Some reset codes also raise ERR_HTTP2_STREAM_ERROR on the sender.
         });
-      });
+        const signal = serverRequest!.signal;
+        const aborted = signal.aborted ? Promise.resolve() : once(signal, "abort");
+        await Promise.all([
+          aborted,
+          new Promise<void>((resolve) => stream.close(rstCode, resolve)),
+        ]);
+      } finally {
+        session.destroy();
+      }
     }
     it("should abort request signal with DubboError and Code.Canceled for NO_ERROR", async function () {
       await request(http2.constants.NGHTTP2_NO_ERROR);
       expect(serverRequest?.signal).toBeInstanceOf(AbortSignal);
       expect(serverRequest?.signal.aborted).toBeTrue();
-      expect(serverRequest?.signal.reason).toBeInstanceOf(Error);
-      if (serverRequest?.signal.reason instanceof Error) {
-        expect(serverRequest.signal.reason.name).toBe("AbortError");
-        expect(serverRequest.signal.reason.message).toBe(
-          "This operation was aborted"
-        );
+      const reason = serverRequest && getAbortSignalReason(serverRequest.signal);
+      expect(reason).toBeInstanceOf(Error);
+      if (reason instanceof Error) {
+        expect(reason.name).toBe("AbortError");
+        expect(reason.message).toBe("This operation was aborted");
       }
     });
     it("should silently end request body stream for NO_ERROR", async function () {
@@ -89,8 +214,9 @@ describe("universalRequestFromNodeRequest()", function () {
       await request(http2.constants.NGHTTP2_CANCEL);
       expect(serverRequest?.signal).toBeInstanceOf(AbortSignal);
       expect(serverRequest?.signal.aborted).toBeTrue();
-      expect(serverRequest?.signal.reason).toBeInstanceOf(DubboError);
-      const ce = DubboError.from(serverRequest?.signal.reason);
+      const reason = serverRequest && getAbortSignalReason(serverRequest.signal);
+      expect(reason).toBeInstanceOf(DubboError);
+      const ce = DubboError.from(reason);
       expect(ce.message).toBe(
         "[canceled] http/2 stream closed with error code CANCEL (0x8)"
       );
@@ -109,8 +235,9 @@ describe("universalRequestFromNodeRequest()", function () {
       await request(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
       expect(serverRequest?.signal).toBeInstanceOf(AbortSignal);
       expect(serverRequest?.signal.aborted).toBeTrue();
-      expect(serverRequest?.signal.reason).toBeInstanceOf(DubboError);
-      const ce = DubboError.from(serverRequest?.signal.reason);
+      const reason = serverRequest && getAbortSignalReason(serverRequest.signal);
+      expect(reason).toBeInstanceOf(DubboError);
+      const ce = DubboError.from(reason);
       expect(ce.message).toBe(
         "[resource_exhausted] http/2 stream closed with error code ENHANCE_YOUR_CALM (0xb)"
       );
@@ -129,8 +256,9 @@ describe("universalRequestFromNodeRequest()", function () {
       await request(http2.constants.NGHTTP2_FRAME_SIZE_ERROR);
       expect(serverRequest?.signal).toBeInstanceOf(AbortSignal);
       expect(serverRequest?.signal.aborted).toBeTrue();
-      expect(serverRequest?.signal.reason).toBeInstanceOf(DubboError);
-      const ce = DubboError.from(serverRequest?.signal.reason);
+      const reason = serverRequest && getAbortSignalReason(serverRequest.signal);
+      expect(reason).toBeInstanceOf(DubboError);
+      const ce = DubboError.from(reason);
       expect(ce.message).toBe(
         "[internal] http/2 stream closed with error code FRAME_SIZE_ERROR (0x6)"
       );
@@ -148,6 +276,7 @@ describe("universalRequestFromNodeRequest()", function () {
   });
   describe("with HTTP/1.1 ECONNRESET", function () {
     let serverRequest: UniversalServerRequest | undefined;
+    let onRequest: () => void;
     const server = useNodeServer(() => {
       serverRequest = undefined;
       const s = http.createServer(
@@ -174,6 +303,7 @@ describe("universalRequestFromNodeRequest()", function () {
         },
         function (request) {
           serverRequest = universalRequestFromNodeRequest(request, undefined);
+          onRequest();
         }
       );
       // For some reason, the type definitions for ServerOptions do not include
@@ -184,32 +314,28 @@ describe("universalRequestFromNodeRequest()", function () {
       return s;
     });
     async function request() {
-      return new Promise<void>((resolve) => {
-        const request = http.request(server.getUrl(), {
-          method: "POST",
-        });
-        request.on("error", () => {
-          // we need this event lister so that Node.js does not raise the error
-          // we trigger by calling destroy()
-        });
-        request.flushHeaders();
-        setTimeout(() => {
-          request.destroy();
-          resolve();
-        }, 20);
+      const received = new Promise<void>((resolve) => {
+        onRequest = resolve;
       });
+      const request = http.request(server.getUrl(), { method: "POST" });
+      request.on("error", () => {
+        // destroy() deliberately resets the client connection.
+      });
+      try {
+        request.flushHeaders();
+        await received;
+      } finally {
+        request.destroy();
+      }
     }
     it("should abort request signal with DubboError and Code.Aborted", async function () {
       await request();
-      while (serverRequest?.signal.reason === undefined) {
-        await new Promise((r) => setTimeout(r, 1));
-      }
-      expect(serverRequest.signal.reason).toBeInstanceOf(Error);
-      if (serverRequest.signal.reason instanceof Error) {
-        expect(serverRequest.signal.reason).toBeInstanceOf(DubboError);
-        const ce = DubboError.from(serverRequest.signal.reason);
-        expect(ce.message).toBe("[aborted] aborted");
-      }
+      const signal = serverRequest?.signal;
+      if (!signal) throw new Error("server did not receive the request");
+      if (!signal.aborted) await once(signal, "abort");
+      const reason = getAbortSignalReason(signal);
+      expect(reason).toBeInstanceOf(DubboError);
+      expect(DubboError.from(reason).message).toBe("[aborted] aborted");
     });
     it("should error request body stream with ECONNRESET", async function () {
       await request();
@@ -291,12 +417,11 @@ describe("universalRequestFromNodeRequest()", function () {
       await request();
       expect(serverRequest?.signal).toBeInstanceOf(AbortSignal);
       expect(serverRequest?.signal.aborted).toBeTrue();
-      expect(serverRequest?.signal.reason).toBeInstanceOf(Error);
-      if (serverRequest?.signal.reason instanceof Error) {
-        expect(serverRequest.signal.reason.name).toBe("AbortError");
-        expect(serverRequest.signal.reason.message).toBe(
-          "This operation was aborted"
-        );
+      const reason = serverRequest && getAbortSignalReason(serverRequest.signal);
+      expect(reason).toBeInstanceOf(Error);
+      if (reason instanceof Error) {
+        expect(reason.name).toBe("AbortError");
+        expect(reason.message).toBe("This operation was aborted");
       }
     });
     it("should silently end request body stream", async function () {

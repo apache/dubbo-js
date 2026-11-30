@@ -20,6 +20,7 @@ import type {
   ServiceType,
 } from "@bufbuild/protobuf";
 import type { StreamResponse, UnaryResponse } from "./interceptor.js";
+import type { CallOptions } from "./call-options.js";
 import type { TripleClientServiceOptions } from './protocol-triple/client-service-options.js';
 
 /**
@@ -39,7 +40,8 @@ export interface Transport {
     timeoutMs: number | undefined,
     header: HeadersInit | undefined,
     input: PartialMessage<I>,
-    serviceOptions?: TripleClientServiceOptions
+    serviceOptions?: TripleClientServiceOptions,
+    callOptions?: CallOptions
   ): Promise<UnaryResponse<I, O>>;
 
   /**
@@ -52,6 +54,8 @@ export interface Transport {
     signal: AbortSignal | undefined,
     timeoutMs: number | undefined,
     header: HeadersInit | undefined,
-    input: AsyncIterable<I>
+    input: AsyncIterable<I>,
+    serviceOptions?: TripleClientServiceOptions,
+    callOptions?: CallOptions
   ): Promise<StreamResponse<I, O>>;
 }

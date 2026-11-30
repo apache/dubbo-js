@@ -31,6 +31,12 @@ describe("validateReadWriteMaxBytes()", function () {
       compressMinBytes: 888,
     });
   });
+  it("rejects non-integer read and write limits", function () {
+    expect(() => validateReadWriteMaxBytes(Number.NaN, undefined, undefined))
+      .toThrowError(/readMaxBytes/);
+    expect(() => validateReadWriteMaxBytes(undefined, 1.5, undefined))
+      .toThrowError(/writeMaxBytes/);
+  });
   it("should assert sane limits for readMaxBytes", function () {
     expect(() =>
       validateReadWriteMaxBytes(-1, undefined, undefined)

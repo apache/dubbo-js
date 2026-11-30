@@ -17,6 +17,9 @@ import * as http from "http";
 import * as https from "https";
 import * as fs from "fs";
 import * as path from "path";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
 import { cors, createRouterTransport, type Transport } from "@apachedubbo/dubbo";
 import {
   compressionGzip,
@@ -35,6 +38,9 @@ import type {
 import { fastify } from "fastify";
 import { importExpress } from "./import-express.js";
 import { testRoutes, testRoutesWithIsolation } from "./test-routes.js";
+import { executable } from "./executable.mjs";
+
+const httpLoopbackHost = "127.0.0.1";
 
 export function createTestServers() {
   // TODO http2 server with TLS and allow http1
@@ -63,8 +69,6 @@ export function createTestServers() {
     | undefined;
   let expressServer: http.Server | undefined;
   let expressServerWithIsolation: http.Server | undefined;
-
-  const certLocalhost = getCertLocalhost();
 
   // The following servers are available through crosstests:
   //
@@ -101,8 +105,7 @@ export function createTestServers() {
             .createSecureServer(
               {
                 allowHTTP1: true,
-                cert: certLocalhost.cert,
-                key: certLocalhost.key,
+                ...getCertLocalhost(),
               },
               dubboNodeAdapter({
                 routes: testRoutes,
@@ -159,49 +162,47 @@ export function createTestServers() {
         if (address == null || typeof address == "string") {
           throw new Error("cannot get server port");
         }
-        return `http://127.0.0.1:${address.port}`;
+        return `http://${httpLoopbackHost}:${address.port}`;
       },
-      start(port = 0) {
-        return new Promise<void>((resolve) => {
-          const corsHeaders = {
-            "Access-Control-Allow-Origin": "*", // caution with this
-            "Access-Control-Allow-Methods": cors.allowedMethods.join(","),
-            "Access-Control-Allow-Headers": [
-              ...cors.allowedHeaders,
-              // used in tests
-              "X-Grpc-Test-Echo-Initial",
-              "X-Grpc-Test-Echo-Trailing-Bin",
-              "Request-Protocol",
-              "Get-Request",
-            ].join(", "),
-            "Access-Control-Expose-Headers": [
-              ...cors.exposedHeaders,
-              "X-Grpc-Test-Echo-Initial",
-              "X-Grpc-Test-Echo-Trailing-Bin",
-              "Trailer-X-Grpc-Test-Echo-Trailing-Bin", // unary trailer in Connect
-              "Request-Protocol",
-              "Get-Request",
-            ],
-            "Access-Control-Max-Age": 2 * 3600,
-          };
-          const serviceHandler = dubboNodeAdapter({
-            routes: testRoutes,
-            requireConnectProtocolHeader: true,
-          });
-          nodeHttpServer = http
-            .createServer({}, (req, res) => {
-              if (req.method === "OPTIONS") {
-                res.writeHead(204, corsHeaders);
-                res.end();
-                return;
-              }
-              for (const [k, v] of Object.entries(corsHeaders)) {
-                res.setHeader(k, v);
-              }
-              serviceHandler(req, res);
-            })
-            .listen(port, resolve);
+      async start(port = 0) {
+        const corsHeaders = {
+          "Access-Control-Allow-Origin": "*", // caution with this
+          "Access-Control-Allow-Methods": cors.allowedMethods.join(","),
+          "Access-Control-Allow-Headers": [
+            ...cors.allowedHeaders,
+            // used in tests
+            "X-Grpc-Test-Echo-Initial",
+            "X-Grpc-Test-Echo-Trailing-Bin",
+            "Request-Protocol",
+            "Get-Request",
+          ].join(", "),
+          "Access-Control-Expose-Headers": [
+            ...cors.exposedHeaders,
+            "X-Grpc-Test-Echo-Initial",
+            "X-Grpc-Test-Echo-Trailing-Bin",
+            "Trailer-X-Grpc-Test-Echo-Trailing-Bin", // unary trailer in Connect
+            "Request-Protocol",
+            "Get-Request",
+          ],
+          "Access-Control-Max-Age": 2 * 3600,
+        };
+        const serviceHandler = dubboNodeAdapter({
+          routes: testRoutes,
+          requireConnectProtocolHeader: true,
         });
+        nodeHttpServer = http
+          .createServer({}, (req, res) => {
+            if (req.method === "OPTIONS") {
+              res.writeHead(204, corsHeaders);
+              res.end();
+              return;
+            }
+            for (const [k, v] of Object.entries(corsHeaders)) {
+              res.setHeader(k, v);
+            }
+            serviceHandler(req, res);
+          });
+        await once(nodeHttpServer.listen(port, httpLoopbackHost), "listening");
       },
       stop() {
         return new Promise<void>((resolve, reject) => {
@@ -219,23 +220,17 @@ export function createTestServers() {
         if (address == null || typeof address == "string") {
           throw new Error("cannot get server port");
         }
-        return `https://localhost:${address.port}`;
+        return `https://${httpLoopbackHost}:${address.port}`;
       },
-      start() {
-        return new Promise<void>((resolve) => {
-          nodeHttpsServer = https
-            .createServer(
-              {
-                cert: certLocalhost.cert,
-                key: certLocalhost.key,
-              },
-              dubboNodeAdapter({
-                routes: testRoutes,
-                requireConnectProtocolHeader: true,
-              })
-            )
-            .listen(0, resolve);
-        });
+      async start(port = 0) {
+        nodeHttpsServer = https.createServer(
+          getCertLocalhost(),
+          dubboNodeAdapter({
+            routes: testRoutes,
+            requireConnectProtocolHeader: true,
+          })
+        );
+        await once(nodeHttpsServer.listen(port, httpLoopbackHost), "listening");
       },
       stop() {
         return new Promise<void>((resolve, reject) => {
@@ -254,49 +249,47 @@ export function createTestServers() {
         if (address == null || typeof address == "string") {
           throw new Error("cannot get server port");
         }
-        return `http://127.0.0.1:${address.port}`;
+        return `http://${httpLoopbackHost}:${address.port}`;
       },
-      start(port = 0) {
-        return new Promise<void>((resolve) => {
-          const corsHeaders = {
-            "Access-Control-Allow-Origin": "*", // caution with this
-            "Access-Control-Allow-Methods": cors.allowedMethods.join(","),
-            "Access-Control-Allow-Headers": [
-              ...cors.allowedHeaders,
-              // used in tests
-              "X-Grpc-Test-Echo-Initial",
-              "X-Grpc-Test-Echo-Trailing-Bin",
-              "Request-Protocol",
-              "Get-Request",
-            ].join(", "),
-            "Access-Control-Expose-Headers": [
-              ...cors.exposedHeaders,
-              "X-Grpc-Test-Echo-Initial",
-              "X-Grpc-Test-Echo-Trailing-Bin",
-              "Trailer-X-Grpc-Test-Echo-Trailing-Bin", // unary trailer in Connect
-              "Request-Protocol",
-              "Get-Request",
-            ],
-            "Access-Control-Max-Age": 2 * 3600,
-          };
-          const serviceHandler = dubboNodeAdapter({
-            routes: testRoutesWithIsolation,
-            requireConnectProtocolHeader: true,
-          });
-          nodeHttpServerWithIsolation = http
-            .createServer({}, (req, res) => {
-              if (req.method === "OPTIONS") {
-                res.writeHead(204, corsHeaders);
-                res.end();
-                return;
-              }
-              for (const [k, v] of Object.entries(corsHeaders)) {
-                res.setHeader(k, v);
-              }
-              serviceHandler(req, res);
-            })
-            .listen(port, resolve);
+      async start(port = 0) {
+        const corsHeaders = {
+          "Access-Control-Allow-Origin": "*", // caution with this
+          "Access-Control-Allow-Methods": cors.allowedMethods.join(","),
+          "Access-Control-Allow-Headers": [
+            ...cors.allowedHeaders,
+            // used in tests
+            "X-Grpc-Test-Echo-Initial",
+            "X-Grpc-Test-Echo-Trailing-Bin",
+            "Request-Protocol",
+            "Get-Request",
+          ].join(", "),
+          "Access-Control-Expose-Headers": [
+            ...cors.exposedHeaders,
+            "X-Grpc-Test-Echo-Initial",
+            "X-Grpc-Test-Echo-Trailing-Bin",
+            "Trailer-X-Grpc-Test-Echo-Trailing-Bin", // unary trailer in Connect
+            "Request-Protocol",
+            "Get-Request",
+          ],
+          "Access-Control-Max-Age": 2 * 3600,
+        };
+        const serviceHandler = dubboNodeAdapter({
+          routes: testRoutesWithIsolation,
+          requireConnectProtocolHeader: true,
         });
+        nodeHttpServerWithIsolation = http
+          .createServer({}, (req, res) => {
+            if (req.method === "OPTIONS") {
+              res.writeHead(204, corsHeaders);
+              res.end();
+              return;
+            }
+            for (const [k, v] of Object.entries(corsHeaders)) {
+              res.setHeader(k, v);
+            }
+            serviceHandler(req, res);
+          });
+        await once(nodeHttpServerWithIsolation.listen(port, httpLoopbackHost), "listening");
       },
       stop() {
         return new Promise<void>((resolve, reject) => {
@@ -377,7 +370,7 @@ export function createTestServers() {
         if (address == null || typeof address == "string") {
           throw new Error("cannot get server port");
         }
-        return `http://127.0.0.1:${address.port}`;
+        return `http://${httpLoopbackHost}:${address.port}`;
       },
       async start(port = 0) {
         const express = await importExpress();
@@ -389,9 +382,7 @@ export function createTestServers() {
           })
         );
         expressServer = http.createServer(app);
-        return new Promise<void>((resolve) => {
-          expressServer?.listen(port, resolve);
-        });
+        await once(expressServer.listen(port, httpLoopbackHost), "listening");
       },
       stop() {
         return new Promise<void>((resolve, reject) => {
@@ -410,7 +401,7 @@ export function createTestServers() {
         if (address == null || typeof address == "string") {
           throw new Error("cannot get server port");
         }
-        return `http://127.0.0.1:${address.port}`;
+        return `http://${httpLoopbackHost}:${address.port}`;
       },
       async start(port = 0) {
         const express = await importExpress();
@@ -422,9 +413,7 @@ export function createTestServers() {
           })
         );
         expressServerWithIsolation = http.createServer(app);
-        return new Promise<void>((resolve) => {
-          expressServerWithIsolation?.listen(port, resolve);
-        });
+        await once(expressServerWithIsolation.listen(port, httpLoopbackHost), "listening");
       },
       stop() {
         return new Promise<void>((resolve, reject) => {
@@ -449,7 +438,7 @@ export function createTestServers() {
           httpVersion: "2",
           idleConnectionTimeoutMs: 25, // automatically close connection without streams so the server shuts down quickly after tests
           nodeOptions: {
-            ca: certLocalhost.cert,
+            ca: getCertLocalhost().cert,
           },
           useBinaryFormat: true,
         }),
@@ -787,7 +776,7 @@ export function createTestServers() {
       (options?: Record<string, unknown>) =>
         createGrpcWebTransport({
           ...options,
-          baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
+          baseUrl: servers["@apachedubbo/dubbo-node (h1 + tls)"].getUrl(),
           httpVersion: "1.1",
           useBinaryFormat: false,
           nodeOptions: {
@@ -798,7 +787,7 @@ export function createTestServers() {
       (options?: Record<string, unknown>) =>
         createGrpcWebTransport({
           ...options,
-          baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
+          baseUrl: servers["@apachedubbo/dubbo-node (h1 + tls)"].getUrl(),
           httpVersion: "1.1",
           useBinaryFormat: true,
           nodeOptions: {
@@ -1006,18 +995,22 @@ let certLocalHost:
 
 function getCertLocalhost(): { key: string; cert: string } {
   if (certLocalHost === undefined) {
-    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-    // @ts-ignore
-    let dir = new URL(import.meta.url).pathname;
-    for (let i = 0; i < 10; i++) {
-      if (fs.existsSync(path.join(dir, "package.json"))) {
-        break;
-      }
-      dir = path.join(dir, "..");
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "dubbo-js-localhost-"));
+    const keyFile = path.join(dir, "key.pem");
+    const certFile = path.join(dir, "cert.pem");
+    try {
+      execFileSync(executable("openssl"), [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        "-days", "1", "-keyout", keyFile, "-out", certFile,
+      ], { stdio: "pipe" });
+      certLocalHost = {
+        key: fs.readFileSync(keyFile, "utf8"),
+        cert: fs.readFileSync(certFile, "utf8"),
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-    const key = fs.readFileSync(path.join(dir, "localhost-key.pem"), "utf8");
-    const cert = fs.readFileSync(path.join(dir, "localhost-cert.pem"), "utf8");
-    certLocalHost = { key, cert };
   }
   return certLocalHost;
 }

@@ -1,24 +1,23 @@
 {
   "name": "dubbo-observable-example",
+  "private": true,
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "generate": "protoc -I proto --es_out gen --es_opt target=ts,import_extension=.js --apache-dubbo-es_out gen --apache-dubbo-es_opt target=ts,import_extension=.js example.proto",
+    "build": "tsc",
+    "server": "node dist/server.js",
+    "client": "node dist/client.js"
   },
-  "author": "",
-  "license": "ISC",
   "dependencies": {
-    "@apachedubbo/dubbo": "workspace:3.0.0-alpha",
-    "@apachedubbo/dubbo-fastify": "3.0.0-alpha",
-    "@apachedubbo/dubbo-node": "3.0.0-alpha",
-    "@apachedubbo/protoc-gen-apache-dubbo-es": "workspace:3.0.0-alpha",
-    "@bufbuild/protobuf": "^1.8.0",
-    "@bufbuild/protoc-gen-es": "^1.8.0",
-    "@fastify/cors": "^8.5.0",
-    "@opentelemetry/auto-instrumentations-node": "^0.44.0",
-    "@opentelemetry/exporter-prometheus": "^0.50.0",
-    "@opentelemetry/sdk-trace-node": "^1.23.0",
-    "fastify": "^4.19.2"
+    "@apachedubbo/dubbo": "workspace:*",
+    "@apachedubbo/dubbo-node": "workspace:*",
+    "@apachedubbo/dubbo-observable": "workspace:*",
+    "@bufbuild/protobuf": "^1.2.1",
+    "@opentelemetry/exporter-prometheus": "^0.50.0"
+  },
+  "devDependencies": {
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "workspace:*",
+    "@bufbuild/protoc-gen-es": "^1.2.1"
   }
 }
