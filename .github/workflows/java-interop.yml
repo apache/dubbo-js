@@ -66,6 +66,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends protobuf-compiler
           npm run build
           npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-es
+      - name: Build the Node.js, Web, and Java examples
+        if: matrix.dubbo == '3.3.7'
+        run: |
+          pnpm --filter './example/*' run build
+          mvn --batch-mode --file example/dubbo-node-example/java-provider/pom.xml compile
       - name: Verify installed npm packages
         if: matrix.dubbo == '3.3.7'
         env:

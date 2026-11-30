@@ -1,33 +1,33 @@
-# 启动步骤
+# Dubbo 应用的 Prometheus 指标
 
-1. 启动服务提供者
+本示例使用 `createDubbo()` 发布服务和创建 Triple 客户端。提供者使用 `createObservable()` 启动 OpenTelemetry，消费者在应用的 `observableOptions` 上配置指标。两个进程各自持有一个 Prometheus reader。
 
-```shell
-npx tsx server.ts
+在仓库根目录执行：
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm build
+pnpm --filter dubbo-observable-example build
 ```
 
-2. 启动服务消费者
+在两个终端依次启动提供者和消费者：
 
-```shell
-npx tsx client.ts
+```sh
+pnpm --filter dubbo-observable-example server
 ```
 
-3. 请求服务
-
-```shell
-
-curl localhost:8081/
-
+```sh
+pnpm --filter dubbo-observable-example client
 ```
 
-4. 获取服务提供者监控指标
+触发一次真实的 Triple 调用，再查询两侧的指标：
 
-```shell
-curl http://localhost:9464/metrics
+```sh
+curl --fail http://127.0.0.1:8081/
+curl --fail http://127.0.0.1:9464/metrics
+curl --fail http://127.0.0.1:9465/metrics
 ```
 
-5. 获取服务消费者监控指标
+提供者默认占用 RPC 端口 `50051` 和 HTTP JSON 端口 `8080`。与 Node.js 快速开始示例分开运行。使用 Ctrl+C 关闭 Dubbo 应用和 reader。
 
-```shell
-curl http://localhost:9465/metrics
-```
+可用 [Docker Compose 示例](docker/README.md) 采集和展示指标。

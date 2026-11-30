@@ -1,20 +1,22 @@
 {
   "name": "dubbo-node-example",
+  "private": true,
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "generate": "protoc -I proto --es_out gen --es_opt target=ts,import_extension=.js --apache-dubbo-es_out gen --apache-dubbo-es_opt target=ts,import_extension=.js example.proto",
+    "build": "tsc",
+    "server": "node dist/server.js",
+    "client": "node dist/client.js",
+    "client:java": "node dist/java-client.js"
   },
-  "author": "",
-  "license": "ISC",
   "dependencies": {
-    "@bufbuild/protobuf": "^1.2.1",
-    "@bufbuild/protoc-gen-es": "^1.2.1",
-    "@fastify/cors": "^8.3.0",
-    "@apachedubbo/dubbo": "3.0.0-alpha",
-    "@apachedubbo/dubbo-fastify": "3.0.0-alpha",
-    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha",
-    "fastify": "^4.19.2"
+    "@apachedubbo/dubbo": "workspace:*",
+    "@apachedubbo/dubbo-node": "workspace:*",
+    "@bufbuild/protobuf": "^1.2.1"
+  },
+  "devDependencies": {
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "workspace:*",
+    "@bufbuild/protoc-gen-es": "^1.2.1"
   }
 }
