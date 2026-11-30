@@ -4031,7 +4031,7 @@ async function createTlsFixture(directory, hostname, withClient = false) {
   }
 }
 
-test('managed references isolate TLS profiles on the same Java endpoint', { timeout: 50_000 }, async () => {
+test('managed references isolate TLS profiles on the same Java endpoint', { timeout: 50_000 }, async (t) => {
   const tlsDir = await mkdtemp(join(buildDirectory, 'reference-tls-'))
   const hostname = 'reference.dubbo-test.local'
   const name = `dj-reference-tls-${suffix}`
@@ -4127,6 +4127,11 @@ test('managed references isolate TLS profiles on the same Java endpoint', { time
     await assert.rejects(withoutIdentity.unary({ text: 'no client identity' }), { code: Code.Unavailable })
     assert.equal((await withIdentity.unary({ text: 'client identity again' })).text, 'client identity again')
     assert.equal(executions, 2)
+  } catch (error) {
+    for (let cause = error; cause instanceof Error; cause = cause.cause) {
+      t.diagnostic(`${cause.code ?? cause.name}: ${cause.message}`)
+    }
+    throw error
   } finally {
     await Promise.all([app?.close(), mutual?.close(), provider?.stop()])
     await rm(tlsDir, { recursive: true, force: true })
