@@ -87,7 +87,8 @@ export function dubboErrorFromNodeReason(reason: unknown): DubboError {
         p.code == "ERR_STREAM_DESTROYED" ||
         p.code == "ERR_HTTP2_INVALID_STREAM" ||
         p.code == "ECONNRESET" ||
-        p.code == "EPIPE"
+        p.code == "EPIPE" ||
+        (p.code == "ECANCELED" && p.syscall == "write")
     )
   ) {
     // A handler whose stream is suddenly destroyed usually means the client

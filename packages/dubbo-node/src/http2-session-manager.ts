@@ -747,6 +747,8 @@ function ready(
   let accepting = true;
   let maxConcurrentStreams = conn.remoteSettings.maxConcurrentStreams ?? Infinity;
   const pending = new Set<(release?: StreamSlot) => void>();
+  let resetSlots = 0;
+  let confirmingResets = false;
   // timer for the keep-alive interval
   let pingIntervalId: ReturnType<typeof setTimeout> | undefined;
   // timer for waiting for a PING response
@@ -817,17 +819,23 @@ function ready(
       });
       // Recycle the peer's stream slot after native close. The readable and
       // writable sides can finish before the HTTP/2 session releases it.
-      stream.once("close", release);
-
-      function release() {
-        const wasFull = !hasRequestCapacity();
-        streamCount--;
-        capacityChanged(wasFull);
-        if (streamCount == 0) {
-          resetPingInterval(); // reset to ping with the appropriate interval for "idle"
-          resetIdleTimeout();
+      stream.once("close", () => {
+        if (
+          stream.rstCode === http2.constants.NGHTTP2_CANCEL &&
+          streamCount + reservedSlots >= maxConcurrentStreams &&
+          isAccepting()
+        ) {
+          // When the peer is at its stream limit, let it process RST_STREAM
+          // before sending replacement HEADERS for the released slot.
+          resetSlots++;
+          if (!confirmingResets) {
+            confirmingResets = true;
+            setImmediate(confirmResetSlots);
+          }
+        } else {
+          releaseClosedSlots(1);
         }
-      }
+      });
     },
     responseByteRead(stream: http2.ClientHttp2Stream) {
       if (stream.session !== conn) {
@@ -872,6 +880,40 @@ function ready(
 
   function isAccepting(): boolean {
     return accepting && !conn.closed && !conn.destroyed;
+  }
+
+  function releaseClosedSlots(count: number): void {
+    const wasFull = !hasRequestCapacity();
+    streamCount -= count;
+    capacityChanged(wasFull);
+    if (streamCount === 0) {
+      resetPingInterval();
+      resetIdleTimeout();
+    }
+  }
+
+  function confirmResetSlots(): void {
+    const count = resetSlots;
+    resetSlots = 0;
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    if (!isAccepting()) return finish(false);
+    timeout = safeSetTimeout(() => finish(false), options.pingTimeoutMs);
+    try {
+      conn.ping((error) => finish(error === null));
+    } catch {
+      finish(false);
+    }
+
+    function finish(confirmed: boolean): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (!confirmed && isAccepting()) state.onDrain?.();
+      releaseClosedSlots(count);
+      confirmingResets = resetSlots > 0;
+      if (confirmingResets) setImmediate(confirmResetSlots);
+    }
   }
 
   function hasStreamSlot(): boolean {

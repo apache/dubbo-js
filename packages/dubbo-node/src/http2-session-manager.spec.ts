@@ -740,6 +740,7 @@ describe("HTTP/2 stream admission", function () {
     try {
       const firstObserved = once(peer, "stream");
       const first = await manager.request("POST", "/first", {}, {});
+      const originalSession = first.session;
       await firstObserved;
       const observed = once(peer, "stream");
       const queued = manager.request("POST", "/queued", {}, {});
@@ -750,8 +751,34 @@ describe("HTTP/2 stream admission", function () {
       first.close(http2.constants.NGHTTP2_CANCEL);
       await closed;
       const replacement = await queued;
+      expect(replacement.session === originalSession).toBeTrue();
       const [peerReplacement, headers] = await observed;
       expect(headers[":path"]).toBe("/queued");
+      await finishStream(replacement, peerReplacement);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("reconnects when it cannot confirm a reset on a saturated session", async function () {
+    const manager = new Http2SessionManager(
+      server.getUrl(),
+      { maxPendingRequests: 1 },
+      { maxOutstandingPings: 0 }
+    );
+    try {
+      const firstObserved = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const originalSession = first.session;
+      await firstObserved;
+      const observed = once(peer, "stream");
+      const queued = manager.request("POST", "/queued", {}, {});
+      const closed = once(first, "close");
+      first.close(http2.constants.NGHTTP2_CANCEL);
+      await closed;
+      const replacement = await queued;
+      expect(replacement.session === originalSession).toBeFalse();
+      const [peerReplacement] = await observed;
       await finishStream(replacement, peerReplacement);
     } finally {
       manager.abort();

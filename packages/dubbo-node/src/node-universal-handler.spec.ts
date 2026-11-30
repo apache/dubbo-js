@@ -101,7 +101,10 @@ describe("universalResponseToNodeResponse()", function () {
         async function verifyAbort() {
           const error = await Promise.race([completion, delay(250, "pending")]);
           expect(error).toBeInstanceOf(DubboError);
-          expect(DubboError.from(error).code).toBe(Code.Aborted);
+          const failure = DubboError.from(error);
+          expect(failure.code)
+            .withContext(`${failure.message}; cause ${String(failure.cause)}`)
+            .toBe(Code.Aborted);
           expect(returned).toBeTrue();
           expect(pulls).toBe(1);
           expect(onComplete).toHaveBeenCalledOnceWith(Code.Canceled);
