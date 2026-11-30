@@ -22,6 +22,10 @@ import {
 } from "./headers.js";
 import { contentTypeJson, contentTypeProto } from "./content-type.js";
 import type { Compression } from "../protocol/compression.js";
+import {
+  applyTripleServiceHeaders,
+  type TripleClientServiceOptions,
+} from "../protocol-triple/client-service-options.js";
 
 /**
  * Creates headers for a gRPC-web request.
@@ -31,7 +35,8 @@ import type { Compression } from "../protocol/compression.js";
 export function requestHeader(
   useBinaryFormat: boolean,
   timeoutMs: number | undefined,
-  userProvidedHeaders: HeadersInit | undefined
+  userProvidedHeaders: HeadersInit | undefined,
+  serviceOptions?: TripleClientServiceOptions
 ): Headers {
   const result = new Headers(userProvidedHeaders ?? {});
   // Note that we do not support the grpc-web-text format.
@@ -48,6 +53,7 @@ export function requestHeader(
   if (timeoutMs !== undefined) {
     result.set(headerTimeout, `${timeoutMs}m`);
   }
+  applyTripleServiceHeaders(result, serviceOptions);
   return result;
 }
 

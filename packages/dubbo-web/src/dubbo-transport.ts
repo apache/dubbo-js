@@ -301,6 +301,12 @@ export function createDubboTransport(
       input: AsyncIterable<I>,
       serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
+      if (method.kind !== MethodKind.ServerStreaming) {
+        throw new DubboError(
+          "the browser transport supports only unary and server-streaming RPCs",
+          Code.Unimplemented
+        );
+      }
       const { serialize, parse } = createClientMethodSerializers(
         method,
         useBinaryFormat,
@@ -349,9 +355,6 @@ export function createDubboTransport(
       async function createRequestBody(
         input: AsyncIterable<I>
       ): Promise<Uint8Array> {
-        if (method.kind != MethodKind.ServerStreaming) {
-          throw "The fetch API does not support streaming request bodies";
-        }
         const r = await input[Symbol.asyncIterator]().next();
         if (r.done == true) {
           throw "missing request message";

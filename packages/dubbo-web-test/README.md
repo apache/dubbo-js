@@ -14,6 +14,18 @@ The tests run against:
 - dubbo-go (h1/h2) via Docker
 - @apachedubbo/dubbo-node (h1)
 
+### Run the transport compatibility and Eliza regression tests
+
+From the repository root, build the workspace and run the targeted Jasmine
+specs. They use injected Fetch responses or an in-process Dubbo service.
+
+```sh
+pnpm build
+pnpm --filter @apachedubbo/dubbo-web-test build
+pnpm --filter @apachedubbo/dubbo-web-test jasmine \
+  dist/esm/transport-compatibility.spec.js dist/esm/browserstackonly/eliza.spec.js
+```
+
 ### Running tests in a headless browser
 
 Run `make testwebbrowser` to run tests in a headless Chrome. This can be 
@@ -33,8 +45,8 @@ and trust the self-signed certificate in the browser UI.
 
 @apachedubbo/dubbo-web requires the fetch API. It is available since Node.js 
 v18, and you can run this suite of tests on it with `make testwebnode`.
-Note that client-streaming and bidi-streaming are not fully supported because
-of limitations in browser APIs.
+The browser transports return `Unimplemented` for client-streaming and
+bidirectional RPCs.
 
 ### Running tests in Browserstack
 

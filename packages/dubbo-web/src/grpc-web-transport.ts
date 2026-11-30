@@ -43,12 +43,14 @@ import {
   validateReadWriteMaxBytes,
 } from "@apachedubbo/dubbo/protocol";
 import {
+  parseContentType,
   requestHeader,
   trailerFlag,
   trailerParse,
   validateResponse,
   validateTrailer,
 } from "@apachedubbo/dubbo/protocol-grpc-web";
+import type { TripleClientServiceOptions } from "@apachedubbo/dubbo/protocol-triple";
 import { assertFetchApi } from "./assert-fetch-api.js";
 import {
   openFetchEnvelopeReader,
@@ -149,6 +151,22 @@ export function createGrpcWebTransport(
     options.writeMaxBytes,
     undefined
   );
+  function validateResponseHeaders(status: number, headers: Headers) {
+    const result = validateResponse(status, headers);
+    if (result.foundStatus) return result;
+
+    const contentType = headers.get("content-type");
+    const format = parseContentType(contentType);
+    if (!format || format.text || format.binary !== useBinaryFormat) {
+      throw new DubboError(
+        `unexpected gRPC-Web response Content-Type: ${contentType ?? "(missing)"}`,
+        Code.InvalidArgument,
+        headers
+      );
+    }
+    return result;
+  }
+
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -159,7 +177,8 @@ export function createGrpcWebTransport(
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: Headers,
-      message: PartialMessage<I>
+      message: PartialMessage<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<UnaryResponse<I, O>> {
       const { normalize, serialize, parse } = createClientMethodSerializers(
         method,
@@ -183,10 +202,10 @@ export function createGrpcWebTransport(
             redirect: "error",
             mode: "cors",
           },
-          header: requestHeader(useBinaryFormat, timeoutMs, header),
+          header: requestHeader(useBinaryFormat, timeoutMs, header, serviceOptions),
           message: normalize(message),
         },
-        onComplete: metrics?.(service.typeName, method.name),
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
           const body = encodeEnvelope(0, serialize(req.message));
           const response = await fetch(req.url, {
@@ -198,7 +217,7 @@ export function createGrpcWebTransport(
           const { foundStatus } = validateFetchResponse(
             response,
             req.signal,
-            validateResponse
+            validateResponseHeaders
           );
           if (!response.body) {
             throw "missing response body";
@@ -270,8 +289,15 @@ export function createGrpcWebTransport(
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: AsyncIterable<I>
+      input: AsyncIterable<I>,
+      serviceOptions?: TripleClientServiceOptions
     ): Promise<StreamResponse<I, O>> {
+      if (method.kind !== MethodKind.ServerStreaming) {
+        throw new DubboError(
+          "the browser transport supports only unary and server-streaming RPCs",
+          Code.Unimplemented
+        );
+      }
       const { serialize, parse } = createClientMethodSerializers(
         method,
         useBinaryFormat,
@@ -321,9 +347,6 @@ export function createGrpcWebTransport(
       async function createRequestBody(
         input: AsyncIterable<I>
       ): Promise<Uint8Array> {
-        if (method.kind != MethodKind.ServerStreaming) {
-          throw "The fetch API does not support streaming request bodies";
-        }
         const r = await input[Symbol.asyncIterator]().next();
         if (r.done == true) {
           throw "missing request message";
@@ -346,10 +369,10 @@ export function createGrpcWebTransport(
             redirect: "error",
             mode: "cors",
           },
-          header: requestHeader(useBinaryFormat, timeoutMs, header),
+          header: requestHeader(useBinaryFormat, timeoutMs, header, serviceOptions),
           message: input,
         },
-        onComplete: metrics?.(service.typeName, method.name),
+        onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req) => {
           const body = await createRequestBody(req.message);
           const fRes = await fetch(req.url, {
@@ -361,7 +384,7 @@ export function createGrpcWebTransport(
           const { foundStatus } = validateFetchResponse(
             fRes,
             req.signal,
-            validateResponse
+            validateResponseHeaders
           );
           if (!fRes.body) {
             throw "missing response body";
