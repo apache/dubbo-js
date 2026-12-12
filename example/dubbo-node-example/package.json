@@ -8,7 +8,8 @@
     "build": "tsc",
     "server": "node dist/server.js",
     "client": "node dist/client.js",
-    "client:java": "node dist/java-client.js"
+    "client:java": "node dist/java-client.js",
+    "policies": "node dist/policies.js"
   },
   "dependencies": {
     "@apachedubbo/dubbo": "workspace:*",

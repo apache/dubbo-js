@@ -16,24 +16,59 @@
 import { createDubbo } from "@apachedubbo/dubbo-node";
 import type { ReferenceConfig } from "@apachedubbo/dubbo-node";
 import { ExampleService } from "./gen/example_dubbo.js";
-import { discoveryOptions, registryAddress, scope } from "./settings.js";
+import { discoveryOptions, region, registryAddress, rpcAuth, scope, secondRegistry } from "./settings.js";
 
 const app = createDubbo({
-  application: { name: "example-consumer" },
+  application: { name: "example-consumer", parameters: region ? { region } : undefined },
   ...discoveryOptions(),
   reference: { loadbalance: "roundrobin", preferReady: true, maxPendingCalls: 8 },
-  connection: { connectTimeoutMs: 2500, tcpKeepAliveMs: 30_000, recoveryInitialDelayMs: 500 },
+  consumer: { reads: { check: true, checkTimeoutMs: 5000, activesScope: "endpoint" } },
+  connection: { connectTimeoutMs: 2500, tcpKeepAliveMs: 30_000, recoveryInitialDelayMs: 500, maxConnectionsPerAddress: 2 },
+  onEvent(event) {
+    if (event.type === "configurator" || event.type === "affinity" || event.type === "registrySelection") console.log(event);
+  },
 });
 const target = process.env.DUBBO_URL;
+const directToken = process.env.DUBBO_SERVICE_TOKEN;
+const cluster = process.env.DUBBO_CLUSTER ?? "failover";
+if (cluster !== "failover" && cluster !== "available" && cluster !== "failfast" &&
+    cluster !== "forking" && cluster !== "broadcast") {
+  throw new Error("Unsupported DUBBO_CLUSTER");
+}
 const reference: ReferenceConfig = {
+  auth: rpcAuth,
+  filters: [({ headers }) => { headers.set("x-demo-client", "node-example"); }],
+  onSelection: process.env.DUBBO_SHOW_POLICY === "1" ? e => console.log("Endpoint selection", e) : undefined,
+  onPolicy: process.env.DUBBO_SHOW_POLICY === "1" ? policy => console.log("Call policy", policy) : undefined,
   ...scope,
   ...(target || !registryAddress
-    ? { url: target ?? "http://127.0.0.1:50051", subscribe: false }
-    : { providedBy: process.env.DUBBO_PROVIDER_APP }),
-  check: true,
-  checkTimeoutMs: 5000,
+    ? {
+      url: target ?? "http://127.0.0.1:50051",
+      subscribe: false,
+      headers: directToken ? { token: directToken } : undefined,
+    }
+    : {
+      providedBy: process.env.DUBBO_PROVIDER_APP,
+      ...(secondRegistry && {
+        registryStrategy: "zone-aware" as const,
+        registryZone: process.env.DUBBO_REGISTRY_ZONE,
+        registryZoneForce: process.env.DUBBO_FORCE_ZONE === "1",
+      }),
+    }),
+  consumer: "reads",
+  connections: Number(process.env.DUBBO_REFERENCE_CONNECTIONS ?? "0"),
   timeoutMs: 1500,
-  methods: { say: { idempotent: true, retries: 1, retryBackoffMs: 100, actives: 4 } },
+  methods: {
+    say: {
+      cluster, forks: 2, idempotent: true, retries: 1, retryBackoffMs: 100, actives: 4,
+      ...(process.env.DUBBO_HASH_BY_SENTENCE === "true" ? {
+        loadbalance: "consistenthash" as const,
+        hashKeySelector: ([input]: readonly unknown[]) => (input as { sentence?: string }).sentence,
+        missingHashKey: "reject" as const,
+        preferReady: false,
+      } : {}),
+    },
+  },
 };
 const client = app.reference(ExampleService, reference);
 try {
@@ -42,10 +77,15 @@ try {
   try {
     const endpoints = await subscription.ready(5000);
     console.log("Discovered endpoints", endpoints.map(({ url }) => url));
+    if (process.env.DUBBO_SHOW_POLICY === "1") {
+      for (const { url, service } of endpoints) {
+        const { weight, listener, "Say.timeout": timeout } = service.params;
+        console.log("Discovered policy", { url, listener, weight, timeout });
+      }
+    }
     const reply = await client.say({ sentence: process.argv[2] ?? "Hello World" }, {
       timeoutMs: 1000,
       waitForReady: true,
-      headers: { "x-demo-client": "node-example" },
     });
     console.log(reply.sentence);
   } finally {

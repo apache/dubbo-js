@@ -54,7 +54,9 @@ const client = app.referenceJava(GreetingService, {
   ...(target || !registryAddress
     ? { url: target ?? "http://127.0.0.1:50052", subscribe: false }
     : {}),
-  encoding,
+  ...(encoding === "wrapper"
+    ? { encoding, hessian: { maxDepth: 32, maxCollectionSize: 1024, maxReferences: 2048 } }
+    : { encoding }),
   check: true,
   checkTimeoutMs: 5000,
 });
