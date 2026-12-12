@@ -15,7 +15,7 @@
 
 import { serialize, deserialize } from 'node:v8'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
 import type { Server as HttpServer } from 'node:http'
 import { createServer as createHttp2Server } from 'node:http2'
@@ -2615,7 +2615,7 @@ export class DubboApplication {
                     tried.clear()
                     lastFailure = error
                     if (dispatched && !unprocessed && retryBackoff > 0)
-                      retryDelay = Math.min(Math.round(retryBackoff * (0.8 + Math.random() * 0.4)), 2_147_483_647)
+                      retryDelay = Math.min(Math.round(retryBackoff * (1 + randomInt(-2000, 2001) / 10000)), 2_147_483_647)
                     return reselect('transport-retry', error)
                   } finally {
                     if (finishPending) {
@@ -3457,7 +3457,7 @@ export class DubboApplication {
           )
           if (error instanceof ReportRetriesExhausted) return
         }
-        await delay(retryMs + Math.random() * 0.2 * retryMs, undefined, {
+        await delay(retryMs + randomInt(1 + Math.floor(retryMs / 5)), undefined, {
           signal,
           ref: false
         }).catch(() => undefined)

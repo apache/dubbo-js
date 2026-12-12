@@ -98,7 +98,7 @@ export function normalizeMerger(setting?: ResultMerger | string): ActiveMerger |
   if (setting === undefined || setting === false) return
   if (setting === true || typeof setting === 'function') return setting
   if (typeof setting === 'string') {
-    if (/^(?:|false|0|null|n\/a)$/i.test(setting)) return
+    if (setting === '' || /^(?:false|0|null|n\/a)$/i.test(setting)) return
     if (/^(true|default)$/i.test(setting)) return true
     if (setting === 'list' || setting === 'set' || setting === 'map') return setting
   }

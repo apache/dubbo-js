@@ -56,9 +56,10 @@ import { createRegistry } from '../../dubbo-node/dist/esm/microservice/registry.
 import { Discovery } from '../../dubbo-node/dist/esm/microservice/discovery.js'
 import { Connections } from '../../dubbo-node/dist/esm/microservice/connections.js'
 import { RouteRules } from '../../dubbo-node/dist/esm/microservice/route-rules.js'
-import { javaInteropDigest } from '../../dubbo-node/dist/esm/microservice/java-interop.js'
+import { compareJavaStrings, javaInteropDigest } from '../../dubbo-node/dist/esm/microservice/java-interop.js'
 import {
   createMetadata,
+  endpointUrl,
   fetchLocalMetadata,
   metadataRevisionKey,
   metadataService,
@@ -9972,7 +9973,7 @@ test('consistenthash matches Dubbo Java method parameters, IPv6 and directory ch
     const expected = (await fixture.waitFor('HASH_CHOICES')).split(',').map(Number)
     await fixture.finished()
     const endpoints = targets.map((address) => ({
-      url: 'http://' + address, service: { name: 'example.Service', params: {} }
+      url: 'https://' + address, service: { name: 'example.Service', params: {} }
     }))
     balance.update(endpoints)
     assert.equal(expected.length, 32)
@@ -10203,8 +10204,9 @@ test('service token protects JS providers from unauthenticated Triple, streams a
     await assert.rejects(direct.unary({ text: 'missing' }), { code: Code.PermissionDenied })
     await assert.rejects(direct.serverStream({ text: 'wrong' }, { headers: { token: 'bad' } })[Symbol.asyncIterator]().next(),
       { code: Code.PermissionDenied })
-    const authority = host.includes(':') ? `[${host}]` : host
-    const json = async (headers) => fetch('http://' + authority + ':' + provider.address().httpJsonPort + '/' + service.typeName + '/Unary', {
+    const rpcUrl = new URL('/' + service.typeName + '/Unary', target.url)
+    rpcUrl.port = String(provider.address().httpJsonPort)
+    const json = async (headers) => fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'tri-service-group': group, 'tri-service-version': serviceVersion, ...headers },
       body: JSON.stringify({ text: 'json' })
@@ -10657,7 +10659,7 @@ test('manual registration defers only delay=-1 services and never publishes priv
     assert.equal(provider.status().exportsReady, false)
     const direct = consumer.reference(service, { group: 'held', url: 'http://127.0.0.1:' + provider.address().port })
     assert.equal((await direct.unary({})).text, 'held')
-    const groups = () => view.current().map(endpoint => endpoint.service.group).sort()
+    const groups = () => view.current().map(endpoint => endpoint.service.group).sort(compareJavaStrings)
     await eventually(() => groups().includes('later'))
     assert.deepEqual(groups(), ['later', 'live'])
     await Promise.all([provider.register(), provider.register()])
@@ -10749,7 +10751,7 @@ test('manual registration joins a delayed publication and waits for its own revi
     assert.equal(provider.status().exportsReady, true)
     assert.equal(new Set(revisions).size, 2)
     await eventually(() => view.current().length === 2)
-    assert.deepEqual(view.current().map(e => e.service.group).sort(), ['held', 'later'])
+    assert.deepEqual(view.current().map(e => e.service.group).sort(compareJavaStrings), ['held', 'later'])
     assert.ok(view.current().every(e => e.instance.metadata[metadataRevisionKey] === revisions.at(-1)))
   } finally {
     release()
@@ -10897,9 +10899,10 @@ test('configurators update discovery and call budgets without changing an accept
     assert.equal(await check(0, 500, { timeoutMs: 500 }), 'green')
     await assert.rejects(proxy.unary({}, { endpoint: blue }), { code: Code.Unavailable })
     assert.ok(events.some(event => event.disabled === 1 && event.sources.join() === [appKey, serviceKey].join()))
-    await put(serviceKey, { ...scoped, configVersion: 'invalid', password: 'never-include-this-string' })
+    const password = randomBytes(24).toString('hex')
+    await put(serviceKey, { ...scoped, configVersion: 'invalid', password })
     await eventually(() => errors.some(message => message.includes('invalid Dubbo configurator')))
-    assert.equal(errors.some(message => message.includes('never-include-this-string')), false)
+    assert.equal(errors.some(message => message.includes(password)), false)
     assert.equal(await check(650, 1250), 'green')
     assert.equal(view.current().length, 1)
     release()
@@ -11138,7 +11141,7 @@ test('zone-aware references choose a registry before balancing and recover on re
       merged.current().length === 3 && app.status().references[0].eligible === 1)
     const overlap = both.current().filter(e => e.instance.application === names[2])
     assert.equal(overlap[0].url, overlap[1].url)
-    assert.deepEqual(overlap.map(e => e.registryId).sort(), ['east', 'west'])
+    assert.deepEqual(overlap.map(e => e.registryId).sort(compareJavaStrings), ['east', 'west'])
     assert.ok(merged.current().every(e => e.registryId === undefined))
     assert.equal(await response(client), 'east')
     assert.equal(events.at(-1).reason, 'zone')
@@ -11878,7 +11881,7 @@ test('managed Triple expands a shared pool before queueing and isolates a releas
     const first = await hold(client, 'first')
     assert.equal((await shared.unary({ text: 'second' }, { timeoutMs: 1500 })).text, 'second')
     const second = await hold(shared, 'other')
-    assert.deepEqual(status().map(s => s.sessionIndex).sort(), [0, 1])
+    assert.deepEqual(status().map(s => s.sessionIndex).sort((a, b) => a - b), [0, 1])
     const abort = new AbortController()
     const canceled = assert.rejects(shared.unary({ text: 'cancel' }, { signal: abort.signal }), { code: Code.Canceled })
     await eventually(() => status().some(s => s.activeCalls === 2))
@@ -11979,16 +11982,15 @@ for (const kind of ['ZooKeeper', 'Nacos']) {
     }, { ...identity, delayMs: -1 }).publish(service, { unary: () => ({ text: 'other' }) }, other)
     try {
       await Promise.all([reader.start(), provider.start()])
-      const url = 'http://' + host + ':' + provider.address().port
       const a = provider.service(service, identity)
       const b = provider.service(service, other)
       const state = () => provider.status().services.find(s => s.group === name)
       const watch = info => reader.subscribe(service, { ...info, providedBy: name })
       const discovered = watch(identity)
       const sibling = watch(other)
+      const [{ url }] = await sibling.ready(5000)
       const client = reader.reference(service, { ...identity, url })
       const live = reader.reference(service, { ...other, providedBy: name })
-      await sibling.ready(5000)
       assert.equal(state().registration, 'manual')
       assert.equal(discovered.current().length, 0)
       await a.register()
@@ -12608,7 +12610,7 @@ test('provider configurators fail safely at startup and refresh remote metadata 
     await Promise.all([optional.start(), client.start()])
     assert.equal(optional.status().configuratorRules, 3)
     const view = client.subscribe(service, { providedBy: name, group: '*' })
-    const values = () => view.current().map(x => x.service.group + ':' + x.service.params.weight).sort().join(',')
+    const values = () => view.current().map(x => x.service.group + ':' + x.service.params.weight).sort(compareJavaStrings).join(',')
     await eventually(() => values() === 'a:31,b:32')
     assert.ok(errors.length && !errors.join().includes('sensitive-value'))
     const updates = []
@@ -12676,7 +12678,7 @@ test('Nacos 3.2 provider governance survives Config loss, updates remote revisio
   timeout: 75000
 }, async () => {
   const admin = new URL(nacosAddress)
-  const upstream = new URL('http://' + admin.host)
+  const upstream = new URL(endpointUrl(admin.hostname, Number(admin.port || 8848), false))
   const endpoint = path => new URL((admin.pathname.replace(/\/$/, '') || '/nacos') + path, upstream)
   const auth = await nacosFixtureAuth(endpoint, admin)
   const name = 'dj-live-provider-' + suffix
@@ -12869,10 +12871,9 @@ test('RPC Basic authentication works in both directions with Java Triple and rej
     await assert.rejects(unsigned.unary({}), { code: Code.Unauthenticated })
     await assert.rejects(signed.unary({}, { headers: { authorization: 'Basic invalid' } }), { code: Code.Unauthenticated })
     await assert.rejects(unsigned.serverStream({})[Symbol.asyncIterator]().next(), { code: Code.Unauthenticated })
-    const url = 'http://' + (host.includes(':') ? '[' + host + ']' : host) + ':' + provider.address().httpJsonPort
-    const secured = reader.reference(service, {
-      ...both, auth, url: url.replace(/:\d+$/, ':' + provider.address().port)
-    })
+    const url = new URL('/' + service.typeName + '/Unary', found.url)
+    url.port = String(provider.address().httpJsonPort)
+    const secured = reader.reference(service, { ...both, auth, url: found.url })
     await assert.rejects(secured.unary({}), { code: Code.PermissionDenied })
     await assert.rejects(secured.unary({}, { headers: { token: 'fixture-token', authorization: 'Basic invalid' } }),
       { code: Code.Unauthenticated })
@@ -12882,7 +12883,7 @@ test('RPC Basic authentication works in both directions with Java Triple and rej
     assert.throws(() => reader.reference(service, { ...ref, auth: { ...auth, username: 'invalid:user' } }),
       e => e.code === Code.InvalidArgument && !e.message.includes(auth.password))
     const json = async headers => {
-      const response = await fetch(url + '/' + service.typeName + '/Unary', { method: 'POST', body: '{}',
+      const response = await fetch(url, { method: 'POST', body: '{}',
         headers: { ...headers, 'content-type': 'application/json', 'tri-service-version': serviceVersion, 'tri-service-group': name } })
       await response.text()
       return response.status
@@ -13014,11 +13015,11 @@ test('forking and broadcast use distinct eligible origins, share a deadline and 
     const result = await client.unary({ text: 'race' })
     assert.equal(result.text, 'b')
     await eventually(() => canceled === 1)
-    assert.deepEqual(entered.splice(0).sort(), ['a', 'b'])
+    assert.deepEqual(entered.splice(0).sort(compareJavaStrings), ['a', 'b'])
     assert.equal(events.length, 1)
     assert.equal(events[0].attempts, 2)
     assert.equal((await client.unary({ text: 'fail-a' })).text, 'b')
-    assert.deepEqual(entered.splice(0).sort(), ['a', 'b'])
+    assert.deepEqual(entered.splice(0).sort(compareJavaStrings), ['a', 'b'])
     const selections = []
     await assert.rejects(client.unary({ text: 'all-fail' }, {
       loadbalance: ({ candidates, attempt }) => {
@@ -13027,9 +13028,9 @@ test('forking and broadcast use distinct eligible origins, share a deadline and 
       }
     }), { code: Code.PermissionDenied })
     assert.deepEqual(selections, [[1, 3], [2, 2]])
-    assert.deepEqual(entered.splice(0).sort(), ['b', 'c'])
+    assert.deepEqual(entered.splice(0).sort(compareJavaStrings), ['b', 'c'])
     await assert.rejects(client.unary({ text: 'all-fail' }, { forks: 0 }), { code: Code.PermissionDenied })
-    assert.deepEqual(entered.splice(0).sort(), ['a', 'b', 'c'])
+    assert.deepEqual(entered.splice(0).sort(compareJavaStrings), ['a', 'b', 'c'])
     assert.equal((await client.unary({}, { forks: 1, excludedEndpoints: [url[0]] })).text, 'b')
     assert.deepEqual(entered.splice(0), ['b'])
     const all = { cluster: 'broadcast' }
@@ -13212,7 +13213,7 @@ test('named RPC authenticators interoperate with a real Java Authenticator SPI i
     const trace = []
     const merged = reader.reference(service, { providedBy: [name, target], group: name + ',' + target,
       version: serviceVersion, cluster: 'mergeable', auth, idempotent: true,
-      merger: values => ({ text: values.map(v => v.text).sort().join('|') }), onSelection: e => trace.push(e) })
+      merger: values => ({ text: values.map(v => v.text).sort(compareJavaStrings).join('|') }), onSelection: e => trace.push(e) })
     const all = reader.subscribe(service, { providedBy: [name, target], group: '*', version: serviceVersion })
     await eventually(() => new Set(all.current().map(e => e.service.group)).size === 2)
     // Warm up the independent reference directory before requiring both groups.
@@ -13257,12 +13258,12 @@ test('mergeable selects one replica per group and reports physical selections', 
     const policies = []
     assert.equal((await client.unary({}, { merger, onPolicy: policy => policies.push(policy) })).text, 'b1+r1')
     assert.deepEqual(policies[0].merger, { source: 'call', key: 'merger', value: 'custom' })
-    assert.deepEqual(calls.splice(0).sort(), ['b1', 'r1'])
-    assert.deepEqual(signed.sort(), ['blue', 'red'])
+    assert.deepEqual(calls.splice(0).sort(compareJavaStrings), ['b1', 'r1'])
+    assert.deepEqual(signed.sort(compareJavaStrings), ['blue', 'red'])
     for (const phase of ['selected', 'dispatch', 'response']) {
       const events = trace.filter(e => e.phase === phase)
-      assert.deepEqual(events.map(e => e.selection).sort(), [1, 2])
-      assert.deepEqual(events.map(e => e.group).sort(), ['blue', 'red'])
+      assert.deepEqual(events.map(e => e.selection).sort((a, b) => a - b), [1, 2])
+      assert.deepEqual(events.map(e => e.group).sort(compareJavaStrings), ['blue', 'red'])
       assert.equal(new Set(events.map(e => e.origin)).size, 1)
       assert.ok(events.every(e => e.directorySize === 3 && e.routed === 3 && e.eligible === 3))
     }
@@ -13465,7 +13466,7 @@ test('mergeable combines Java List and Map replies from two live service groups'
       assert.deepEqual(await client.echoList(['single'], { merger: false, onSelection() {} }), ['single'])
       assert.deepEqual(Object.entries(await client.echoMap({ order: 'ok' })), [['order', 'ok']])
       for (const method of ['echoList', 'echoMap']) {
-        assert.deepEqual(trace.filter(e => e.method === method && e.phase === 'dispatch').map(e => e.group).sort(), groups)
+        assert.deepEqual(trace.filter(e => e.method === method && e.phase === 'dispatch').map(e => e.group).sort(compareJavaStrings), groups)
       }
     }
     view.close()
