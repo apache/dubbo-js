@@ -14,18 +14,20 @@
 // limitations under the License.
 
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, fork, spawn } from 'node:child_process'
 import { randomBytes, X509Certificate } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { Agent, createServer as createHttpServer, request } from 'node:http'
 import {
   constants as http2,
+  connect as connectH2,
   createServer as createHttp2Server
 } from 'node:http2'
 import {
   Agent as HttpsAgent,
+  request as requestHttps,
   createServer as createHttpsServer
 } from 'node:https'
 import { connect, createServer } from 'node:net'
@@ -40,6 +42,7 @@ import {
   createServer as createTlsServer
 } from 'node:tls'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { Code, DubboError, createPromiseClient } from '@apachedubbo/dubbo'
 import { parseTimeout } from '@apachedubbo/dubbo/protocol-grpc'
 import {
@@ -83,6 +86,7 @@ const host =
     .find((entry) => !entry.internal && entry.family === 'IPv4')?.address ??
   '::1'
 let service
+let wireService
 let javaClasspath
 let buildDirectory
 let zooKeeper
@@ -110,6 +114,7 @@ before(
     buildDirectory = fixture.directory
     javaClasspath = fixture.classpath
     service = fixture.TripleInterop
+    wireService = fixture.WireInterop
     if (!zookeeperAddress) {
       zooKeeper = java('zookeeper')
       zookeeperAddress =
@@ -655,8 +660,10 @@ test(
     let goodCalls = 0
     let failureMode = 'disconnect'
     const cut = createHttp2Server()
+    const receivedTokens = []
     cut.on('session', (session) => session.on('error', () => undefined))
-    cut.on('stream', (stream) => {
+    cut.on('stream', (stream, headers) => {
+      receivedTokens.push(headers.token)
       cuts++
       stream.on('error', () => undefined)
       const session = stream.session
@@ -689,7 +696,7 @@ test(
     })
     let pause = Promise.resolve()
     let resume = () => undefined
-    bad.publish(service, {}, names)
+    bad.publish(service, {}, { ...names, token: 'first-instance' })
     good.publish(
       service,
       {
@@ -703,7 +710,7 @@ test(
           yield request
         }
       },
-      names
+      { ...names, token: 'second-instance' }
     )
     const recovered = () =>
       app
@@ -726,12 +733,26 @@ test(
       assert.equal(cuts, 1)
       assert.equal(goodCalls, 0)
       await eventually(recovered)
+      // Pick a key assigned to the failing address and ensure a retry reuses it.
+      const { CallStatistics, LoadBalancer } = await import('../../dubbo-node/dist/esm/microservice/load-balance.js')
+      const picker = new LoadBalancer(new CallStatistics())
+      const endpoints = subscription.current()
+      const key = Array.from({ length: 256 }, (_, i) => String(i)).find(value =>
+        picker.select('unary', endpoints, 'consistenthash', 'Unary', value) === endpoints[0])
+      assert.notEqual(key, undefined)
+      let selections = 0
       const safe = app.reference(service, {
         ...names,
         retries: 1,
-        idempotent: true
+        idempotent: true,
+        activesScope: 'endpoint',
+        actives: 1,
+        loadbalance: 'consistenthash',
+        missingHashKey: 'reject',
+        hashKeySelector: () => { selections++; return key }
       })
       assert.equal((await safe.unary({ text: 'retry' })).text, 'good:retry')
+      assert.equal(selections, 1)
       assert.equal(cuts, 2)
       assert.equal(goodCalls, 1)
       await eventually(recovered)
@@ -765,9 +786,11 @@ test(
         'good:not-processed'
       )
       assert.equal(cuts, 5)
+      assert.deepEqual(receivedTokens, Array(5).fill('first-instance'))
       assert.equal(goodCalls, 2)
       const direct = app.reference(service, {
         ...names,
+        headers: { token: 'second-instance' },
         url: `http://127.0.0.1:${ports[1]}`
       })
       pause = new Promise((resolve) => {
@@ -1082,9 +1105,14 @@ test('only unary calls explicitly unprocessed by an HTTP/2 peer are transparentl
     })
     await app.start()
     const call = (mode) => ({ headers: { 'x-retry-fixture': mode } })
+    const trace = []
     for (const mode of ['once', 'goaway']) {
-      assert.equal((await client.unary({ text: mode }, call(mode))).text, mode)
+      assert.equal((await client.unary({ text: mode }, { ...call(mode), onSelection: e => trace.push(e) })).text, mode)
       assert.equal(attempts.get(mode), 2)
+      assert.equal(new Set(trace.map(e => e.callId)).size, 1)
+      assert.deepEqual(trace.filter(e => e.phase === 'dispatch').map(e => e.selection), [1, 2])
+      assert.ok(trace.some(e => e.phase === 'reselect' && e.reason === 'request-unprocessed'))
+      trace.length = 0
     }
     assert.equal(goawaySessions.size, 2)
     await assert.rejects(client.unary({ text: 'always' }, call('always')), {
@@ -1382,6 +1410,7 @@ test(
     provider.publish(
       service,
       {
+        async *serverStream(input) { yield input },
         async unary(input, context) {
           context.responseHeader.set(
             'x-provider-budget',
@@ -1404,7 +1433,7 @@ test(
     provider.publish(
       service,
       { unary: (input) => ({ ...input, text: `explicit:${input.text}` }) },
-      { ...explicitIdentity, deprecated: false, retries: 1, methods: { unary: { retries: 3 } } }
+      { ...explicitIdentity, token: false, deprecated: false, retries: 1, methods: { unary: { retries: 3 } } }
     )
     let javaConsumer
     try {
@@ -1419,11 +1448,14 @@ test(
           `${prefix}.timeout=3000`,
           `${prefix}.delay=-1`,
           `${prefix}.deprecated=true`,
+          `${prefix}.token=property-token`,
           `${prefix}.retries=2`,
           `${prefix}.weight=3`,
           `${prefix}.Unary.timeout=1200`,
           `${prefix}.Unary.retries=4`,
           `${prefix}.Unary.retry=false`,
+          `${prefix}.executes-scope=method`,
+          `${prefix}.executes=1`,
           `${prefix}.unary.executes=1`,
           `${prefix}.unary.loadbalance=roundrobin`,
           'dubbo.application.parameters.application-label=api',
@@ -1445,11 +1477,13 @@ test(
       assert.equal((await explicit.unary({ text: 'scope' })).text, 'explicit:scope')
       const [explicitEndpoint] = await consumer.subscribe(service, explicitIdentity).ready(2500)
       assert.equal(explicitEndpoint.service.params.deprecated, 'false')
+      assert.equal(explicitEndpoint.service.params.token, undefined)
       assert.equal(explicitEndpoint.service.params.retries, '1')
       assert.equal(explicitEndpoint.service.params['Unary.retries'], '3')
       await assert.rejects(duplicate.start(), /duplicate Triple service/)
       assert.equal(duplicate.address(), undefined)
       const params = endpoint.service.params
+      assert.equal(params.token, 'property-token')
       assert.equal(params.timeout, '3000')
       assert.equal(params.deprecated, 'true')
       assert.equal(params.retries, '2')
@@ -1475,6 +1509,7 @@ test(
           method: 'POST',
           headers: {
             'content-type': 'application/json',
+            token: 'property-token',
             'tri-service-group': identity.group,
             'tri-service-version': identity.version
           },
@@ -1493,6 +1528,8 @@ test(
       await assert.rejects(client.unary({ text: 'excess' }), {
         code: Code.ResourceExhausted
       })
+      for await (const reply of client.serverStream({ text: 'independent' }))
+        assert.equal(reply.text, 'independent')
       release()
       assert.equal((await first).text, 'js:hold')
 
@@ -2506,12 +2543,12 @@ test('consumer actives bounds the queue and releases canceled and expired reserv
   }
 })
 
-test(
-  'Java-style consumer actives changes admission for live and queued Triple streams',
+for (const scope of ['reference', 'endpoint']) test(
+  `Java-style consumer actives changes admission for live and queued Triple streams (${scope})`,
   { timeout: 65_000 },
   async () => {
     const address = zookeeperAddress
-    const group = `dj-actives-config-${suffix}`
+    const group = `dj-actives-config-${scope}-${suffix}`
     const appName = `${group}-consumer`
     const configFile = `${group}.properties`
     const prefix = `dubbo.reference.${service.typeName}`
@@ -2565,7 +2602,7 @@ test(
       }
     }
     const update = async (property, value) => {
-      const contents = Buffer.from(`${property}.actives=${value}`)
+      const contents = Buffer.from(`${prefix}.actives-scope=${scope}\n${property}.actives=${value}`)
       await new Promise((resolve, reject) =>
         writer.client.setData(path, contents, (error) =>
           error ? reject(error) : resolve()
@@ -2581,7 +2618,7 @@ test(
         address,
         appName,
         configFile,
-        'dubbo.consumer.actives=0'
+        `${prefix}.actives-scope=${scope}\ndubbo.consumer.actives=0`
       )
       await Promise.all([
         provider.waitFor('DISCOVERY_READY'),
@@ -9924,3 +9961,3513 @@ function spawnJava(args, metadataAddress) {
   void exit.then(() => runs.delete(run))
   return run
 }
+
+test('consistenthash matches Dubbo Java method parameters, IPv6 and directory changes', async () => {
+  const { CallStatistics, LoadBalancer } = await import('../../dubbo-node/dist/esm/microservice/load-balance.js')
+  const balance = new LoadBalancer(new CallStatistics())
+  const addresses = ['127.0.0.1:50001', '127.0.0.1:50002', '[::1]:50003']
+  for (const count of [3, 2]) {
+    const targets = addresses.slice(0, count)
+    const fixture = java('hash-vectors', ...targets)
+    const expected = (await fixture.waitFor('HASH_CHOICES')).split(',').map(Number)
+    await fixture.finished()
+    const endpoints = targets.map((address) => ({
+      url: 'http://' + address, service: { name: 'example.Service', params: {} }
+    }))
+    balance.update(endpoints)
+    assert.equal(expected.length, 32)
+    assert.equal(new Set(expected).size, count)
+    for (const [i, index] of expected.entries()) {
+      const key = '租户-' + i + (i === 0 ? null : 9223372036854775807n)
+      assert.equal(balance.select('unary', endpoints, 'consistenthash', 'Unary', key, 64), endpoints[index])
+    }
+  }
+})
+
+test('consistenthash extracts a stable unary key and exposes missing keys without replaying the call', async () => {
+  const events = []
+  const providers = ['left', 'right'].map((name) => createDubbo({
+    application: { name }, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }))
+  let handled = 0
+  const app = createDubbo({ application: { name: 'hash-client' }, onEvent: event => events.push(event) })
+  try {
+    await Promise.all(providers.map((p, i) => p.publish(service, {
+      unary() { handled++; return { text: String(i) } }
+    }).start()))
+    await app.start()
+    const addresses = providers.map(p => '127.0.0.1:' + p.address().port)
+    const fixture = java('hash-vectors', ...addresses)
+    const expected = (await fixture.waitFor('HASH_CHOICES')).split(',')
+    await fixture.finished()
+    const direct = {
+      url: addresses.map(a => `tri://${a}/${service.typeName}?Unary.hash.nodes=64&Unary.loadbalance=consistenthash`)
+    }
+    const raw = app.reference(service, direct)
+    await assert.rejects(raw.unary({ text: 'private' }, { missingHashKey: 'reject' }), { code: Code.InvalidArgument })
+    assert.equal(handled, 0)
+    await raw.unary({ text: 'private' })
+    const fallbacks = events.filter(e => e.type === 'hashFallback')
+    assert.equal(fallbacks.length, 1)
+    assert.equal(fallbacks[0].method, 'Unary')
+    assert.ok(!JSON.stringify(fallbacks).includes('private'))
+    let selected = 0
+    const client = app.reference(service, { ...direct, methods: { unary: {
+      hashKeySelector: ([request]) => { selected++; return request.text },
+      missingHashKey: 'reject'
+    } } })
+    for (const [i, target] of expected.entries()) {
+      const key = '租户-' + i + (i === 0 ? null : 9223372036854775807n)
+      assert.equal((await client.unary({ text: key })).text, target)
+      assert.equal((await client.unary({ text: 'ignored' }, { hashKey: key })).text, target)
+    }
+    assert.equal(selected, expected.length)
+    assert.equal(handled, 1 + 2 * expected.length)
+  } finally {
+    await Promise.all([app.close(), ...providers.map(p => p.close())])
+  }
+})
+
+test('Java limit filters share a method counter per URL identity and release it on completion', async () => {
+  const fixture = java('limit-vectors')
+  const counts = (await fixture.waitFor('LIMIT_COUNTS')).split('/').map(line => line.split(',').map(Number))
+  await fixture.finished()
+  // Two Unary calls, one other method, one other address, two unlimited calls.
+  // Plain Java URL identity ignores the group query parameter. JS isolates service identities.
+  for (const values of counts) assert.deepEqual(values, [2, 1, 1, 2, 2, 0, 0])
+  assert.equal(counts.length, 2)
+})
+
+test('method-scoped executes overrides the service default without starving other methods', async () => {
+  const provider = createDubbo({
+    application: { name: 'method-limits' },
+    compatibility: { javaDefaults: true },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const consumer = createDubbo({ application: { name: 'method-client' } })
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const entered = []
+  const calls = []
+  const implementation = {
+    async unary(input) {
+      entered.push(input.text)
+      if (input.text.startsWith('hold')) await held
+      return input
+    },
+    async *serverStream(input) { yield input }
+  }
+  for (const scope of ['service', 'method', 'preset']) {
+    provider.publish(service, implementation, {
+      group: scope, executes: 1, executesScope: scope === 'preset' ? undefined : scope, methods: { unary: { executes: 2 } }
+    })
+  }
+  try {
+    await Promise.all([provider.start(), consumer.start()])
+    const url = 'http://127.0.0.1:' + provider.address().port
+    for (const group of ['service', 'method', 'preset']) {
+      const client = consumer.reference(service, { url, group })
+      const start = text => {
+        const pending = client.unary({ text })
+        pending.catch(() => undefined)
+        calls.push(pending)
+      }
+      start('hold-' + group)
+      await eventually(() => entered.includes('hold-' + group))
+      const read = () => client.serverStream({ text: group })[Symbol.asyncIterator]().next()
+      if (group === 'service') {
+        await assert.rejects(read(), { code: Code.ResourceExhausted })
+      } else {
+        assert.equal((await read()).value.text, group)
+        start('hold-second-' + group)
+        await eventually(() => entered.includes('hold-second-' + group))
+      }
+      await assert.rejects(client.unary({ text: 'overflow' }), { code: Code.ResourceExhausted })
+    }
+    release()
+    await Promise.all(calls)
+    assert.equal((await consumer.reference(service, { url, group: 'method' }).unary({ text: 'again' })).text, 'again')
+  } finally {
+    release()
+    await Promise.allSettled(calls)
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+test('endpoint-scoped actives shares a method budget across references and isolates addresses', async () => {
+  const handled = []
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const providers = ['a', 'b'].map(name => createDubbo({
+    application: { name }, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, {
+    async unary(input) {
+      handled.push(name + input.text)
+      if (input.text === 'hold') await held
+      return { text: name }
+    },
+    async *serverStream(input) { yield input }
+  }))
+  const app = createDubbo({ application: { name: 'endpoint-client' }, compatibility: { javaDefaults: true } })
+  providers[0].publish(service, {
+    unary(input) { return { text: 'isolated:' + input.text } }
+  }, { group: 'separate' })
+  let original
+  try {
+    await Promise.all([app.start(), ...providers.map(p => p.start())])
+    const url = providers.map(p => 'http://127.0.0.1:' + p.address().port)
+    const options = { url, activesScope: 'endpoint', actives: 1, maxPendingCalls: 0 }
+    const first = app.reference(service, options)
+    const second = app.reference(service, { ...options, activesScope: undefined })
+    const pin = { endpoint: url[0] }
+    original = first.unary({ text: 'hold' }, pin)
+    await eventually(() => handled.includes('ahold'))
+    await assert.rejects(second.unary({ text: 'blocked' }, pin), { code: Code.ResourceExhausted })
+    const isolated = app.reference(service, { ...options, group: 'separate' })
+    assert.equal((await isolated.unary({ text: 'ok' }, pin)).text, 'isolated:ok')
+    assert.equal((await first.unary({ text: 'other' }, { endpoint: url[1] })).text, 'b')
+    for await (const v of first.serverStream({ text: 'different' }, pin)) assert.equal(v.text, 'different')
+    const unlimited = app.reference(service, { ...options, methods: { unary: { actives: 0 } } })
+    assert.equal((await unlimited.unary({ text: 'unlimited' }, pin)).text, 'a')
+    const waiting = app.reference(service, { ...options, maxPendingCalls: 1 })
+    await assert.rejects(waiting.unary({ text: 'expire' }, { ...pin, timeoutMs: 80 }), { code: Code.DeadlineExceeded })
+    const controller = new AbortController()
+    const cancel = assert.rejects(waiting.unary({ text: 'cancel' }, { ...pin, signal: controller.signal }), { code: Code.Canceled })
+    await assert.rejects(waiting.unary({ text: 'overflow' }, pin), { code: Code.ResourceExhausted })
+    controller.abort()
+    await cancel
+    const next = waiting.unary({ text: 'next' }, pin)
+    release()
+    await original
+    assert.equal((await next).text, 'a')
+    assert.deepEqual(handled, ['ahold', 'bother', 'aunlimited', 'anext'])
+  } finally {
+    release()
+    await original?.catch(() => undefined)
+    await Promise.all([app.close(), ...providers.map(p => p.close())])
+  }
+})
+
+test('service token protects Java IDL and interface providers discovered through ZooKeeper', { timeout: 45000 }, async () => {
+  const group = 'dj-token-java-' + suffix
+  const identity = { group, version: serviceVersion, providedBy: group }
+  const app = createDubbo({
+    application: { name: group + '-client' },
+    registry: { fixture: { address: zookeeperAddress } }
+  })
+  const provider = java('provider-token', zookeeperAddress, group, 'remote', String(await freePort()), group, 'true')
+  try {
+    await Promise.all([provider.waitFor('DISCOVERY_READY'), app.start()])
+    const [target] = await app.subscribe(service, identity).ready(5000)
+    assert.match(target.service.params.token ?? '', /^[0-9a-f-]{36}$/i)
+    const client = app.reference(service, identity)
+    assert.equal((await client.unary({ text: 'ok' })).text, 'java:ok')
+    for (const encoding of ['wrapper', 'http-json']) {
+      const legacyClient = app.referenceJava(legacy, { ...identity, encoding })
+      assert.equal(await legacyClient.describe('Alice', 2), 'Alice:2')
+    }
+    const direct = app.reference(service, { group, version: serviceVersion, url: target.url })
+    await assert.rejects(direct.unary({ text: 'missing' }))
+    await assert.rejects(direct.unary({ text: 'wrong' }, { headers: { token: 'invalid' } }))
+    assert.equal((await direct.unary({ text: 'fixed' }, { headers: { token: target.service.params.token } })).text, 'java:fixed')
+    assert.doesNotMatch(provider.log(), /^LOAD_EXECUTED (missing|wrong)$/m)
+  } finally {
+    await Promise.all([app.close(), provider.stop()])
+  }
+})
+
+test('service token protects JS providers from unauthenticated Triple, streams and HTTP JSON', { timeout: 45000 }, async () => {
+  const group = 'dj-token-js-' + suffix
+  const registry = { fixture: { address: zookeeperAddress } }
+  const identity = { group, version: serviceVersion }
+  const provider = createDubbo({
+    application: { name: group, metadataType: 'remote' }, registry,
+    protocol: { tri: { host, port: 0 } }
+  })
+  const executed = []
+  provider.publish(service, {
+    unary(input) { executed.push(input.text); return { ...input, text: 'js:' + input.text } },
+    async *serverStream(input) { executed.push(input.text); yield input }
+  }, { ...identity, token: true })
+  const app = createDubbo({ application: { name: group + '-client' }, registry })
+  let consumer
+  try {
+    await Promise.all([provider.start(), app.start()])
+    const [target] = await app.subscribe(service, identity).ready(5000)
+    const token = target.service.params.token
+    assert.match(token ?? '', /^[0-9a-f-]{36}$/i)
+    consumer = java('consumer', zookeeperAddress, group + '-java', 'remote', '-1', group)
+    assert.equal(await consumer.waitFor('DISCOVERY_OK'), version)
+    await consumer.finished()
+    const direct = app.reference(service, { ...identity, url: target.url })
+    await assert.rejects(direct.unary({ text: 'missing' }), { code: Code.PermissionDenied })
+    await assert.rejects(direct.serverStream({ text: 'wrong' }, { headers: { token: 'bad' } })[Symbol.asyncIterator]().next(),
+      { code: Code.PermissionDenied })
+    const authority = host.includes(':') ? `[${host}]` : host
+    const json = async (headers) => fetch('http://' + authority + ':' + provider.address().httpJsonPort + '/' + service.typeName + '/Unary', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'tri-service-group': group, 'tri-service-version': serviceVersion, ...headers },
+      body: JSON.stringify({ text: 'json' })
+    })
+    const denied = await json({ token: 'bad' })
+    assert.equal(denied.status, 403)
+    assert.ok(!(await denied.text()).includes(token))
+    assert.equal((await (await json({ token })).json()).text, 'js:json')
+    assert.deepEqual(executed, ['first', 'second', 'json'])
+  } finally {
+    await Promise.all([app.close(), provider.close(), consumer?.stop()])
+  }
+})
+
+test('service token refreshes on a new revision at the same address', { timeout: 25000 }, async () => {
+  const name = 'dj-token-rotate-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const identity = { group: name, providedBy: name }
+  const port = await freePort()
+  const executions = []
+  const publish = (token) => createDubbo({
+    application: { name, metadataType: 'remote' },
+    registry,
+    protocol: { tri: { host: '127.0.0.1', port } }
+  }).publish(service, {
+    unary(input) { executions.push(input.text); return input }
+  }, { group: name, token })
+  const consumer = createDubbo({ application: { name: name + '-client' }, registry })
+  let provider = publish('prior')
+  try {
+    await Promise.all([provider.start(), consumer.start()])
+    const subscription = consumer.subscribe(service, identity)
+    const client = consumer.reference(service, identity)
+    const [initial] = await subscription.ready(5000)
+    assert.equal((await client.unary({ text: 'before' })).text, 'before')
+    await provider.close()
+    provider = publish('replacement')
+    await provider.start()
+    await eventually(() => subscription.current()[0]?.service.params.token === 'replacement')
+    const [updated] = subscription.current()
+    assert.equal(initial.url, updated.url)
+    assert.notEqual(initial.instance.metadata[metadataRevisionKey], updated.instance.metadata[metadataRevisionKey])
+    await assert.rejects(client.unary({ text: 'obsolete' }, { headers: { token: 'prior' } }), error =>
+      error.code === Code.PermissionDenied && !/prior|replacement/.test(error.message))
+    assert.equal((await client.unary({ text: 'after' }, { waitForReady: true })).text, 'after')
+    assert.deepEqual(executions, ['before', 'after'])
+  } finally {
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+const wireInterface = 'org.apache.dubbo.js.interop.WireInterop'
+for (const context of ['edge', '']) test('Java service paths with distinct IDL and Java packages, context=' + context, { timeout: 60000 }, async () => {
+  const group = 'dj-java-path-' + (context || 'root') + '-' + suffix
+  const registry = { fixture: { address: zookeeperAddress } }
+  const options = { group, version: serviceVersion, providedBy: group }
+  const consumer = createDubbo({ application: { name: group + '-client' }, registry })
+  const provider = java('provider-path', zookeeperAddress, group, 'remote', String(await freePort()), group, context)
+  try {
+    await Promise.all([consumer.start(), provider.waitFor('DISCOVERY_READY')])
+    const prefix = context ? context + '/' : ''
+    const wirePath = prefix + wireService.typeName
+    const legacyPath = prefix + 'billing'
+    const idl = { ...options, interfaceName: wireInterface }
+    const [native] = await consumer.subscribe(wireService, idl).ready(5000)
+    const [pojo] = await consumer.subscribe(legacy, options).ready(5000)
+    const exported = provider.log().split(/\r?\n/).filter(line => line.startsWith('EXPORTED_PATH '))
+    assert.ok(exported.includes('EXPORTED_PATH ' + wireInterface + ' ' + wirePath))
+    assert.ok(exported.includes('EXPORTED_PATH ' + legacy.name + ' ' + legacyPath))
+    assert.equal(native.service.name, wireInterface)
+    assert.equal(native.service.path, wirePath)
+    assert.equal(pojo.service.path, legacyPath)
+    const origin = native.url.replace('http:', 'tri:')
+    for (const config of [idl, { ...options, url: origin + '/' + wirePath }]) {
+      const client = consumer.reference(wireService, config)
+      assert.equal((await client.unary({ text: 'proto' })).text, 'wire:proto')
+      const messages = []
+      for await (const item of client.serverStream({ text: 'stream' })) messages.push(item.text)
+      assert.deepEqual(messages, ['wire:stream'])
+    }
+    for (const encoding of ['wrapper', 'http-json']) {
+      const client = consumer.referenceJava(legacy, { ...options, encoding })
+      assert.equal(await client.describe('discovery', 2), 'discovery:2')
+      const path = encoding === 'http-json' ? legacyPath + '/' + legacy.name :
+        context ? legacyPath : legacy.name
+      const direct = consumer.referenceJava(legacy, { ...options, url: origin + '/' + path, encoding })
+      assert.equal(await direct.describe('direct', 3), 'direct:3')
+    }
+    assert.equal(wireService.typeName, 'dubbo.js.wire.WireInterop')
+  } finally {
+    await Promise.all([consumer.close(), provider.stop()])
+  }
+})
+
+for (const alias of [true, false]) test('JS service paths with a Java consumer and context alias=' + alias, { timeout: 55000 }, async () => {
+  const group = 'dj-js-path-' + alias + '-' + suffix
+  const registry = { fixture: { address: zookeeperAddress } }
+  const scope = { group, version: serviceVersion, interfaceName: wireInterface }
+  const provider = createDubbo({
+    application: { name: group, metadataType: alias ? 'local' : 'remote' },
+    registry,
+    protocol: { tri: { host, port: 0, contextPath: alias ? '/edge/' : undefined } }
+  })
+  const handled = []
+  const path = wireInterface
+  provider.publish(wireService, {
+    unary(input, ctx) {
+      handled.push([ctx.service.typeName, input.text])
+      return { text: 'js:' + input.text }
+    },
+    async *serverStream(input) { yield input }
+  }, { ...scope, token: true, useJavaPackageAsPath: !alias, javaDiscoveryAlias: alias })
+  let peer
+  const consumer = createDubbo({ application: { name: group + '-client' }, registry })
+  try {
+    await Promise.all([provider.start(), consumer.start()])
+    const [target] = await consumer.subscribe(wireService, scope).ready(5000)
+    assert.equal(target.service.name, wireInterface)
+    assert.equal(target.service.params.interface, wireInterface)
+    assert.equal(target.service.path, path)
+    assert.equal((await consumer.reference(wireService, scope).unary({ text: 'local' })).text, 'js:local')
+    assert.equal(wireService.typeName, 'dubbo.js.wire.WireInterop')
+    peer = java('consumer-path', zookeeperAddress, group + '-java', 'remote', '-1', group)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+    assert.deepEqual(handled, [[path, 'local'], [path, 'java']])
+    const scopedPath = 'edge/' + wireService.typeName
+    const scoped = consumer.reference(wireService, { ...scope, path: scopedPath })
+    if (alias) {
+      assert.equal((await scoped.unary({ text: 'scoped' })).text, 'js:scoped')
+      assert.deepEqual(handled.at(-1), [scopedPath, 'scoped'])
+      await assert.rejects(scoped.unary({ text: 'denied' }, { headers: { token: 'bad' } }), {
+        code: Code.PermissionDenied
+      })
+      assert.equal(handled.length, 3)
+    } else {
+      await assert.rejects(scoped.unary({ text: 'unregistered' }), { code: Code.Unimplemented })
+      assert.equal(handled.length, 2)
+    }
+  } finally {
+    await Promise.all([consumer.close(), provider.close(), peer?.stop()])
+  }
+})
+
+test('custom service paths isolate groups and versions on Triple, streams and HTTP JSON', async () => {
+  const provider = createDubbo({
+    application: { name: 'path-test' },
+    protocol: { tri: { host: '127.0.0.1', port: 0, contextPath: 'edge/v1' } }
+  })
+  const client = createDubbo({ application: { name: 'path-client' } })
+  const targets = [{ group: 'a', version: '1' }, { group: 'a', version: '2' }, { group: 'b', version: '1' }]
+  const calls = []
+  for (const scope of targets) {
+    const value = scope.group + scope.version
+    provider.publish(service, {
+      unary() { calls.push(value); return { text: value } },
+      async *serverStream() { yield { text: value } }
+    }, { ...scope, path: 'orders' })
+  }
+  try {
+    await Promise.all([provider.start(), client.start()])
+    const { port, httpJsonPort } = provider.address()
+    const url = 'tri://127.0.0.1:' + port + '/edge/v1/orders'
+    const json = ({ group, version }, path = 'edge/v1/orders') =>
+      fetch('http://127.0.0.1:' + httpJsonPort + '/' + path + '/Unary', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'tri-service-group': group, 'tri-service-version': version },
+        body: '{}'
+      })
+    for (const scope of targets) {
+      const expected = scope.group + scope.version
+      const proxy = client.reference(service, { ...scope, url })
+      assert.equal((await proxy.unary({})).text, expected)
+      const results = []
+      for await (const item of proxy.serverStream({})) results.push(item.text)
+      assert.deepEqual(results, [expected])
+      assert.equal((await (await json(scope)).json()).text, expected)
+    }
+    const wrong = { group: 'b', version: '2' }
+    await assert.rejects(client.reference(service, { url, ...wrong }).unary({}), { code: Code.Unimplemented })
+    assert.equal((await json(wrong)).status, 404)
+    assert.equal((await json(targets[0], service.typeName)).status, 404)
+    assert.equal((await json(targets[0], 'orders')).status, 404)
+    assert.deepEqual(calls, ['a1', 'a1', 'a2', 'a2', 'b1', 'b1'])
+    for (const path of ['a/../b', 'a/%2e%2e/b', 'a//b', 'a/./b', 'a%2fb', 'a/b/', 'a%3fb', 'a\\b']) {
+      assert.throws(() => client.subscribe(service, { url: 'tri://127.0.0.1:' + port + '/' + path }),
+        { code: Code.InvalidArgument })
+    }
+  } finally {
+    await Promise.all([provider.close(), client.close()])
+  }
+})
+
+test('service paths reject route collisions and unsafe paths before binding any listener', async () => {
+  const make = () => createDubbo({
+    application: { name: 'path-conflict' }, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  for (const path of ['', '//a', '.', 'a/../b', 'a?b', 'a#b', 'a%2Fb', metadataService.typeName]) {
+    const app = make().publish(service, {}, { path })
+    try {
+      await assert.rejects(app.start(), { code: Code.InvalidArgument })
+      assert.equal(app.address(), undefined)
+    } finally { await app.close() }
+  }
+  for (const path of ['orders', service.typeName]) {
+    const app = make()
+      .publish(service, {}, { path: 'orders', javaDiscoveryAlias: true })
+      .publish(wireService, {}, { path, delayMs: 400 })
+    try {
+      await assert.rejects(app.start(), /duplicate Triple path/)
+      assert.equal(app.address(), undefined)
+    } finally { await app.close() }
+  }
+})
+
+test('service paths resolve named protocol and service properties for TLS and local metadata', { timeout: 35000 }, async () => {
+  const name = 'dj-path-properties-' + suffix
+  const registry = { fixture: { address: zookeeperAddress } }
+  const configFile = name + '.properties'
+  const temporary = await mkdtemp(join(buildDirectory, 'service-path-'))
+  const hostname = 'dubbo-path.test'
+  const { ca, key, issueCertificate } = await createTlsFixture(temporary, hostname)
+  const cert = await issueCertificate('service-path', 'DNS:' + hostname, 1)
+  const provider = createDubbo({
+    application: { name, metadataType: 'local' },
+    protocol: { internal: { host: '127.0.0.1', port: 0, tls: { key, cert } } },
+    registry,
+    configCenter: { registry: 'fixture', configFile }
+  })
+  const identity = { group: name, version: serviceVersion }
+  provider.publish(service, { unary: input => input }, { ...identity, token: true })
+  provider.publish(wireService, { unary: input => input }, { ...identity, interfaceName: wireInterface })
+  const consumer = createDubbo({
+    application: { name: name + '-client' },
+    registry,
+    connection: { tls: { ca, servername: hostname } }
+  })
+  try {
+    await java('put-zookeeper-config', zookeeperAddress, name, configFile, [
+      'dubbo.protocol.contextpath=ignored',
+      'dubbo.protocols.internal.contextpath=/mobile/api/',
+      'dubbo.service.' + service.typeName + '.path=orders',
+      'dubbo.service.' + wireInterface + '.use-java-package-as-path=true'
+    ].join('\n')).finished()
+    await Promise.all([provider.start(), consumer.start()])
+    for (const [descriptor, scope, path] of [
+      [service, identity, 'mobile/api/orders'],
+      [wireService, { ...identity, interfaceName: wireInterface }, 'mobile/api/' + wireInterface]
+    ]) {
+      const [target] = await consumer.subscribe(descriptor, scope).ready(5000)
+      assert.ok(target.url.startsWith('https://'))
+      assert.equal(target.service.path, path)
+      const proxy = consumer.reference(descriptor, scope)
+      assert.equal((await proxy.unary({ text: 'tls' })).text, 'tls')
+      const url = target.url.replace('https:', 'tri:') + '/' + path + '?ssl-enabled=true'
+      const token = target.service.params.token
+      const direct = consumer.reference(descriptor, { ...scope, url, headers: token ? { token } : {} })
+      assert.equal((await direct.unary({ text: 'direct' })).text, 'direct')
+    }
+  } finally {
+    await Promise.all([consumer.close(), provider.close()])
+    await rm(temporary, { recursive: true, force: true })
+  }
+})
+
+test('named provider and consumer templates resolve properties, metadata and per-call overrides', { timeout: 40000 }, async () => {
+  const name = 'dj-template-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const configFile = name + '.properties'
+  const configCenter = { registry: 'fixture', configFile }
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote', parameters: { region: 'east', tier: 'app' } },
+    registry, configCenter,
+    protocol: { api: { host: '127.0.0.1', port: 0 } },
+    service: { weight: 5, parameters: { tier: 'default' }, methods: { unary: { retries: 3 } } },
+    provider: {
+      external: {
+        protocol: 'api', token: true, weight: 15, parameters: { tier: 'external' },
+        methods: { Unary: { retries: 1, parameters: { team: 'external' } } }
+      }
+    }
+  })
+  const clientName = name + '-client'
+  const consumer = createDubbo({
+    application: { name: clientName }, registry, configCenter,
+    reference: { headers: { 'x-common': 'base' }, methods: { unary: { headers: { 'x-role': 'default' } } } },
+    consumer: {
+      reads: {
+        providedBy: name, version: serviceVersion, check: true,
+        headers: { 'x-reader': 'yes' }, methods: { Unary: { headers: { 'x-role': 'reader' } } }
+      }
+    }
+  })
+  const seen = []
+  provider.publish(service, {
+    unary(input, ctx) {
+      const headers = ctx.requestHeader
+      seen.push(['x-common', 'x-reader', 'x-role'].map(key => headers.get(key)))
+      return { text: input.text, count: BigInt(Math.floor(ctx.timeoutMs())) }
+    }
+  }, {
+    provider: 'external', weight: 0, version: serviceVersion,
+    methods: { unary: { retries: 0, parameters: { source: 'leaf' } } }
+  })
+  const config = { consumer: 'reads', methods: { unary: { headers: { 'x-common': 'method' } } } }
+  const proxy = consumer.reference(service, config)
+  const put = (group, text) => java('put-zookeeper-config', zookeeperAddress, group, configFile, text).finished()
+  const settings = [
+    'dubbo.consumer.group=wrong',
+    'dubbo.consumers.reads.group=' + name,
+    'dubbo.consumers.reads.timeout=3400'
+  ]
+  try {
+    await Promise.all([
+      put(name, [
+        'dubbo.provider.group=wrong',
+        'dubbo.providers.external.group=' + name,
+        'dubbo.providers.external.parameters.pool=public',
+        'dubbo.providers.external.methods.Unary.timeout=4000',
+        'dubbo.service.' + service.typeName + '.Unary.timeout=3800'
+      ].join('\n')),
+      put(clientName, [...settings, 'dubbo.consumers.reads.methods.Unary.timeout=1600'].join('\n'))
+    ])
+    await provider.start()
+    await consumer.start()
+    const [target] = await consumer.subscribe(service, config).ready(5000)
+    const params = target.service.params
+    assert.equal(target.service.group, name)
+    assert.equal(params.weight, '0')
+    assert.equal(params.region, 'east')
+    assert.equal(params.tier, 'external')
+    assert.equal(params.pool, 'public')
+    assert.equal(params['Unary.timeout'], '3800')
+    assert.equal(params['Unary.retries'], '0')
+    assert.equal(params['Unary.team'], 'external')
+    assert.equal(params['Unary.source'], 'leaf')
+    const initial = await proxy.unary({ text: 'first' })
+    assert.ok(initial.count > 900n && initial.count <= 1600n)
+    const once = await proxy.unary({ text: 'call' }, { headers: { 'x-role': 'call' }, timeoutMs: 750 })
+    assert.ok(once.count > 0n && once.count <= 750n)
+    assert.deepEqual(seen, [['method', 'yes', 'reader'], ['method', 'yes', 'call']])
+    await put(clientName, settings.join('\n'))
+    let budget = 0n
+    for (let i = 0; i < 60 && budget < 2300n; i++) {
+      await delay(50)
+      budget = (await proxy.unary({ text: 'removed' })).count
+    }
+    assert.ok(budget > 2300n && budget <= 3400n)
+    assert.deepEqual(seen.at(-1), ['method', 'yes', 'reader'])
+    assert.throws(() => consumer.reference(service, { consumer: 'missing' }), { code: Code.InvalidArgument })
+  } finally {
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+test('Java startup publishes both sides before checking mutually dependent references', { timeout: 25000 }, async () => {
+  const peers = ['a', 'b'].map(side => {
+    const name = 'dj-mutual-' + suffix + '-' + side
+    return createDubbo({
+      application: { name },
+      compatibility: side === 'a' ? { javaReferenceStartup: true, javaUnaryTimeout: true } : { javaDefaults: true },
+      module: { checkReferenceTimeoutMs: 6500 },
+      registry: { fixture: { address: zookeeperAddress, pollIntervalMs: 100 } },
+      protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    }).publish(service, {
+      unary(input, ctx) { return { text: side, count: BigInt(Math.floor(ctx.timeoutMs())) } }
+    }, { group: name })
+  })
+  const clients = peers.map((app, i) => {
+    const target = 'dj-mutual-' + suffix + '-' + (i ? 'a' : 'b')
+    return app.reference(service, { group: target, providedBy: target })
+  })
+  peers[0].reference(service, { init: false, check: true, url: 'http://127.0.0.1:1' })
+  try {
+    await Promise.all(peers.map(app => app.start()))
+    for (const [i, app] of peers.entries()) {
+      const state = app.status()
+      assert.equal(state.ready, true)
+      assert.equal(state.referencesReady, true)
+      assert.equal(state.exportsReady, true)
+      assert.equal(state.subscriptions, 1)
+      assert.equal(state.references.length, 1)
+      assert.equal(state.services[0].registration, 'registered')
+      const result = await clients[i].unary({})
+      assert.equal(result.text, i ? 'a' : 'b')
+      assert.ok(result.count > 1900n && result.count <= 3000n)
+      assert.ok((await clients[i].unary({}, { timeoutMs: 1250 })).count <= 1250n)
+    }
+  } finally {
+    await Promise.all(peers.map(app => app.close()))
+  }
+})
+
+test('Java startup withdraws a bound service if a required dependency never appears', { timeout: 18000 }, async () => {
+  const group = 'dj-startup-rollback-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const app = createDubbo({
+    application: { name: group },
+    registry,
+    compatibility: { javaReferenceStartup: true },
+    module: { checkReferenceTimeoutMs: 1800 },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, { unary: input => input }, { group })
+  app.reference(service, { group: 'missing', providedBy: group + '-missing', timeoutMs: 5 })
+  const reader = createDubbo({ application: { name: group + '-reader' }, registry })
+  try {
+    await reader.start()
+    const view = reader.subscribe(service, { group, providedBy: group })
+    // The registry returned no addresses. A timed-out handshake has a different code.
+    const rejected = assert.rejects(app.start(), error =>
+      error.code === Code.Unavailable && error.message.includes('no address available'))
+    void rejected.catch(() => undefined)
+    await view.ready(1200)
+    assert.equal(app.status().state, 'starting')
+    assert.equal(app.status().referencesReady, false)
+    assert.equal(app.status().ready, false)
+    assert.ok(app.address())
+    await rejected
+    assert.equal(app.status().state, 'closed')
+    assert.equal(app.address(), undefined)
+    await eventually(() => view.current().length === 0)
+  } finally {
+    await Promise.all([reader.close(), app.close()])
+  }
+})
+
+test('manual registration defers only delay=-1 services and never publishes private routes', { timeout: 20000 }, async () => {
+  const name = 'dj-manual-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const configFile = name + '.properties'
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote' }, registry,
+    configCenter: { registry: 'fixture', configFile },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const consumer = createDubbo({ application: { name: name + '-observer' }, registry })
+  for (const [group, delayMs, register] of [
+    ['live', 0, true], ['held', -1, true], ['private', -1, false], ['later', 850, true]
+  ]) provider.publish(service, { unary: () => ({ text: group }) }, { group, delayMs, register })
+  const states = () => Object.fromEntries(provider.status().services.map(s => [s.group, s]))
+  try {
+    await java('put-zookeeper-config', zookeeperAddress, name, configFile,
+      'dubbo.application.manual-register=true').finished()
+    await Promise.all([consumer.start(), provider.start()])
+    const view = consumer.subscribe(service, { group: '*', providedBy: name })
+    await view.ready(4000)
+    assert.ok(states().held.listening && states().held.exported)
+    assert.equal(states().held.registration, 'manual')
+    assert.equal(states().private.registration, 'private')
+    assert.equal(provider.status().exportsReady, false)
+    const direct = consumer.reference(service, { group: 'held', url: 'http://127.0.0.1:' + provider.address().port })
+    assert.equal((await direct.unary({})).text, 'held')
+    const groups = () => view.current().map(endpoint => endpoint.service.group).sort()
+    await eventually(() => groups().includes('later'))
+    assert.deepEqual(groups(), ['later', 'live'])
+    await Promise.all([provider.register(), provider.register()])
+    await provider.register()
+    await eventually(() => groups().includes('held'))
+    assert.deepEqual(groups(), ['held', 'later', 'live'])
+    assert.deepEqual(states().held.registeredRegistryIds, ['fixture'])
+    assert.equal(provider.status().exportsReady, true)
+    assert.equal((await consumer.reference(service, { group: 'held', providedBy: name }).unary({})).text, 'held')
+    await provider.close()
+    await assert.rejects(provider.register(), { code: Code.FailedPrecondition })
+    await eventually(() => groups().length === 0)
+  } finally {
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+test('Java failover defaults only replay eligible unary requests and honor smaller explicit budgets', async () => {
+  let received = 0
+  const peers = Array.from({ length: 3 }, () => {
+    const server = createHttp2Server()
+    server.on('session', session => session.on('error', () => undefined))
+    server.on('stream', stream => {
+      received++
+      stream.on('error', () => undefined)
+      stream.session.destroy(new Error('test post-dispatch failure'))
+    })
+    return server
+  })
+  try {
+    await Promise.all(peers.map(server => once(server.listen(0, '127.0.0.1'), 'listening')))
+    const url = peers.map(server => 'http://127.0.0.1:' + server.address().port)
+    for (const [javaFailoverRetries, idempotent, retries, expected] of [
+      [false, true, undefined, 1], [true, false, undefined, 1], [true, true, undefined, 3],
+      [true, true, 0, 1], [true, true, 1, 2], [undefined, true, undefined, 3]
+    ]) {
+      received = 0
+      const calls = []
+      const app = createDubbo({
+        application: { name: 'retry-defaults' },
+        compatibility: { javaDefaults: javaFailoverRetries === undefined, javaFailoverRetries },
+        onEvent(event) { if (event.type === 'rpc' && event.phase === 'complete') calls.push(event.attempts) }
+      })
+      try {
+        await app.start()
+        const client = app.reference(service, { url, idempotent, retries })
+        await assert.rejects(client.unary({ text: 'request' }))
+        assert.deepEqual(calls, [expected])
+        assert.equal(received, expected)
+      } finally { await app.close() }
+    }
+  } finally {
+    await Promise.all(peers.map(peer => new Promise(resolve => peer.close(resolve))))
+  }
+})
+
+test('manual registration joins a delayed publication and waits for its own revision', { timeout: 20000 }, async () => {
+  const name = 'dj-publish-race-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const provider = createDubbo({
+    application: { name, manualRegister: true, metadataType: 'remote' },
+    registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  for (const [group, delayMs] of [['later', 250], ['held', -1]])
+    provider.publish(service, { unary: () => ({ text: group }) }, { group, delayMs })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const revisions = []
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const view = reader.subscribe(service, { group: '*', providedBy: name })
+    const adapter = provider.registries.get('fixture')
+    const original = adapter.putMetadata.bind(adapter)
+    adapter.putMetadata = async (...args) => {
+      revisions.push(args[1])
+      if (revisions.length === 1) await gate
+      await original(...args)
+    }
+    await eventually(() => revisions.length === 1)
+    let finished = false
+    const registration = Promise.all([provider.register(), provider.register()]).then(() => { finished = true })
+    void registration.catch(() => undefined)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(finished, false, 'the current writer has not even published the earlier revision')
+    assert.equal(provider.status().exportsReady, false)
+    release()
+    await registration
+    assert.equal(provider.status().exportsReady, true)
+    assert.equal(new Set(revisions).size, 2)
+    await eventually(() => view.current().length === 2)
+    assert.deepEqual(view.current().map(e => e.service.group).sort(), ['held', 'later'])
+    assert.ok(view.current().every(e => e.instance.metadata[metadataRevisionKey] === revisions.at(-1)))
+  } finally {
+    release()
+    await Promise.all([provider.close(), reader.close()])
+  }
+})
+
+test('provider timeout covers endpoint admission before the second call can dispatch', { timeout: 15000 }, async () => {
+  const name = 'dj-endpoint-timeout-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const provider = createDubbo({
+    application: { name }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const consumer = createDubbo({ application: { name: name + '-consumer' }, registry })
+  const seen = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  provider.publish(service, {
+    async unary(input) {
+      seen.push(input.text)
+      if (input.text === 'hold') await gate
+      return input
+    }
+  }, { group: name, methods: { unary: { timeoutMs: 175 } } })
+  const client = consumer.reference(service, {
+    group: name, providedBy: name, actives: 1, activesScope: 'endpoint', maxPendingCalls: 1
+  })
+  try {
+    await provider.start()
+    await consumer.start()
+    const first = client.unary({ text: 'hold' }, { timeoutMs: 5000 })
+    void first.catch(() => undefined)
+    await eventually(() => seen.length === 1)
+    const second = client.unary({ text: 'queued' }).then(() => 'dispatched', error => error.code)
+    assert.equal(await Promise.race([second, delay(1250, 'still waiting', { ref: false })]), Code.DeadlineExceeded)
+    release()
+    await first
+    assert.equal((await client.unary({ text: 'after' })).text, 'after')
+    assert.deepEqual(seen, ['hold', 'after'])
+  } finally {
+    release()
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+function configuratorDocuments(application, identity, address) {
+  const key = identity.group + '/' + identity.name + ':' + identity.version
+  const app = {
+    configVersion: 'v3.0', scope: 'application', key: application, enabled: true,
+    configs: [
+      { side: 'consumer', services: [key], parameters: { timeout: 2600, retries: 1 } },
+      { side: 'consumer', services: [key + '-other'], parameters: { timeout: 45 } },
+      { side: 'provider', parameters: { timeout: 25 } }
+    ]
+  }
+  const scoped = {
+    configVersion: 'v3.0', scope: 'service', key, enabled: true,
+    configs: [
+      { side: 'consumer', applications: [application], parameters: { 'Unary.timeout': 1250, priority: 2 } },
+      { side: 'consumer', applications: [application], parameters: { 'Unary.timeout': 900, priority: 1 } },
+      { side: 'consumer', applications: ['someone-else'], parameters: { retries: 9 } },
+      { side: 'consumer', providerAddresses: [address], parameters: { weight: 0, disabled: true } }
+    ]
+  }
+  return { app, scoped }
+}
+
+test('configurator vectors use Java service keys, method scope, side, priority and provider addresses', { timeout: 32000 }, async () => {
+  const application = 'dj-rules'
+  const identity = { name: service.typeName, version: serviceVersion, group: 'blue' }
+  const { app, scoped } = configuratorDocuments(application, identity, '127.0.0.1:50101')
+  for (const [port, expected] of [[50101, '1250,2600,1,0,true'], [50102, '1250,2600,1,100,false']]) {
+    const target = 'tri://127.0.0.1:' + port + '/' + identity.name +
+      '?group=blue&version=' + serviceVersion + '&application=' + application +
+      '&side=consumer&weight=100&disabled=false&methods=Unary,Other'
+    const sample = java('configurator-vectors', target, JSON.stringify(app), JSON.stringify(scoped))
+    await sample.finished()
+    assert.equal(await sample.waitFor('CONFIG_KEY'), identity.name + ':' + serviceVersion + ':blue')
+    assert.equal(await sample.waitFor('CONFIG_VALUES'), expected)
+  }
+})
+
+test('configurators update discovery and call budgets without changing an accepted stream', { timeout: 50000 }, async () => {
+  const application = 'dj-rules-' + suffix
+  const identity = { name: service.typeName, version: serviceVersion, group: application }
+  const configGroup = application + '-rules'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const events = []
+  const errors = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const providers = ['blue', 'green'].map(color => {
+    const app = createDubbo({
+      application: { name: application + '-' + color, metadataType: 'remote' },
+      registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    })
+    app.publish(service, {
+      unary(input, context) { return { text: color, count: BigInt(Math.floor(context.timeoutMs())) } },
+      async *serverStream() {
+        yield { text: color }
+        await gate
+        yield { text: 'end-' + color }
+      }
+    }, { group: application, version: serviceVersion, weight: 100, warmupMs: 0 })
+    return app
+  })
+  const consumer = createDubbo({
+    application: { name: application }, registry,
+    configCenter: { registry: 'main', group: configGroup, configurators: true, routes: true },
+    onEvent(event) { if (event.type === 'configurator') events.push(event) },
+    onError(error) { errors.push(error.message) }
+  })
+  const reference = {
+    group: application, version: serviceVersion, timeoutMs: 4100, check: true,
+    providedBy: providers.map((_, i) => application + (i ? '-green' : '-blue'))
+  }
+  const proxy = consumer.reference(service, reference)
+  const appKey = application + '.configurators'
+  const serviceKey = [service.typeName, serviceVersion, application].join(':') + '.configurators'
+  const put = (key, rule) =>
+    java('put-zookeeper-config', zookeeperAddress, configGroup, key, JSON.stringify(rule)).finished()
+  const remove = key => java('delete-zookeeper-config', zookeeperAddress, configGroup, key).finished()
+  try {
+    await Promise.all(providers.map(app => app.start()))
+    const [blue, green] = providers.map(app => 'http://127.0.0.1:' + app.address().port)
+    const { app, scoped } = configuratorDocuments(application, identity, new URL(blue).host)
+    await put(appKey, app)
+    await consumer.start()
+    const view = consumer.subscribe(service, reference)
+    await eventually(() => view.current().length === 2)
+    assert.equal(consumer.status().configuratorRules, 2)
+    const check = async (min, max, options) => {
+      const result = await proxy.unary({}, options)
+      assert.ok(Number(result.count) > min && Number(result.count) <= max, 'unexpected budget ' + result.count)
+      return result.text
+    }
+    assert.equal(await check(1800, 2600, { endpoint: blue }), 'blue')
+    const stream = proxy.serverStream({}, { endpoint: blue, timeoutMs: 30000 })[Symbol.asyncIterator]()
+    assert.equal((await stream.next()).value.text, 'blue')
+    await put(serviceKey, scoped)
+    await eventually(() => view.current().length === 1 && view.current()[0].url === green)
+    assert.equal(view.current()[0].service.params['Unary.timeout'], '1250')
+    assert.equal(view.current()[0].service.params.retries, '1')
+    assert.equal(await check(650, 1250), 'green')
+    assert.equal(await check(0, 500, { timeoutMs: 500 }), 'green')
+    await assert.rejects(proxy.unary({}, { endpoint: blue }), { code: Code.Unavailable })
+    assert.ok(events.some(event => event.disabled === 1 && event.sources.join() === [appKey, serviceKey].join()))
+    await put(serviceKey, { ...scoped, configVersion: 'invalid', password: 'never-include-this-string' })
+    await eventually(() => errors.some(message => message.includes('invalid Dubbo configurator')))
+    assert.equal(errors.some(message => message.includes('never-include-this-string')), false)
+    assert.equal(await check(650, 1250), 'green')
+    assert.equal(view.current().length, 1)
+    release()
+    assert.equal((await stream.next()).value.text, 'end-blue')
+    assert.equal((await stream.next()).done, true)
+    scoped.configs.at(-1).parameters = { weight: 0 }
+    await put(serviceKey, scoped)
+    await eventually(() => view.current().length === 2)
+    assert.equal(view.current().find(e => e.url === blue).service.params.weight, '0')
+    for (let i = 0; i < 8; i++) assert.equal(await check(650, 1250), 'green')
+    await put(serviceKey, { ...scoped, enabled: false })
+    await eventually(() => view.current().every(e => e.service.params.weight === '100'))
+    assert.equal(await check(1800, 2600, { endpoint: blue }), 'blue')
+    await put(serviceKey, scoped)
+    await eventually(() => view.current().some(e => e.service.params.weight === '0'))
+    await remove(serviceKey)
+    await eventually(() => view.current().every(e => e.service.params.weight === '100'))
+    assert.equal(await check(1800, 2600, { endpoint: blue }), 'blue')
+    await remove(appKey)
+    await eventually(() => view.current().every(e => e.service.params.timeout === undefined))
+    await check(3250, 4100)
+    view.close()
+    assert.equal(consumer.status().configuratorRules, 2)
+    consumer.releaseReference(proxy)
+    assert.equal(consumer.status().configuratorRules, 0)
+    assert.equal(consumer.status().routingRules, 0)
+    const direct = consumer.reference(service, { ...reference, check: false, url: blue })
+    assert.equal((await direct.unary({})).text, 'blue')
+    assert.equal(consumer.status().configuratorRules, 0)
+  } finally {
+    release()
+    await Promise.all([consumer.close(), ...providers.map(app => app.close())])
+  }
+})
+
+test('configurators retain two service policies across config center loss and recover shared watches', {
+  timeout: 45000
+}, async () => {
+  const server = java('zookeeper')
+  const name = 'dj-config-reconnect-' + suffix
+  const group = name + '-rules'
+  const key = name + '.configurators'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const provider = createDubbo({
+    application: { name: name + '-provider' }, registry,
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const services = ['east', 'west'].map(region => ({
+    interfaceName: name + '.' + region, group: name, version: serviceVersion
+  }))
+  const errors = []
+  let consumer
+  try {
+    const address = 'zookeeper://' + await server.waitFor('ZOOKEEPER_READY')
+    for (const scope of services) provider.publish(service, {
+      unary: () => ({ text: scope.interfaceName })
+    }, { ...scope, path: scope.interfaceName })
+    await provider.start()
+    const put = disabled => java('put-zookeeper-config', address, group, key, JSON.stringify({
+      configVersion: 'v3.0', key: name, scope: 'application', enabled: true,
+      configs: services.map(({ interfaceName }, i) => ({
+        side: 'consumer', services: [name + '/' + interfaceName + ':' + serviceVersion],
+        parameters: { disabled: i === disabled }
+      }))
+    })).finished()
+    await put(1)
+    consumer = createDubbo({
+      application: { name },
+      registry: { ...registry, rules: {
+        address, timeoutMs: 500, sessionTimeoutMs: 4000, pollIntervalMs: 150, subscribe: false
+      } },
+      configCenter: { registry: 'rules', group, configurators: true },
+      onError: error => errors.push(error)
+    })
+    await consumer.start()
+    const scopes = services.map(scope => ({
+      ...scope, registryIds: ['main'], providedBy: name + '-provider'
+    }))
+    const clients = scopes.map(scope => consumer.reference(service, scope))
+    const views = scopes.map(scope => consumer.subscribe(service, scope))
+    const verify = async disabled => {
+      await eventually(() => views.every((view, i) => view.current().length === Number(i !== disabled)))
+      assert.equal(consumer.status().configuratorRules, 3)
+      for (const [i, client] of clients.entries()) {
+        if (i === disabled) {
+          await assert.rejects(client.unary({}, { waitForReady: false }), { code: Code.Unavailable })
+        } else assert.equal((await client.unary({}, { waitForReady: true })).text, services[i].interfaceName)
+      }
+    }
+    await verify(1)
+    await server.send('stop', 'ZOOKEEPER_STOPPED')
+    await eventually(() => errors.length > 0)
+    await delay(4200)
+    await verify(1)
+    await server.send('restart', 'ZOOKEEPER_RESTARTED')
+    await put(0)
+    await verify(0)
+    await java('delete-zookeeper-config', address, group, key).finished()
+    await verify(-1)
+    for (const view of views) view.close()
+    for (const client of clients) consumer.releaseReference(client)
+    assert.equal(consumer.status().configuratorRules, 0)
+    assert.equal(consumer.status().subscriptions, 0)
+  } finally {
+    await Promise.all([provider.close(), consumer?.close()])
+    await server.stop()
+  }
+})
+
+test('Java affinity vectors pin the inclusive ratio and zero-match behavior', {
+  timeout: 18000,
+  skip: version === '3.3.0' && 'Dubbo Java 3.3.0 does not ship AffinityServiceStateRouter'
+}, async () => {
+  const sample = java('affinity-vectors')
+  await sample.finished()
+  assert.equal(await sample.waitFor('AFFINITY_SIZES'), '2,2,4,0,4,4')
+})
+
+test('service affinity respects disabled addresses and forced tags during live rule replacement', { timeout: 40000 }, async () => {
+  const group = 'dj-affinity-' + suffix
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 75 } }
+  const names = ['east', 'west', 'private'].map(part => group + '-' + part)
+  const providers = names.map((name, i) => {
+    const app = createDubbo({
+      application: { name }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    })
+    app.publish(service, { unary() { return { text: name } } }, {
+      group, tag: i === 2 ? 'other' : 'team', parameters: { region: i === 1 ? 'west' : 'east' }
+    })
+    return app
+  })
+  const events = []
+  const consumer = createDubbo({
+    application: { name: group + '-client' }, registry,
+    configCenter: { registry: 'main', group, configurators: true, affinity: true, routes: true },
+    onEvent(event) { if (event.type === 'affinity') events.push(event) }
+  })
+  const reference = {
+    group, providedBy: names, tag: 'team', forceTag: true,
+    parameters: { region: 'east' }, check: true
+  }
+  const client = consumer.reference(service, reference)
+  const key = group + '/' + service.typeName
+  const document = service.typeName + '::' + group
+  const put = (name, rule) => java('put-zookeeper-config', zookeeperAddress, group,
+    document + '.' + name, JSON.stringify(rule)).finished()
+  const affinity = ratio => put('affinity-router', {
+    configVersion: 'v3.1', scope: 'service', key, runtime: true, enabled: true,
+    affinityAware: { key: 'region', ratio }
+  })
+  try {
+    await Promise.all(providers.map(app => app.start()))
+    await affinity(50)
+    await consumer.start()
+    const view = consumer.subscribe(service, reference)
+    await eventually(() => view.current().length === 3 && consumer.status().references[0].eligible === 1)
+    const result = await client.unary({})
+    assert.equal(result.text, names[0])
+    assert.deepEqual([events.at(-1).matched, events.at(-1).candidates, events.at(-1).fallback], [1, 2, false])
+    assert.equal((await client.unary({}, { parameters: { region: 'west' } })).text, names[1])
+    await put('configurators', {
+      configVersion: 'v3.0', scope: 'service', key, configs: [{
+        side: 'consumer', providerAddresses: ['127.0.0.1:' + providers[0].address().port],
+        parameters: { disabled: true }
+      }]
+    })
+    await eventually(() => view.current().length === 2 && consumer.status().references[0].eligible === 1)
+    assert.equal((await client.unary({})).text, names[1])
+    assert.equal(events.at(-1).fallback, true)
+    assert.equal(events.at(-1).candidates, 1)
+    await affinity(0)
+    await eventually(() => consumer.status().references[0].state === 'routing')
+    await assert.rejects(client.unary({}), { code: Code.Unavailable })
+    await java('delete-zookeeper-config', zookeeperAddress, group, document + '.affinity-router').finished()
+    await eventually(() => consumer.status().references[0].eligible === 1)
+    assert.equal((await client.unary({})).text, names[1])
+    await assert.rejects(client.unary({}, { endpoint: 'http://127.0.0.1:' + providers[2].address().port }),
+      { code: Code.Unavailable })
+    view.close()
+    consumer.releaseReference(client)
+    assert.equal(consumer.status().routingRules, 0)
+    assert.equal(consumer.status().configuratorRules, 0)
+  } finally {
+    await Promise.all([consumer.close(), ...providers.map(app => app.close())])
+  }
+})
+
+test('Java registry vectors resolve preferred before forced zone, availability and weight', { timeout: 20000 }, async () => {
+  const sample = java('registry-vectors')
+  await sample.finished()
+  assert.equal(await sample.waitFor('REGISTRY_CHOICES'), 'east,west,east,unavailable,west,west')
+})
+
+test('zone-aware references choose a registry before balancing and recover on re-publication', { timeout: 35000 }, async () => {
+  const group = 'dj-zones-' + suffix
+  const names = ['east', 'west', 'shared'].map(part => group + '-' + part)
+  const registry = {
+    east: { address: zookeeperAddress, rootPath: '/east-' + suffix, zone: 'a', weight: 0, pollIntervalMs: 80 },
+    west: { address: zookeeperAddress, rootPath: '/west-' + suffix, zone: 'b', weight: 100, pollIntervalMs: 80 }
+  }
+  const provider = (where, text) => {
+    const app = createDubbo({
+      application: { name: names[where] }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    })
+    return app.publish(service, { unary: () => ({ text }) }, {
+      group, version: serviceVersion, token: true,
+      registryIds: where === 2 ? ['east', 'west'] : [where === 0 ? 'east' : 'west']
+    })
+  }
+  let east = provider(0, 'east')
+  const west = provider(1, 'west')
+  const shared = provider(2, 'shared')
+  const events = []
+  const app = createDubbo({
+    application: { name: group + '-consumer' }, registry,
+    onEvent(event) { if (event.type === 'registrySelection') events.push(event) }
+  })
+  const priority = createDubbo({
+    application: { name: group + '-priority' },
+    registry: { ...registry, east: { ...registry.east, preferred: true } }
+  })
+  const identity = { group, version: serviceVersion }
+  const reference = { ...identity, providedBy: names.slice(0, 2), registryStrategy: 'zone-aware' }
+  const client = app.reference(service, { ...reference, check: true, registryZone: 'a', registryZoneForce: true })
+  const preferred = priority.reference(service, { ...reference, registryZone: 'b', registryZoneForce: true })
+  const options = { ...reference, registryZone: 'missing', registryZoneForce: false }
+  const weighted = app.reference(service, options)
+  const response = async (proxy, opts) => (await proxy.unary({}, opts)).text
+  try {
+    await Promise.all([east.start(), west.start(), shared.start()])
+    await Promise.all([app.start(), priority.start()])
+    const view = app.subscribe(service, reference)
+    const both = app.subscribe(service, { ...reference, providedBy: names })
+    const merged = app.subscribe(service, { ...identity, providedBy: names })
+    await eventually(() => view.current().length === 2 && both.current().length === 4 &&
+      merged.current().length === 3 && app.status().references[0].eligible === 1)
+    const overlap = both.current().filter(e => e.instance.application === names[2])
+    assert.equal(overlap[0].url, overlap[1].url)
+    assert.deepEqual(overlap.map(e => e.registryId).sort(), ['east', 'west'])
+    assert.ok(merged.current().every(e => e.registryId === undefined))
+    assert.equal(await response(client), 'east')
+    assert.equal(events.at(-1).reason, 'zone')
+    assert.equal(await response(client, { registryZone: 'b' }), 'west')
+    assert.equal(await response(weighted), 'west')
+    assert.equal(events.at(-1).reason, 'weight')
+    const onlyShared = app.reference(service, { ...reference, providedBy: names[2] })
+    for (const [registryZone, id] of [['a', 'east'], ['b', 'west']]) {
+      assert.equal(await response(onlyShared, { registryZone, registryZoneForce: true }), 'shared')
+      assert.equal(events.at(-1).id, id)
+    }
+    await assert.rejects(client.unary({}, { registryZone: 'absent' }), { code: Code.Unavailable })
+    await assert.rejects(client.unary({}, {
+      endpoint: 'http://127.0.0.1:' + west.address().port
+    }), { code: Code.Unavailable })
+    await eventually(async () => await response(preferred) === 'east')
+    await east.close()
+    await eventually(() => view.current().length === 1 && app.status().references[0].state === 'routing')
+    await assert.rejects(client.unary({}), { code: Code.Unavailable })
+    assert.equal(await response(client, { registryZoneForce: false }), 'west')
+    await eventually(async () => await response(preferred) === 'west')
+    const pending = client.unary({}, { waitForReady: true, timeoutMs: 6000 })
+    void pending.catch(() => undefined)
+    east = provider(0, 'restored')
+    await east.start()
+    assert.equal((await pending).text, 'restored')
+    await eventually(() => app.status().ready)
+    await eventually(async () => await response(preferred) === 'restored')
+    assert.ok(events.every(event => !JSON.stringify(event).includes('token')))
+    for (const sub of [view, both, merged]) sub.close()
+    for (const proxy of [client, weighted, onlyShared]) app.releaseReference(proxy)
+    assert.equal(app.status().subscriptions, 0)
+  } finally {
+    await Promise.all([app.close(), priority.close(), east.close(), west.close(), shared.close()])
+  }
+})
+
+test('Nacos empty protection requires confirmation and cannot reinstate withdrawn providers', { timeout: 20000 }, async () => {
+  const { name, document } = metadataFixture()
+  const application = 'empty-list'
+  const row = { ip: '127.0.0.1', port: 50539,
+    metadata: { [metadataRevisionKey]: 'r1', [metadataStorageKey]: 'remote' } }
+  const waiting = []
+  const fixture = createHttpServer((req, res) => {
+    const path = new URL(req.url, 'http://localhost').pathname
+    if (path.endsWith('/list')) waiting.push(res)
+    else res.end(JSON.stringify({ code: 0, data: path.endsWith('/readiness') ? 'UP' : document(application, 'r1') }))
+  })
+  fixture.listen(0, '127.0.0.1')
+  await once(fixture, 'listening')
+  const address = 'nacos://127.0.0.1:' + fixture.address().port + '?nacosApiVersion=v3'
+  const registry = { main: { address, emptyProtectionMs: 800, pollIntervalMs: 40, timeoutMs: 3000 } }
+  const app = createDubbo({ application: { name: 'empty-consumer' }, registry, discovery: { maxStaleMs: 4000 } })
+  const status = () => app.status().registries.main.instances
+  const reply = async (data, code = 0) => {
+    await eventually(() => waiting.length)
+    const res = waiting.shift()
+    if (code === 503) res.writeHead(503).end()
+    else res.end(JSON.stringify({ code, data }))
+  }
+  try {
+    await app.start()
+    const view = app.subscribe({ name }, { application, registryStrategy: 'zone-aware' })
+    const online = async () => {
+      await reply([row])
+      await eventually(() => view.current().length === 1 && view.current()[0].registryStale === false)
+    }
+    const protect = async () => {
+      await reply([])
+      await eventually(() => status().stale === 1)
+      assert.equal(view.current()[0]?.registryStale, true)
+    }
+    await reply([])
+    await eventually(() => status().current === 1)
+    assert.equal(view.current().length, 0)
+    await online()
+    await protect()
+    const late = app.subscribe({ name }, { application, registryStrategy: 'zone-aware' })
+    assert.equal((await late.ready())[0].registryStale, true)
+    await online()
+    assert.equal(late.current()[0].registryStale, false)
+    late.close()
+    await protect()
+    await reply([])
+    await eventually(() => !view.current().length && status().current === 1)
+    await online()
+    await protect()
+    await reply(null, 503)
+    await eventually(() => status().expired === 1)
+    assert.equal(view.current().length, 0)
+    for (const [data, code] of [
+      [[{ ...row, enabled: false }]], [[{ ...row, healthy: false }]], [[{ ip: 'invalid' }]], [null, 21002]
+    ]) {
+      await online()
+      await reply(data, code)
+      await eventually(() => !view.current().length && status().current === 1, 550)
+      await reply([])
+      await eventually(() => waiting.length)
+      assert.equal(view.current().length, 0)
+    }
+    await online()
+    await protect()
+    view.close()
+    assert.equal(status().stale, 0)
+    for (const emptyProtectionMs of [-1, 0.5, 2147483648])
+      await assert.rejects(createRegistry({ address, emptyProtectionMs }), /emptyProtectionMs/)
+    await assert.rejects(createRegistry({ address: zookeeperAddress, emptyProtectionMs: 100 }), /only to Nacos/)
+  } finally {
+    await app.close()
+    fixture.closeAllConnections()
+    await new Promise(resolve => fixture.close(resolve))
+  }
+})
+
+test('aborting a directory waiter detaches it without canceling shared discovery', async () => {
+  const { name, source, watchers, instance, document } = metadataFixture()
+  const application = 'abort-address-wait'
+  source.metadata.getMetadata = async () => document(application, 'r1')
+  const discovery = new Discovery({ metadataTimeoutMs: 1000, retryDelayMs: 100, maxStaleMs: 5000, onError: assert.fail })
+  const view = discovery.subscribe([source], { name }, [application])
+  try {
+    const accepted = view.ready()
+    const cancel = new AbortController()
+    const pending = view.ready(60000, cancel.signal)
+    cancel.abort()
+    await assert.rejects(pending, { code: Code.Canceled })
+    await assert.rejects(view.ready(60000, cancel.signal), { code: Code.Canceled })
+    assert.equal(view.waiting.size, 1)
+    assert.equal(view.listeners.size, 1)
+    watchers.get(application)([instance(application, 'r1')])
+    assert.equal((await accepted)[0].instance.application, application)
+    assert.equal(view.waiting.size, 0)
+    assert.equal(view.listeners.size, 0)
+    await assert.rejects(view.ready(60000, cancel.signal), { code: Code.Canceled })
+  } finally {
+    view.close()
+    discovery.close()
+  }
+})
+
+test('reference refresh switches identities atomically and ignores callbacks from retired registries', { timeout: 45000 }, async () => {
+  const name = 'dj-rebind-' + suffix
+  const configFile = name + '.properties'
+  const a = name + '-a', b = name + '-b'
+  const registry = Object.fromEntries(['left', 'right'].map(id => [id, {
+    address: zookeeperAddress, rootPath: '/' + name + '-' + id, pollIntervalMs: 80
+  }]))
+  let end
+  const gate = new Promise(resolve => { end = resolve })
+  const calls = []
+  const provider = (application, group, version, id) => {
+    const app = createDubbo({
+      application: { name: application }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    })
+    return app.publish(service, {
+      unary() { calls.push(application); return { text: application } },
+      async *serverStream() {
+        yield { text: group }
+        await gate
+        yield { text: 'finished-' + group }
+      }
+    }, { group, version, registryIds: [id], token: true })
+  }
+  const first = provider(a, 'blue', '1', 'left')
+  const second = provider(b, 'green', '2', 'right')
+  const events = [], errors = []
+  const consumer = createDubbo({
+    application: { name }, registry,
+    configCenter: { registry: 'left', group: name + '-rules', configFile, configurators: true, routes: true },
+    onEvent(e) { if (e.type === 'subscription') events.push(e.outcome) },
+    onError(e) { errors.push(e.message) }
+  })
+  const prefix = 'dubbo.reference.' + service.typeName + '.'
+  const put = (application, id, group, version) => java(
+    'put-zookeeper-config', zookeeperAddress, name, configFile,
+    ['provided-by=' + application, 'registry-ids=' + id, 'group=' + group,
+      'version=' + version, 'registry-strategy=zone-aware'].map(line => prefix + line).join('\n')
+  ).finished()
+  const options = { check: true, refreshSubscription: true, timeoutMs: 6000 }
+  const proxy = consumer.reference(service, options)
+  try {
+    await Promise.all([first.start(), second.start(), put(a, 'left', 'blue', '1')])
+    await consumer.start()
+    const view = consumer.subscribe(service, options)
+    const updates = []
+    const stop = view.watch(endpoints => updates.push(endpoints.map(e => e.registryId)))
+    assert.equal((await view.ready())[0].instance.application, a)
+    assert.equal((await proxy.unary({})).text, a)
+    const stream = proxy.serverStream({}, { timeoutMs: 35000 })[Symbol.asyncIterator]()
+    assert.equal((await stream.next()).value.text, 'blue')
+    const oldRegistry = consumer.registries.get('left')
+    const retired = consumer.discovery.instances.get(oldRegistry).get(a)
+    const oldCallbacks = [...retired.subscribers]
+    const previous = retired.value
+    const queued = proxy.unary({}, { tag: 'never', forceTag: true, waitForReady: true, timeoutMs: 15000 })
+    void queued.catch(() => undefined)
+    await delay(60)
+    await put(b, 'right', 'green', '2')
+    await assert.rejects(queued, { code: Code.Aborted })
+    await eventually(() => view.current()[0]?.registryId === 'right' && consumer.status().ready)
+    assert.equal(consumer.status().references[0].group, 'green')
+    assert.equal(consumer.status().references[0].version, '2')
+    assert.equal(consumer.status().registries.left.instances.current, 0)
+    assert.equal(consumer.status().configuratorRules, 2)
+    const cutoff = updates.length
+    for (const old of oldCallbacks) old(previous, false)
+    assert.equal(updates.length, cutoff)
+    assert.equal((await proxy.unary({})).text, b)
+    end()
+    assert.equal((await stream.next()).value.text, 'finished-blue')
+    assert.equal((await stream.next()).done, true)
+    await put(b, 'unknown', 'green', '2')
+    await eventually(() => events.filter(x => x === 'retained').length === 2)
+    assert.equal((await proxy.unary({})).text, b)
+    await put(a, 'unknown', 'blue', '1')
+    await eventually(() => events.filter(x => x === 'blocked').length === 2)
+    assert.deepEqual(view.current(), [])
+    assert.equal(consumer.status().ready, false)
+    assert.equal(consumer.status().configuratorRules, 0)
+    await assert.rejects(proxy.unary({}, { waitForReady: false }), { code: Code.Unavailable })
+    const recovered = view.ready(6000)
+    await put(a, 'left', 'blue', '1')
+    assert.equal((await recovered)[0].registryId, 'left')
+    assert.equal((await proxy.unary({})).text, a)
+    assert.deepEqual(calls, [a, b, b, a])
+    assert.ok(errors.some(error => error.includes('unknown Dubbo registry')))
+    assert.equal(consumer.status().subscriptions, 2)
+    stop()
+    view.close()
+    consumer.releaseReference(proxy)
+    assert.equal(consumer.status().subscriptions, 0)
+    assert.equal(consumer.status().configuratorRules, 0)
+    for (const entry of Object.values(consumer.status().registries)) assert.equal(entry.instances.current, 0)
+  } finally {
+    end()
+    await Promise.all([consumer.close(), first.close(), second.close()])
+  }
+})
+
+test('directory changes honor explicit configuration and roll back partially opened watches', async () => {
+  const name = 'dj-partial-' + suffix
+  const registry = { left: { address: zookeeperAddress }, right: { address: zookeeperAddress } }
+  const consumer = createDubbo({ application: { name }, registry })
+  const prefix = 'dubbo.reference.' + service.typeName + '.'
+  const update = (group, ids) => consumer.properties.update('application', [
+    prefix + 'registry-ids=' + ids, prefix + 'group=' + group, prefix + 'provided-by=target'
+  ].join('\n'))
+  try {
+    await consumer.start()
+    update('blue', 'left')
+    const dynamic = consumer.subscribe(service, { refreshSubscription: true })
+    const original = consumer.subscribe(service)
+    const explicit = consumer.subscribe(service, {
+      group: 'blue', registryIds: ['left'], providedBy: 'target', refreshSubscription: true
+    })
+    const ids = () => Object.fromEntries([...consumer.discovery.instances].map(([registry, watches]) =>
+      [registry === consumer.registries.get('left') ? 'left' : 'right', watches.get('target').subscribers.size]))
+    assert.deepEqual(ids(), { left: 3 })
+    const right = consumer.registries.get('right')
+    const watch = right.watchInstances
+    right.watchInstances = () => { throw new Error('simulated setup failure') }
+    update('blue', 'left,right')
+    assert.deepEqual(ids(), { left: 3 })
+    right.watchInstances = watch
+    update('green', 'right')
+    assert.deepEqual(ids(), { left: 2, right: 1 })
+    update('blue', 'left')
+    assert.deepEqual(ids(), { left: 3 })
+    for (const sub of [dynamic, original, explicit]) sub.close()
+    update('green', 'right')
+    assert.deepEqual(ids(), {})
+    assert.equal(consumer.status().subscriptions, 0)
+  } finally {
+    await consumer.close()
+  }
+})
+
+test('metadata reporting isolates failed mappings, naming retries and bounded manual recovery', { timeout: 22000 }, async () => {
+  const name = 'dj-report-' + suffix
+  const address = zookeeperAddress
+  const registry = {
+    main: { address, rootPath: '/' + name, pollIntervalMs: 80 },
+    metadata: { address, register: false, subscribe: false }
+  }
+  const metadataReport = { registry: 'metadata', retryTimes: 1, retryPeriodMs: 30 }
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote', manualRegister: true },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }, registry, metadataReport
+  })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry, metadataReport })
+  const identity = { group: name, version: serviceVersion }
+  provider.publish(service, { unary: () => ({ text: 'recovered' }) }, { ...identity, delayMs: -1 })
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const view = reader.subscribe(service, { ...identity, providedBy: name })
+    const naming = provider.registries.get('main')
+    const metadata = provider.registries.get('metadata')
+    const operations = []
+    const status = () => provider.status().registries.main
+    const put = metadata.putMetadata.bind(metadata)
+    const add = metadata.addApplication.bind(metadata)
+    const register = naming.register.bind(naming)
+    metadata.putMetadata = async (...args) => { operations.push('metadata'); await put(...args) }
+    let failures = 2
+    metadata.addApplication = async (...args) => {
+      operations.push('mapping')
+      if (failures-- > 0) throw new Error('mapping failed')
+      await add(...args)
+    }
+    let namingFailure = true
+    naming.register = async (...args) => {
+      operations.push('registration')
+      if (namingFailure) {
+        namingFailure = false
+        throw new Error('naming failed')
+      }
+      return register(...args)
+    }
+    await assert.rejects(provider.register(), /metadata report retries exhausted/)
+    assert.deepEqual(operations, ['metadata', 'mapping', 'mapping'])
+    assert.equal(status().report.stage, 'mapping')
+    assert.equal(status().report.attempt, 2)
+    assert.equal(status().report.state, 'failed')
+    assert.equal(provider.status().exportsReady, false)
+    await assert.rejects(provider.register(), /naming failed/)
+    assert.equal(status().report.state, 'succeeded')
+    assert.equal(status().publish.state, 'failed')
+    assert.equal(view.current().length, 0)
+    await Promise.all([provider.register(), provider.register()])
+    assert.equal((await view.ready()).length, 1)
+    assert.equal(operations.filter(stage => stage === 'registration').length, 2)
+    assert.equal(status().publish.state, 'succeeded')
+    assert.equal(provider.status().exportsReady, true)
+    assert.equal((await reader.reference(service, identity).unary({})).text, 'recovered')
+  } finally {
+    await Promise.all([reader.close(), provider.close()])
+  }
+})
+
+test('periodic metadata reporting repairs deleted records without replacing the instance', { timeout: 22000 }, async () => {
+  const name = 'dj-cycle-' + suffix
+  const registry = { main: { address: zookeeperAddress, rootPath: '/' + name, pollIntervalMs: 70 } }
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote', manualRegister: true },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }, registry,
+    metadataReport: { check: false, retryTimes: 0, cycleReportMs: 250 }, onError() {}
+  })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  const identity = { group: name, version: serviceVersion, interfaceName: name + '.Unique' }
+  provider.publish(service, { unary: () => ({ text: 'cycle' }) }, { ...identity, delayMs: -1 })
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const adapter = provider.registries.get('main')
+    const put = adapter.putMetadata.bind(adapter)
+    const register = adapter.register.bind(adapter)
+    let writes = 0, registrations = 0, updates = 0
+    let allow = false
+    const status = () => provider.status().registries.main
+    adapter.putMetadata = async (...args) => {
+      writes++
+      if (!allow) throw new Error('simulated report outage')
+      await put(...args)
+    }
+    adapter.register = async (...args) => {
+      registrations++
+      const registered = await register(...args)
+      const update = registered.update.bind(registered)
+      registered.update = async (...args) => { updates++; await update(...args) }
+      return registered
+    }
+    await provider.register()
+    await eventually(() => status().report?.state === 'failed')
+    assert.equal(status().report.stage, 'metadata')
+    assert.equal(status().report.attempt, 1)
+    assert.equal(registrations, 0)
+    assert.equal(provider.status().exportsReady, false)
+    allow = true
+    const view = reader.subscribe(service, identity)
+    const [endpoint] = await view.ready()
+    const revision = endpoint.instance.metadata[metadataRevisionKey]
+    const remove = path => new Promise((resolve, reject) => adapter.client.remove(
+      path, -1, error => error ? reject(error) : resolve()
+    ))
+    allow = false
+    await eventually(() => status().report?.state === 'failed')
+    await remove(adapter.mappingPath(identity.interfaceName))
+    await remove(adapter.metadataPath(name, revision))
+    await eventually(() => !view.current().length)
+    assert.equal(await adapter.getMetadata(name, revision), undefined)
+    allow = true
+    await eventually(async () => !!await adapter.getMetadata(name, revision))
+    assert.equal((await view.ready())[0].instance.metadata[metadataRevisionKey], revision)
+    assert.equal((await reader.reference(service, identity).unary({})).text, 'cycle')
+    assert.equal(registrations, 1)
+    assert.equal(updates, 0)
+    assert.ok(writes >= 4)
+    await provider.close()
+    const stopped = writes
+    await delay(360)
+    assert.equal(writes, stopped)
+  } finally {
+    await Promise.all([provider.close(), reader.close()])
+  }
+})
+
+test('closing during a metadata report retry cancels publication and releases the joiner', { timeout: 16000 }, async () => {
+  const name = 'dj-abort-report-' + suffix
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote', manualRegister: true },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } },
+    registry: { main: { address: zookeeperAddress } },
+    metadataReport: { retryTimes: 3, retryPeriodMs: 30000 }
+  })
+  provider.publish(service, { unary: input => input }, { delayMs: -1 })
+  try {
+    await provider.start()
+    const adapter = provider.registries.get('main')
+    let writes = 0, registrations = 0
+    adapter.putMetadata = async () => { writes++; throw new Error('offline') }
+    adapter.register = async () => { registrations++; throw new Error('unexpected registration') }
+    const joined = [provider.register(), provider.register()].map(p => p.then(() => 'ok', e => e.code))
+    await eventually(() => writes === 1)
+    await provider.close()
+    assert.deepEqual(await Promise.all(joined), [Code.Canceled, Code.Canceled])
+    assert.equal(registrations, 0)
+    assert.equal(writes, 1)
+    for (const metadataReport of [{ check: 'no' }, { retryTimes: -1 }, { retryPeriodMs: 0 }, { cycleReportMs: 1.2 }])
+      assert.throws(() => createDubbo({ application: { name }, metadataReport }), { code: Code.InvalidArgument })
+  } finally {
+    await provider.close()
+  }
+})
+
+async function isolatedConsumer(scenario, options) {
+  const child = fork(new URL('./isolated-consumer.mjs', import.meta.url), {
+    execArgv: [], serialization: 'advanced', timeout: 12000
+  })
+  const exit = once(child, 'exit')
+  child.send({ scenario, buildDirectory, options })
+  const [status, signal] = await exit
+  assert.equal(status, 0, scenario + ' consumer exited with ' + (signal ?? status))
+}
+
+test('encrypted discovery cache warms mappings without authorizing stale providers after restart', { timeout: 30000 }, async () => {
+  const name = 'dj-cache-' + suffix
+  const identity = { interfaceName: name + '.Service', group: name, version: serviceVersion }
+  const directory = await mkdtemp(join(buildDirectory, 'discovery-cache-'))
+  const cache = { directory, key: randomBytes(32), maxAgeMs: 120000 }
+  const token = 'sensitive-' + randomBytes(15).toString('hex')
+  const registry = { main: { address: zookeeperAddress, rootPath: '/' + name, pollIntervalMs: 70 } }
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote' }, registry,
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  provider.publish(service, { unary: () => ({ text: 'cached' }) }, { ...identity, token })
+  const errors = []
+  const apps = []
+  const reader = async (overrides = {}, options = cache, consumer = name + '-consumer') => {
+    const app = createDubbo({
+      application: { name: consumer },
+      registry: { main: { ...registry.main, ...overrides } },
+      discovery: { cache: options }, onError(error) { errors.push(error.message) }
+    })
+    apps.push(app)
+    await app.start()
+    const adapter = app.registries.get('main')
+    let reads = 0
+    const original = adapter.getMetadata.bind(adapter)
+    adapter.getMetadata = async (...args) => { reads++; return original(...args) }
+    return { app, adapter, reads: () => reads }
+  }
+  try {
+    await provider.start()
+    const initial = await reader()
+    const [first] = await initial.app.subscribe(service, identity).ready()
+    assert.equal(first.service.params.token, token)
+    assert.equal(initial.reads(), 1)
+    await initial.app.close()
+    const files = await readdir(directory)
+    assert.equal(files.length, 1)
+    assert.match(files[0], /^[a-f0-9]{64}\.cache$/)
+    const file = join(directory, files[0])
+    const data = await readFile(file)
+    for (const secret of [name, token, zookeeperAddress, cache.key]) assert.equal(data.includes(secret), false)
+    await isolatedConsumer('cache', { registry, application: { name: name + '-consumer' }, identity, cache })
+    const warm = await reader()
+    let confirm
+    warm.adapter.watchApplications = (_key, update) => { confirm = update; return () => {} }
+    const view = warm.app.subscribe(service, identity)
+    await eventually(() => warm.app.status().registries.main.instances.current === 1)
+    assert.equal(view.current().length, 0, 'a mapping from disk cannot authorize calls')
+    confirm([])
+    assert.equal(warm.app.status().registries.main.instances.current, 0)
+    assert.equal(view.current().length, 0)
+    confirm([name])
+    const [confirmed] = await view.ready()
+    assert.equal(confirmed.service.params.token, token)
+    assert.equal(warm.reads(), 0)
+    assert.equal((await warm.app.reference(service, identity).unary({})).text, 'cached')
+    await warm.app.close()
+    for (const args of [
+      [{ namespace: 'other' }], [{ password: 'rotated' }], [{ username: 'other' }],
+      [{}, cache, name + '-different-consumer'], [{}, { ...cache, key: randomBytes(32) }],
+      [{}, { ...cache, maxAgeMs: 1 }]
+    ]) {
+      await delay(5)
+      const cold = await reader(...args)
+      await cold.app.subscribe(service, identity).ready()
+      assert.equal(cold.reads(), 1)
+      await cold.app.close()
+    }
+    data[data.length - 1] ^= 1
+    await writeFile(file, data)
+    const broken = await reader()
+    await broken.app.subscribe(service, identity).ready()
+    assert.equal(broken.reads(), 1)
+    assert.ok(errors.some(message => message.includes('unreadable Dubbo discovery cache')))
+    assert.ok(errors.every(message => !message.includes(token)))
+    await broken.app.close()
+    await provider.close()
+    const offline = await reader()
+    const empty = offline.app.subscribe(service, identity)
+    await eventually(() => offline.app.status().registries.main.instances.current === 1)
+    assert.equal(empty.current().length, 0)
+    assert.equal(offline.reads(), 0)
+    assert.throws(() => createDubbo({
+      application: { name }, discovery: { cache: { ...cache, key: randomBytes(31) } }
+    }), { code: Code.InvalidArgument })
+  } finally {
+    await Promise.all([provider, ...apps].map(app => app.close()))
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+for (const secure of [false, true]) {
+  test('managed Triple wire limits and HTTP settings over ' + (secure ? 'TLS' : 'plaintext'), { timeout: 30000 }, async () => {
+    const directory = await mkdtemp(join(buildDirectory, 'wire-limits-'))
+    const hostname = 'limits.dubbo-test.local'
+    const { key, ca, issueCertificate } = secure ? await createTlsFixture(directory, hostname) : {}
+    const tls = secure ? { key, cert: await issueCertificate('server', 'DNS:' + hostname, 1) } : undefined
+    const connection = secure ? { ca, servername: hostname } : {}
+    const triple = {
+      maxBodySize: 64, maxResponseBodySize: 64, maxMessageSize: 62,
+      maxDecompressedMessageSize: 48, maxHeaderSize: 1024, maxHeaderListSize: 1024,
+      maxConcurrentStreams: 4, headerTableSize: 1024, initialWindowSize: 65536,
+      connectionInitialWindowSize: 200000, maxFrameSize: 32768
+    }
+    const provider = createDubbo({
+      application: { name: 'wire-limits' },
+      protocol: { tri: { host: '127.0.0.1', port: 0, accepts: 6, triple, tls } }
+    })
+    const calls = []
+    provider.publish(service, {
+      unary(input) {
+        calls.push(input.text)
+        return { text: input.text === 'huge' ? 'y'.repeat(61) : 'ok' }
+      },
+      async *serverStream(input) {
+        yield { text: 'a'.repeat(25) }
+        yield { text: 'b'.repeat(Number(input.count)) }
+      }
+    })
+    let session
+    try {
+      await provider.start()
+      const { port, httpJsonPort } = provider.address()
+      const url = (secure ? 'https' : 'http') + '://127.0.0.1:' + port
+      session = connectH2(url, connection)
+      const [settings] = await once(session, 'remoteSettings')
+      for (const k of ['maxConcurrentStreams', 'headerTableSize', 'initialWindowSize', 'maxFrameSize', 'maxHeaderListSize'])
+        assert.equal(settings[k], triple[k], k)
+      await eventually(() => session.state.remoteWindowSize === 200000)
+      for (const { server } of provider.listeners) assert.equal(server.maxConnections, 6)
+      const post = (data, extra = {}, split = false) => new Promise((resolve, reject) => {
+        const req = (secure ? requestHttps : request)({
+          host: '127.0.0.1', port: httpJsonPort, ...connection, method: 'POST',
+          path: '/' + service.typeName + '/Unary', agent: false,
+          headers: { 'content-type': 'application/json', ...extra }
+        }, res => {
+          const chunks = []
+          res.on('data', c => chunks.push(c))
+          res.on('error', reject)
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }))
+        })
+        req.on('error', reject)
+        if (split) {
+          req.write(data.subarray(0, 20))
+          setImmediate(() => req.end(data.subarray(20)))
+        } else req.end(data)
+      })
+      const json = size => Buffer.from(JSON.stringify({ text: 'x'.repeat(size - 11) }))
+      for (const size of [61, 62, 63]) {
+        const res = await post(json(size), {}, true)
+        assert.equal(res.status, size <= 62 ? 200 : 429, res.body.toString())
+      }
+      for (const size of [47, 48, 49]) {
+        const res = await post(gzipSync(json(size)), { 'content-encoding': 'gzip' })
+        assert.equal(res.status, size <= 48 ? 200 : 429, res.body.toString())
+      }
+      assert.equal((await post(json(13), { 'x-overflow': 'a'.repeat(1800) })).status, 431)
+      assert.equal(calls.length, 4)
+      const frame = (text, count = 0n, compress = false) => {
+        const bytes = Buffer.from(new service.methods.unary.I({ text, count }).toBinary())
+        const data = compress ? gzipSync(bytes) : bytes
+        const prefix = Buffer.alloc(5)
+        prefix[0] = compress ? 1 : 0
+        prefix.writeUInt32BE(data.length, 1)
+        return Buffer.concat([prefix, data])
+      }
+      const send = async (data, method = 'Unary', headers = {}) => {
+        const stream = session.request({
+          ':method': 'POST', ':path': '/' + service.typeName + '/' + method,
+          'content-type': 'application/grpc+proto', te: 'trailers', ...headers
+        })
+        let status, httpStatus
+        stream.on('response', h => { httpStatus = h[':status']; status = h['grpc-status'] })
+        stream.on('trailers', h => { status = h['grpc-status'] })
+        stream.write(data.subarray(0, 3))
+        await new Promise(resolve => setImmediate(resolve))
+        stream.end(data.subarray(3))
+        const chunks = []
+        for await (const c of stream) chunks.push(c)
+        return { status: Number(status), httpStatus, data: Buffer.concat(chunks) }
+      }
+      // nghttp2 may reject the header block before the Node request handler runs.
+      await send(frame('denied'), 'Unary', { 'x-large': 'x'.repeat(1024) }).then(
+        res => assert.equal(res.httpStatus, 431),
+        error => {
+          assert.equal(error.code, 'ERR_HTTP2_STREAM_ERROR')
+          assert.match(error.message, /NGHTTP2_ENHANCE_YOUR_CALM/)
+        }
+      )
+      assert.equal(calls.length, 4)
+      for (const size of [63, 64, 65]) {
+        const data = frame('y'.repeat(size - 7))
+        assert.equal(data.length, size)
+        assert.equal((await send(data)).status, size <= 64 ? 0 : Code.ResourceExhausted)
+        const web = await post(data, { 'content-type': 'application/grpc-web+proto' }, true)
+        assert.match(web.body.toString(), size <= 64 ? /grpc-status: ?0/i : /grpc-status: ?8/i)
+      }
+      for (const size of [47, 48, 49]) {
+        const res = await send(frame('z'.repeat(size - 2), 0n, true), 'Unary', { 'grpc-encoding': 'gzip' })
+        assert.equal(res.status, size <= 48 ? 0 : Code.ResourceExhausted)
+      }
+      assert.equal(calls.length, 10)
+      for (const count of [24n, 25n, 26n]) {
+        const res = await send(frame('', count), 'ServerStream')
+        assert.equal(res.status, count <= 25n ? 0 : Code.ResourceExhausted)
+        assert.equal(res.data.length, count <= 25n ? 39 + Number(count) : 32)
+      }
+      assert.equal((await send(frame('huge'))).status, Code.ResourceExhausted)
+      assert.equal((await send(frame('after'))).status, 0)
+      const peers = []
+      try {
+        for (let i = 1; i < 6; i++) {
+          const peer = connectH2(url, connection)
+          peers.push(peer)
+          await once(peer, 'remoteSettings')
+        }
+        const extra = connect({ host: '127.0.0.1', port })
+        extra.on('error', () => {})
+        await new Promise(resolve => extra.once('close', resolve))
+        assert.equal((await send(frame('retained'))).status, 0)
+      } finally {
+        for (const peer of peers) peer.destroy()
+      }
+    } finally {
+      session?.destroy()
+      await provider.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+}
+
+test('managed Triple rejects invalid transport limits before listening', async () => {
+  for (const triple of [{ maxBodySize: -1 }, { maxFrameSize: 16383 }, { maxFrameSize: 16777216 },
+    { maxMessageSize: 0 }, { connectionInitialWindowSize: 65534 }, { maxConcurrentStreams: 2.5 }]) {
+    const app = createDubbo({
+      application: { name: 'invalid-protocol' }, protocol: { tri: { host: '127.0.0.1', port: 0, triple } }
+    })
+    try {
+      app.publish(service, { unary: input => input })
+      await assert.rejects(app.start(), { code: Code.InvalidArgument })
+      assert.equal(app.address(), undefined)
+    } finally {
+      await app.close()
+    }
+  }
+})
+
+test('managed Triple expands a shared pool before queueing and isolates a released reference', { timeout: 20000 }, async () => {
+  const finish = new Map()
+  const calls = []
+  const provider = createDubbo({
+    application: { name: 'session-provider' },
+    protocol: { tri: { host: '127.0.0.1', port: 0, triple: { maxConcurrentStreams: 1 } } }
+  })
+  provider.publish(service, {
+    unary({ text }) {
+      calls.push(text)
+      return { text }
+    },
+    async *serverStream({ text }) {
+      const held = new Promise(resolve => finish.set(text, resolve))
+      yield { text }
+      await held
+      yield { text: 'done' }
+    }
+  })
+  const app = createDubbo({
+    application: { name: 'session-consumer' },
+    connection: {
+      maxConnectionsPerAddress: 2, maxConnections: 3, maxPendingRequests: 1,
+      recoveryInitialDelayMs: 10000
+    }
+  })
+  try {
+    await provider.start()
+    const url = 'http://127.0.0.1:' + provider.address().port
+    const client = app.reference(service, { url, check: true })
+    const shared = app.reference(service, { url, connections: 0 })
+    const isolated = app.reference(service, { url, connections: 2 })
+    const status = () => app.connectionStatus().filter(s => s.pooled)
+    const hold = async (ref, text) => {
+      const it = ref.serverStream({ text }, { timeoutMs: 15000 })[Symbol.asyncIterator]()
+      assert.equal((await it.next()).value.text, text)
+      return async () => {
+        finish.get(text)()
+        assert.equal((await it.next()).value.text, 'done')
+        assert.equal((await it.next()).done, true)
+      }
+    }
+    await app.start()
+    assert.equal(status().length, 1)
+    assert.equal((await shared.unary({ text: 'reuse' })).text, 'reuse')
+    assert.equal(status().length, 1)
+    const first = await hold(client, 'first')
+    assert.equal((await shared.unary({ text: 'second' }, { timeoutMs: 1500 })).text, 'second')
+    const second = await hold(shared, 'other')
+    assert.deepEqual(status().map(s => s.sessionIndex).sort(), [0, 1])
+    const abort = new AbortController()
+    const canceled = assert.rejects(shared.unary({ text: 'cancel' }, { signal: abort.signal }), { code: Code.Canceled })
+    await eventually(() => status().some(s => s.activeCalls === 2))
+    abort.abort()
+    await canceled
+    const third = await hold(isolated, 'private')
+    assert.equal(status().length, 3)
+    assert.equal(status().filter(s => s.isolated).length, 1)
+    assert.equal(app.releaseReference(isolated), true)
+    assert.equal(status().length, 3)
+    await third()
+    await eventually(() => status().length === 2)
+    assert.ok(app.connectionStatus().every(s => !s.retryAt))
+    await second()
+    assert.equal((await client.unary({ text: 'still-live' })).text, 'still-live')
+    assert.equal(app.releaseReference(shared), true)
+    assert.equal(status().length, 2)
+    await first()
+    assert.equal(app.releaseReference(client), true)
+    await eventually(() => !app.connectionStatus().length)
+    assert.deepEqual(calls, ['reuse', 'second', 'still-live'])
+  } finally {
+    for (const done of finish.values()) done()
+    await Promise.all([app.close(), provider.close()])
+  }
+})
+
+test('private Triple sessions obey the global pool cap and wake when another reference drains', { timeout: 15000 }, async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const provider = createDubbo({
+    application: { name: 'pool-cap' }, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  provider.publish(service, {
+    unary: input => ({ text: input.text }),
+    async *serverStream() {
+      yield { text: 'held' }
+      await gate
+    }
+  })
+  const app = createDubbo({
+    application: { name: 'pool-cap-consumer' },
+    connection: { maxConnections: 1, maxConnectionsPerAddress: 8, recoveryInitialDelayMs: 10000 }
+  })
+  try {
+    await provider.start()
+    await app.start()
+    const url = 'http://127.0.0.1:' + provider.address().port
+    const first = app.reference(service, { url })
+    const second = app.reference(service, { url, isolateConnections: true, waitForReady: true })
+    const stream = first.serverStream({})[Symbol.asyncIterator]()
+    assert.equal((await stream.next()).value.text, 'held')
+    await assert.rejects(second.unary({}, { timeoutMs: 90 }), { code: Code.DeadlineExceeded })
+    const pending = second.unary({ text: 'next' }, { timeoutMs: 1200 })
+    await delay(25)
+    assert.equal(app.connectionStatus().length, 1)
+    assert.ok(!app.connectionStatus()[0].isolated)
+    release()
+    assert.ok((await stream.next()).done)
+    assert.equal((await pending).text, 'next')
+    assert.equal(app.connectionStatus().length, 1)
+    assert.ok(app.connectionStatus()[0].isolated)
+    assert.equal((await first.unary({ text: 'back' })).text, 'back')
+    assert.ok(!app.connectionStatus()[0].isolated)
+    assert.throws(() => app.reference(service, { url, connections: -1 }), { code: Code.InvalidArgument })
+  } finally {
+    release()
+    await Promise.all([app.close(), provider.close()])
+  }
+})
+
+for (const kind of ['ZooKeeper', 'Nacos']) {
+  test(kind + ' service lifecycle drains one group, preserves its peer and restores Java discovery', {
+    skip: kind === 'Nacos' && !nacosAddress && 'set DUBBO_NACOS_ADDRESS',
+    timeout: 45000
+  }, async () => {
+    const name = 'dj-single-' + kind.toLowerCase() + '-' + suffix
+    const address = kind === 'Nacos' ? nacosAddress : zookeeperAddress
+    const metadataType = kind === 'Nacos' ? 'remote' : 'local'
+    const options = discoveryRegistryOptions(address)
+    const identity = { group: name, version: serviceVersion }
+    const other = { ...identity, group: name + '-other' }
+    const provider = createDubbo({
+      application: { name, metadataType, manualRegister: true },
+      ...options, protocol: { tri: { host, port: 0 } }
+    })
+    const reader = createDubbo({ application: { name: name + '-reader' }, ...options })
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    let peer
+    provider.publish(service, {
+      unary: input => ({ ...input, text: 'js:' + input.text }),
+      async *serverStream() {
+        yield { text: 'running' }
+        await gate
+        yield { text: 'finished' }
+      }
+    }, { ...identity, delayMs: -1 }).publish(service, { unary: () => ({ text: 'other' }) }, other)
+    try {
+      await Promise.all([reader.start(), provider.start()])
+      const url = 'http://' + host + ':' + provider.address().port
+      const a = provider.service(service, identity)
+      const b = provider.service(service, other)
+      const state = () => provider.status().services.find(s => s.group === name)
+      const watch = info => reader.subscribe(service, { ...info, providedBy: name })
+      const discovered = watch(identity)
+      const sibling = watch(other)
+      const client = reader.reference(service, { ...identity, url })
+      const live = reader.reference(service, { ...other, providedBy: name })
+      await sibling.ready(5000)
+      assert.equal(state().registration, 'manual')
+      assert.equal(discovered.current().length, 0)
+      await a.register()
+      const [original] = await discovered.ready(6000)
+      const revision = original.instance.metadata[metadataRevisionKey]
+      await a.unregister()
+      await eventually(() => discovered.current().length === 0)
+      assert.equal(state().registration, 'withdrawn')
+      assert.equal((await client.unary({ text: 'direct' })).text, 'js:direct')
+      await provider.register()
+      assert.equal(state().registration, 'withdrawn')
+      if (metadataType === 'local')
+        await assert.rejects(fetchLocalMetadata(original.instance, revision, 2000), { code: Code.NotFound })
+      await a.register()
+      await discovered.ready(6000)
+      const stream = client.serverStream({}, { timeoutMs: 16000 })[Symbol.asyncIterator]()
+      assert.equal((await stream.next()).value.text, 'running')
+      const drained = a.drain(12000)
+      void drained.catch(() => {})
+      await eventually(() => state().phase === 'draining' && discovered.current().length === 0)
+        .catch(cause => {
+          const { phase, registration, pendingRegistryIds, activeCalls } = state()
+          const revisions = discovered.current().map(e => e.instance.metadata[metadataRevisionKey])
+          const details = { phase, registration, pendingRegistryIds, activeCalls, revisions }
+          throw new Error('service drain did not propagate ' + JSON.stringify(details), { cause })
+        })
+      assert.equal(state().activeCalls, 1)
+      await assert.rejects(client.unary({ text: 'blocked' }), { code: Code.Unavailable })
+      assert.equal((await live.unary({})).text, 'other')
+      release()
+      assert.equal((await stream.next()).value.text, 'finished')
+      assert.equal((await stream.next()).done, true)
+      await drained
+      assert.equal(state().phase, 'drained')
+      assert.equal(state().activeCalls, 0)
+      await a.unexport()
+      assert.equal(state().exported, false)
+      await assert.rejects(client.unary({}), { code: Code.Unimplemented })
+      assert.equal((await live.unary({})).text, 'other')
+      await b.unexport()
+      await eventually(() => sibling.current().length === 0)
+      assert.equal(provider.address().port, original.instance.port)
+      await a.restore()
+      await discovered.ready(6000)
+      assert.equal((await client.unary({ text: 'back' })).text, 'js:back')
+      peer = java('consumer', address, name + '-java', metadataType, '0', name)
+      assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+      await peer.finished()
+      await b.restore()
+      await sibling.ready(6000)
+      assert.ok(provider.status().exportsReady)
+    } finally {
+      release()
+      await Promise.all([peer?.stop(), reader.close(), provider.close()])
+    }
+  })
+}
+
+test('service lifecycle cancels a delayed export while its last metadata write is in flight', {
+  timeout: 18000
+}, async () => {
+  const name = 'dj-cancel-publication-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 70 } }
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote' }, registry,
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, { unary: () => ({ text: 'restored' }) }, { group: name, delayMs: 250 })
+  const consumer = createDubbo({ application: { name: name + '-consumer' }, registry })
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  try {
+    await consumer.start()
+    await provider.start()
+    const route = provider.service(service, { group: name })
+    const adapter = provider.registries.get('fixture')
+    const put = adapter.putMetadata.bind(adapter)
+    const register = adapter.register.bind(adapter)
+    let writes = 0, registrations = 0
+    adapter.putMetadata = async (...args) => {
+      if (++writes === 1) await gate
+      return put(...args)
+    }
+    adapter.register = (...args) => { registrations++; return register(...args) }
+    const scope = { group: name, providedBy: name }
+    const view = consumer.subscribe(service, scope)
+    await eventually(() => writes === 1)
+    const withdrawal = route.unexport()
+    void withdrawal.catch(() => {})
+    await eventually(() => provider.status().services[0].phase === 'draining')
+    release()
+    await withdrawal
+    assert.equal(registrations, 0, 'a superseded revision must never register an instance')
+    assert.equal(provider.status().services[0].phase, 'unexported')
+    assert.equal(view.current().length, 0)
+    await route.restore()
+    await view.ready(5000)
+    assert.equal(registrations, 1)
+    assert.equal((await consumer.reference(service, scope).unary({})).text, 'restored')
+    await route.unexport()
+    await eventually(() => view.current().length === 0)
+  } finally {
+    release()
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+test('service lifecycle rolls back a failed registry update and a timed-out drain', { timeout: 18000 }, async () => {
+  const name = 'dj-rollback-' + suffix
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 60 } }
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote' }, registry,
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, {
+    unary: () => ({ text: 'original' }),
+    async *serverStream() { yield { text: 'first' }; await gate }
+  }).publish(service, { unary: () => ({}) }, { group: 'other' })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const view = reader.subscribe(service, { providedBy: name })
+    const [first] = await view.ready(3500)
+    const a = provider.service(service)
+    const client = reader.reference(service, { url: first.url })
+    const [lease] = provider.registrations
+    const update = lease.update
+    let fail = true
+    lease.update = async (...args) => {
+      await update(...args)
+      if (fail) {
+        fail = false
+        throw new Error('lost update acknowledgement')
+      }
+    }
+    await assert.rejects(a.unexport(), /lost update acknowledgement/)
+    assert.equal(provider.status().services[0].phase, 'serving')
+    assert.equal((await client.unary({})).text, 'original')
+    const stream = client.serverStream({})[Symbol.asyncIterator]()
+    await stream.next()
+    await assert.rejects(a.drain(75), { code: Code.DeadlineExceeded })
+    assert.equal(provider.status().services[0].phase, 'serving')
+    assert.equal((await client.unary({})).text, 'original')
+    release()
+    await stream.next()
+    await eventually(() => view.current()[0]?.instance.metadata[metadataRevisionKey] ===
+      first.instance.metadata[metadataRevisionKey])
+    await Promise.all([a.unexport(), a.restore()])
+    assert.ok(provider.status().exportsReady)
+    await provider.close()
+    await assert.rejects(a.restore(), { code: Code.FailedPrecondition })
+  } finally {
+    release()
+    await Promise.all([reader.close(), provider.close()])
+  }
+})
+
+test('service lifecycle scopes identical Triple services to distinct registries or direct ports', { timeout: 18000 }, async () => {
+  const name = 'dj-ports-' + suffix
+  const registry = {
+    east: { address: zookeeperAddress, rootPath: '/a-' + suffix, pollIntervalMs: 60 },
+    west: { address: zookeeperAddress, rootPath: '/b-' + suffix, pollIntervalMs: 60 }
+  }
+  const protocol = Object.fromEntries(['one', 'two', 'private'].map(key =>
+    [key, { host: '127.0.0.1', port: 0 }]))
+  const config = { application: { name }, registry, protocol }
+  const provider = createDubbo(config)
+  const conflict = createDubbo(config)
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  const publish = (app, protocol, id) => app.publish(service, {
+    unary: () => ({ text: protocol })
+  }, { protocol, ...(id ? { registryIds: [id] } : { register: false }) })
+  publish(conflict, 'one', 'east')
+  publish(conflict, 'two', 'east')
+  publish(provider, 'one', 'east')
+  publish(provider, 'two', 'west')
+  publish(provider, 'private')
+  try {
+    await assert.rejects(conflict.start(), /duplicate Triple service.*east/)
+    assert.equal(conflict.address('one'), undefined)
+    await Promise.all([provider.start(), reader.start()])
+    assert.throws(() => provider.service(service), { code: Code.InvalidArgument })
+    const direct = reader.reference(service, { url: 'http://127.0.0.1:' + provider.address('private').port })
+    const ref = id => reader.reference(service, { registryIds: [id], providedBy: name })
+    const east = ref('east'), west = ref('west')
+    assert.equal((await east.unary({})).text, 'one')
+    assert.equal((await west.unary({})).text, 'two')
+    assert.equal((await direct.unary({})).text, 'private')
+    const first = provider.service(service, { protocol: 'one' })
+    await first.unexport()
+    assert.equal((await west.unary({})).text, 'two')
+    await first.restore()
+    assert.equal((await east.unary({}, { waitForReady: true })).text, 'one')
+    await assert.rejects(provider.service(service, { protocol: 'private' }).register(),
+      { code: Code.FailedPrecondition })
+  } finally {
+    await Promise.all([provider.close(), reader.close(), conflict.close()])
+  }
+})
+
+test('RPC observers pair retries, handler executions and streams without exposing request data', { timeout: 18000 }, async () => {
+  const { accessLog } = await import('@apachedubbo/dubbo-node')
+  const starts = [], ends = [], logs = []
+  const rpcObservers = [
+    op => {
+      starts.push(op)
+      return result => ends.push(result)
+    },
+    accessLog(entry => logs.push(entry)),
+    accessLog(async () => { throw new Error('offline exporter') }),
+    () => { throw new Error('observer start failed') },
+    () => ({ run(task) { task(); task(); throw new Error('observer context failed') },
+      end() { throw new Error('observer end failed') } })
+  ]
+  let executed = 0, release
+  const gate = new Promise(resolve => { release = resolve })
+  const provider = (name, disconnect) => {
+    const app = createDubbo({
+      application: { name }, rpcObservers, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+    })
+    return app.publish(service, {
+      async unary(input) {
+        executed++
+        if (disconnect) {
+          for (const session of app.listeners[0].sessions) session.destroy()
+          await delay(10)
+        }
+        if (input.text === 'error') throw new DubboError('secret-exception', Code.InvalidArgument)
+        return { text: 'ok' }
+      },
+      async *serverStream(input, ctx) {
+        yield { text: 'started' }
+        if (input.text === 'cancel') {
+          if (!ctx.signal.aborted) await once(ctx.signal, 'abort')
+          return
+        }
+        await gate
+        yield { text: 'done' }
+      }
+    })
+  }
+  const first = provider('rpc-cut', true), second = provider('rpc-good', false)
+  const client = createDubbo({ application: { name: 'rpc-observer' }, rpcObservers })
+  try {
+    await Promise.all([first.start(), second.start(), client.start()])
+    const urls = [first, second].map(app => 'http://127.0.0.1:' + app.address().port)
+    const ref = client.reference(service, {
+      url: urls, idempotent: true, retries: 1, actives: 1, maxPendingCalls: 2,
+      headers: { authorization: 'secret-credential' },
+      loadbalance: ({ candidates }) => candidates.find(c => c.url === urls[0])?.url ?? urls[1]
+    })
+    const counts = entries => ['call', 'attempt', 'execution'].map(scope =>
+      entries.filter(op => op.scope === scope).length)
+    const filterCalls = []
+    const reply = await ref.unary({ text: 'secret-request' }, {
+      filters: [() => {
+        filterCalls.push('start')
+        return code => { filterCalls.push(code) }
+      }]
+    })
+    assert.equal(reply.text, 'ok')
+    assert.deepEqual(filterCalls, ['start', 0])
+    await eventually(() => ends.length === 5)
+    assert.deepEqual(counts(ends), [1, 2, 2])
+    assert.deepEqual(counts(starts), [1, 2, 2])
+    assert.equal(executed, 2)
+    assert.deepEqual(ends.filter(op => op.scope === 'attempt').map(op => op.attempt), [1, 2])
+    await assert.rejects(ref.unary({ text: 'error' }, { endpoint: urls[1] }), { code: Code.InvalidArgument })
+    assert.equal(ends.at(-1).code, Code.InvalidArgument)
+    const stream = ref.serverStream({}, { endpoint: urls[1] })[Symbol.asyncIterator]()
+    assert.equal((await stream.next()).value.text, 'started')
+    const cancel = new AbortController()
+    const rejected = assert.rejects(ref.unary({}, { signal: cancel.signal }), { code: Code.Canceled })
+    cancel.abort()
+    await rejected
+    assert.deepEqual(counts(ends), [3, 3, 3])
+    assert.deepEqual(counts(starts), [4, 4, 4])
+    release()
+    assert.equal((await stream.next()).value.text, 'done')
+    assert.ok((await stream.next()).done)
+    await eventually(() => ends.length === 12)
+    const stop = new AbortController()
+    const canceled = ref.serverStream({ text: 'cancel' }, {
+      endpoint: urls[1], signal: stop.signal
+    })[Symbol.asyncIterator]()
+    assert.equal((await canceled.next()).value.text, 'started')
+    const interrupted = assert.rejects(canceled.next(), { code: Code.Canceled })
+    stop.abort()
+    await interrupted
+    await eventually(() => ends.length === 15)
+    assert.deepEqual(counts(ends), [5, 5, 5])
+    assert.deepEqual(ends.slice(-3).map(entry => entry.code), Array(3).fill(Code.Canceled))
+    assert.deepEqual(counts(ends), counts(starts))
+    assert.deepEqual(logs, ends)
+    assert.ok(logs.every(log => log.durationMs >= 0))
+    assert.doesNotMatch(JSON.stringify([logs, starts]), /secret|authorization|127\.0\.0\.1/)
+  } finally {
+    release()
+    await Promise.all([client.close(), first.close(), second.close()])
+  }
+})
+
+test('unary policies validate, isolate cached replies and report fallback and deprecation', { timeout: 15000 }, async () => {
+  const name = 'rpc-policy-' + suffix
+  const registry = { fixture: { address: zookeeperAddress, pollIntervalMs: 80 } }
+  const events = [], observations = []
+  let calls = 0, partition = 'one', fallbacks = 0
+  const provider = createDubbo({
+    application: { name }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  const consumer = createDubbo({
+    application: { name: name + '-client' }, registry, onEvent: event => events.push(event),
+    rpcObservers: [op => { observations.push(op) }]
+  })
+  const group = name
+  const impl = {
+    unary(input, ctx) {
+      calls++
+      if (input.text === 'offline') throw new DubboError('offline', Code.Unavailable)
+      if (input.text === 'forbidden') throw new DubboError('denied', Code.PermissionDenied)
+      return { text: ctx.requestHeader.get('authorization') + '-' + calls }
+    }
+  }
+  provider.publish(service, impl, { group, token: true, methods: {
+    unary: { deprecated: true, validate([input]) { if (input.text === 'server') throw new Error('invalid') } }
+  } })
+  try {
+    await Promise.all([provider.start(), consumer.start()])
+    const client = consumer.reference(service, {
+      group, providedBy: name, methods: { unary: {
+        idempotent: true, cache: { ttlMs: 400, maxEntries: 2, partition: () => partition },
+        validate: ([input]) => { if (input.text === 'client') throw new TypeError() },
+        fallback: (error) => { fallbacks++; return { text: 'cached-alternative-' + error.code } }
+      } }
+    })
+    const invoke = (text = 'value', token = 'tenant-A') =>
+      client.unary({ text }, { headers: { authorization: token } })
+    await assert.rejects(invoke('client'), { code: Code.InvalidArgument })
+    assert.equal(observations.filter(o => o.scope === 'attempt').length, 0)
+    await assert.rejects(invoke('server'), { code: Code.InvalidArgument })
+    assert.equal(calls, 0)
+    const first = await invoke()
+    assert.equal(first.text, 'tenant-A-1')
+    first.text = 'mutated'
+    assert.equal((await invoke()).text, 'tenant-A-1')
+    assert.equal((await invoke('value', 'tenant-B')).text, 'tenant-B-2')
+    partition = 'two'
+    assert.equal((await invoke()).text, 'tenant-A-3')
+    partition = 'one'
+    assert.equal((await invoke()).text, 'tenant-A-4')
+    await delay(425)
+    assert.equal((await invoke()).text, 'tenant-A-5')
+    await assert.rejects(invoke('forbidden'), { code: Code.PermissionDenied })
+    assert.equal(fallbacks, 0)
+    for (let i = 0; i < 2; i++)
+      assert.equal((await invoke('offline')).text, 'cached-alternative-' + Code.Unavailable)
+    assert.equal(fallbacks, 2)
+    const failed = consumer.reference(service, {
+      group, providedBy: name, idempotent: true,
+      fallback() { throw new DubboError('no alternative', Code.FailedPrecondition) }
+    })
+    await assert.rejects(failed.unary({ text: 'offline' }), { code: Code.FailedPrecondition })
+    assert.equal(events.filter(e => e.type === 'rpc' && e.phase === 'complete').at(-1).code,
+      Code.FailedPrecondition)
+    assert.equal(events.filter(e => e.type === 'deprecated').length, 2)
+    assert.equal(events.filter(e => e.type === 'cacheHit').length, 1)
+    assert.deepEqual(events.filter(e => e.type === 'fallback').map(e => e.code), [Code.Unavailable, Code.Unavailable])
+    assert.doesNotMatch(JSON.stringify(events), /tenant-A|tenant-B/)
+  } finally {
+    await Promise.all([consumer.close(), provider.close()])
+  }
+})
+
+test('RPC telemetry propagates W3C context across async handlers and records bounded metrics', { timeout: 15000 }, async () => {
+  await isolatedConsumer('telemetry')
+})
+
+test('protocol registration and external properties isolate direct listeners and publish only selected parameters', {
+  timeout: 22000
+}, async () => {
+  const name = 'dj-protocol-register-' + suffix
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const binding = { host: '127.0.0.1', port: 0 }
+  const provider = createDubbo({
+    application: { name, parameters: { region: 'east' } }, registry,
+    protocol: {
+      tri: { ...binding, register: false, parameters: { scope: 'internal' } },
+      api: { ...binding, parameters: { owner: 'listener', tier: 'listener' } }
+    },
+    configCenter: {
+      externalConfig: { 'dubbo.protocol.register': 'true', 'dubbo.protocols.api.parameters.lane': 'canary' },
+      appExternalConfig: { 'dubbo.protocols.api.register': 'false' }
+    }
+  })
+  const reader = createDubbo({ application: { name: name + '-client' }, registry })
+  const add = (group, protocol, register) => provider.publish(service, { unary: () => ({ text: group }) },
+    { protocol, group, register, parameters: { tier: 'service' } })
+  add('private', 'tri')
+  add('hidden', 'api')
+  add('visible', 'api', true)
+  try {
+    await Promise.all([reader.start(), provider.start()])
+    assert.deepEqual(provider.propertySource(['dubbo.protocols.api', 'dubbo.protocol'], 'register'),
+      { source: 'appExternalConfig', key: 'dubbo.protocols.api.register' })
+    const view = reader.subscribe(service, { group: '*', providedBy: name })
+    const found = await view.ready(6000)
+    assert.deepEqual(found.map(item => item.service.group), ['visible'])
+    const { service: info, instance } = found[0]
+    assert.equal(info.params.owner, 'listener')
+    assert.equal(info.params.region, 'east')
+    assert.equal(info.params.lane, 'canary')
+    assert.equal(info.params.tier, 'service')
+    assert.equal(info.params.scope, undefined)
+    assert.equal(instance.port, provider.address('api').port)
+    assert.deepEqual(JSON.parse(instance.metadata['dubbo.endpoints']), [{ protocol: 'tri', port: instance.port }])
+    const meta = await fetchLocalMetadata(instance, instance.metadata[metadataRevisionKey], 2000)
+    assert.deepEqual(Object.values(meta.services).map(x => x.group), ['visible'])
+    for (const [group, protocol] of [['private', 'tri'], ['hidden', 'api']]) {
+      await assert.rejects(provider.service(service, { group }).register(), { code: Code.FailedPrecondition })
+      const url = 'http://127.0.0.1:' + provider.address(protocol).port
+      assert.equal((await reader.reference(service, { group, url }).unary({})).text, group)
+    }
+  } finally {
+    await Promise.all([reader.close(), provider.close()])
+  }
+})
+
+test('provider configurators match Java and republish live policy without reopening withdrawn services', {
+  timeout: 55000
+}, async () => {
+  const name = 'dj-provider-rules-' + suffix
+  const identity = { group: name, version: serviceVersion }
+  const group = name + '-rules'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const errors = []
+  const provider = createDubbo({
+    application: { name }, registry, configCenter: { registry: 'main', group, providerConfigurators: true },
+    protocol: { tri: { host: '127.0.0.1', port: 0, httpJson: { port: 0 } } },
+    onError: err => errors.push(err.message)
+  })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  const appKey = name + '.configurators'
+  const scopedKey = [service.typeName, identity.version, name].join(':') + '.configurators'
+  const put = (key, value) => java('put-zookeeper-config', zookeeperAddress, group, key, JSON.stringify(value)).finished()
+  const remove = key => java('delete-zookeeper-config', zookeeperAddress, group, key).finished()
+  const app = {
+    configVersion: 'v2.7', scope: 'application', key: name, enabled: true, configs: [
+      { side: 'provider', parameters: { timeout: 4100, retries: 1, weight: 45 } },
+      { side: 'consumer', parameters: { timeout: 20, weight: 999 } }
+    ]
+  }
+  const scoped = {
+    configVersion: 'v3.0', scope: 'service', key: name + '/' + service.typeName + ':' + identity.version,
+    enabled: true, configs: [
+      { side: 'provider', applications: [name], parameters: { 'Unary.timeout': 1200, weight: 0 } },
+      { side: 'provider', applications: ['other'], parameters: { weight: 900 } }
+    ]
+  }
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  provider.publish(service, {
+    unary(input, ctx) {
+      ctx.responseHeader.set('x-provider-budget', String(ctx.timeoutMs()))
+      return input
+    },
+    async *serverStream() {
+      yield { text: 'before' }
+      await held
+      yield { text: 'after' }
+    }
+  }, { ...identity, timeoutMs: 6500, weight: 100, retries: 2, methods: { unary: { timeoutMs: 5300 } } })
+  const budget = async () => {
+    const response = await fetch('http://127.0.0.1:' + provider.address().httpJsonPort + '/' + service.typeName + '/Unary', {
+      method: 'POST', body: '{}', headers: {
+        'content-type': 'application/json', 'tri-service-group': name, 'tri-service-version': identity.version
+      }
+    })
+    await response.text()
+    assert.equal(response.status, 200)
+    return Number(response.headers.get('x-provider-budget'))
+  }
+  try {
+    const target = 'tri://127.0.0.1:50101/' + service.typeName + '?group=' + name +
+      '&version=' + identity.version + '&application=' + name +
+      '&side=provider&weight=100&disabled=false&methods=Unary,Other&Unary.timeout=5300'
+    const sample = java('configurator-vectors', target, JSON.stringify(app), JSON.stringify(scoped))
+    await sample.finished()
+    assert.equal(await sample.waitFor('CONFIG_VALUES'), '1200,4100,1,0,false')
+    await Promise.all([put(appKey, app), put(scopedKey, scoped)])
+    await Promise.all([reader.start(), provider.start()])
+    const ref = { ...identity, providedBy: name }
+    const view = reader.subscribe(service, ref)
+    const [initial] = await view.ready(6000)
+    assert.equal(provider.status().configuratorRules, 2)
+    const params = () => view.current()[0]?.service.params
+    const revision = () => view.current()[0]?.instance.metadata[metadataRevisionKey]
+    assert.deepEqual([params()['Unary.timeout'], params().timeout, params().retries, params().weight],
+      ['1200', '4100', '1', '0'])
+    assert.ok(Math.abs(await budget() - 1200) < 500)
+    const route = provider.service(service, identity)
+    const direct = reader.reference(service, { ...identity, url: initial.url })
+    const stream = direct.serverStream({}, { timeoutMs: 30000 })[Symbol.asyncIterator]()
+    assert.equal((await stream.next()).value.text, 'before')
+    const before = revision()
+    await put(scopedKey, { ...scoped, configs: [
+      { side: 'provider', parameters: { 'Unary.timeout': 2200, weight: 32 } },
+      { side: 'provider', providerAddresses: ['127.0.0.1:1'], parameters: { weight: 80 } }
+    ] })
+    await eventually(() => params()?.weight === '32')
+    assert.notEqual(revision(), before)
+    assert.equal(params()['Unary.timeout'], '2200')
+    assert.ok(Math.abs(await budget() - 2200) < 500)
+    release()
+    assert.equal((await stream.next()).value.text, 'after')
+    assert.equal((await stream.next()).done, true)
+    const valid = revision()
+    await put(scopedKey, { ...scoped, configs: [{ side: 'provider', parameters: { token: 'never-log-this', weight: 1 } }] })
+    await eventually(() => errors.some(msg => msg.includes('invalid Dubbo configurator')))
+    assert.ok(!errors.join().includes('never-log-this'))
+    assert.equal(revision(), valid)
+    assert.ok(Math.abs(await budget() - 2200) < 500)
+    await route.unregister()
+    await eventually(() => !view.current().length)
+    await remove(scopedKey)
+    await eventually(async () => Math.abs(await budget() - 5300) < 500)
+    assert.equal(provider.status().services[0].registration, 'withdrawn')
+    assert.equal(view.current().length, 0)
+    await route.register()
+    await eventually(() => params()?.weight === '45')
+    assert.equal(params()['Unary.timeout'], '5300')
+    await remove(appKey)
+    await eventually(() => params()?.weight === '100')
+    assert.equal(params().timeout, '6500')
+    assert.equal(params().retries, '2')
+    await provider.close()
+    assert.equal(provider.status().configuratorRules, 0)
+  } finally {
+    release()
+    await Promise.all([reader.close(), provider.close()])
+  }
+})
+
+test('scoped RPC observers wrap only their own method and unwind in reverse order', { timeout: 12000 }, async () => {
+  const log = []
+  const layer = label => ({
+    rpcObservers: [op => {
+      const key = [op.scope, op.method, label].join('/')
+      log.push('+' + key)
+      return outcome => log.push('-' + key + '/' + outcome.code)
+    }]
+  })
+  const provider = createDubbo({
+    application: { name: 'observer-provider' }, protocol: { tri: { host: '127.0.0.1', port: 0 } },
+    ...layer('provider-app'), provider: { api: layer('api') }
+  }).publish(service, {
+    unary: input => input,
+    async *serverStream(input) { yield input }
+  }, { provider: 'api', ...layer('service'), methods: { Unary: layer('handler') } })
+  const reader = createDubbo({
+    application: { name: 'observer-consumer' }, ...layer('app'), consumer: { reads: layer('reads') }
+  })
+  try {
+    await Promise.all([reader.start(), provider.start()])
+    const url = 'http://127.0.0.1:' + provider.address().port
+    const client = reader.reference(service, {
+      url, consumer: 'reads', ...layer('reference'), methods: { unary: layer('method') }
+    })
+    const layers = { execution: ['provider-app', 'api', 'service', 'handler'],
+      call: ['app', 'reads', 'reference', 'method'], attempt: ['app', 'reads', 'reference', 'method'] }
+    const verify = method => {
+      for (const [scope, labels] of Object.entries(layers)) {
+        const active = method === 'Unary' ? labels : labels.slice(0, -1)
+        const names = active.map(label => [scope, method, label].join('/'))
+        assert.deepEqual(log.filter(line => line.slice(1).startsWith(scope + '/')), [
+          ...names.map(key => '+' + key), ...names.reverse().map(key => '-' + key + '/0')
+        ])
+      }
+      log.length = 0
+    }
+    assert.equal((await client.unary({ text: 'first' })).text, 'first')
+    verify('Unary')
+    for await (const item of client.serverStream({ text: 'stream' })) assert.equal(item.text, 'stream')
+    verify('ServerStream')
+    assert.equal((await client.unary({ text: 'again' })).text, 'again')
+    verify('Unary')
+  } finally {
+    await Promise.all([reader.close(), provider.close()])
+  }
+})
+
+test('provider configurators fail safely at startup and refresh remote metadata during unexport', {
+  timeout: 30000
+}, async () => {
+  const name = 'dj-provider-remote-' + suffix
+  const group = name + '-rules'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const key = name + '.configurators'
+  const errors = []
+  const write = parameters => java('put-zookeeper-config', zookeeperAddress, group, key, JSON.stringify({
+    configVersion: 'v3.0', scope: 'application', key: name, enabled: true,
+    configs: [{ side: 'provider', parameters }]
+  })).finished()
+  const make = check => createDubbo({
+    application: { name, metadataType: 'remote' }, registry,
+    configCenter: { registry: 'main', group, providerConfigurators: true, check },
+    protocol: { tri: { host: '127.0.0.1', port: 0 } }, onError: error => errors.push(error.message)
+  }).publish(service, { unary: value => value }, { group: 'a', weight: 31 })
+    .publish(service, { unary: value => value }, { group: 'b', weight: 32 })
+  const required = make(true)
+  const optional = make(false)
+  const client = createDubbo({ application: { name: name + '-reader' }, registry })
+  try {
+    await write({ weight: 45, token: 'sensitive-value' })
+    await assert.rejects(required.start(), error => error.message.includes('invalid Dubbo configurator') &&
+      !error.message.includes('sensitive-value'))
+    assert.equal(required.address(), undefined)
+    await Promise.all([optional.start(), client.start()])
+    assert.equal(optional.status().configuratorRules, 3)
+    const view = client.subscribe(service, { providedBy: name, group: '*' })
+    const values = () => view.current().map(x => x.service.group + ':' + x.service.params.weight).sort().join(',')
+    await eventually(() => values() === 'a:31,b:32')
+    assert.ok(errors.length && !errors.join().includes('sensitive-value'))
+    const updates = []
+    const stop = view.watch(() => updates.push(values()))
+    await write({ weight: 50 })
+    await eventually(() => values() === 'a:50,b:50')
+    assert.ok(!updates.includes('a:31,b:50') && !updates.includes('a:50,b:32'))
+    const route = optional.service(service, { group: 'a' })
+    await route.unexport()
+    await eventually(() => values() === 'b:50')
+    await write({ weight: 70 })
+    await eventually(() => values() === 'b:70')
+    assert.equal(optional.status().services.find(s => s.group === 'a').phase, 'unexported')
+    await route.restore()
+    await eventually(() => values() === 'a:70,b:70')
+    stop()
+  } finally {
+    await Promise.all([required.close(), optional.close(), client.close()])
+  }
+})
+
+test('Nacos 3.2 rapid revision changes converge across eight concurrent publishers', {
+  skip: nacosApiVersion !== 'v3' && 'requires Nacos HTTP v3',
+  timeout: 75000
+}, async () => {
+  // Alternate between two real metadata revisions. Do not wait for a fixed
+  // replication interval before publishing the next state.
+  const jobs = await Promise.allSettled(Array.from({ length: 8 }, async (_, index) => {
+    const name = 'dj-revision-' + suffix + '-' + index
+    const identity = { group: name, version: serviceVersion }
+    const provider = createDubbo({
+      application: { name, metadataType: 'remote', manualRegister: true },
+      registry: { main: registryConfig(nacosAddress, 200) },
+      protocol: { tri: { host, port: 0 } }
+    })
+    provider.publish(service, { unary: input => input }, { ...identity, delayMs: -1 })
+      .publish(service, { unary: input => input }, { ...identity, group: name + '-stable' })
+    const { nacosConfigWriter, ...runtime } = registryConfig(nacosAddress, 200)
+    const reader = createDubbo({ application: { name: name + '-reader' }, registry: { main: runtime } })
+    try {
+      await Promise.all([reader.start(), provider.start()])
+      const view = reader.subscribe(service, { ...identity, providedBy: name })
+      const sibling = reader.subscribe(service, { ...identity, group: name + '-stable', providedBy: name })
+      const [initial] = await sibling.ready(6000)
+      const handle = provider.service(service, identity)
+      for (let i = 0; i < 3; i++) {
+        await handle.register()
+        const [visible] = await view.ready(6000)
+        assert.notEqual(visible.instance.metadata[metadataRevisionKey], initial.instance.metadata[metadataRevisionKey])
+        await handle.unregister()
+        await eventually(() => view.current().length === 0 &&
+          sibling.current()[0]?.instance.metadata[metadataRevisionKey] === initial.instance.metadata[metadataRevisionKey])
+      }
+    } finally {
+      await Promise.all([reader.close(), provider.close()])
+    }
+  }))
+  const failures = jobs.filter(job => job.status === 'rejected').map(job => job.reason)
+  if (failures.length) throw new AggregateError(failures, 'Nacos publication did not converge')
+})
+
+test('Nacos 3.2 provider governance survives Config loss, updates remote revisions and respects withdrawal', {
+  skip: (nacosApiVersion !== 'v3' || new URL(nacosAddress).searchParams.get('secure') === 'true') &&
+    'requires a Nacos 3.x HTTP fixture with configuration write access',
+  timeout: 75000
+}, async () => {
+  const admin = new URL(nacosAddress)
+  const upstream = new URL('http://' + admin.host)
+  const endpoint = path => new URL((admin.pathname.replace(/\/$/, '') || '/nacos') + path, upstream)
+  const auth = await nacosFixtureAuth(endpoint, admin)
+  const name = 'dj-live-provider-' + suffix
+  const group = name + '-rules'
+  const appKey = name + '.configurators'
+  const scoped = [service.typeName, serviceVersion, name].join(':') + '.configurators'
+  const change = async (dataId, parameters) => {
+    const url = endpoint('/v3/admin/cs/config')
+    const query = new URLSearchParams({
+      namespaceId: admin.searchParams.get('namespace') ?? 'public', groupName: group, dataId
+    })
+    if (parameters) query.set('content', JSON.stringify({
+      configVersion: 'v3.0', enabled: true, scope: dataId === appKey ? 'application' : 'service',
+      key: dataId === appKey ? name : name + '/' + service.typeName + ':' + serviceVersion,
+      configs: [{ side: 'provider', parameters }]
+    }))
+    else url.search = query
+    const result = parameters ? await auth(url, 'POST', query) : await auth(url, 'DELETE')
+    assert.equal(result.status, 200)
+    assert.equal((await result.json()).data, true)
+  }
+  // Interrupt reads and writes independently while Naming and heartbeats keep running.
+  let offline = false
+  let failures = 0
+  let blockWrites = false
+  let writeFailures = 0
+  const relay = createHttpServer((incoming, outgoing) => {
+    const url = new URL(incoming.url, upstream)
+    if (blockWrites && incoming.method === 'POST' && url.pathname.endsWith('/v3/admin/cs/config')) {
+      writeFailures++
+      incoming.resume()
+      outgoing.writeHead(503).end()
+      return
+    }
+    if (offline && url.pathname.endsWith('/v3/client/cs/config') &&
+        url.searchParams.get('dataId')?.endsWith('.configurators')) {
+      failures++
+      incoming.resume()
+      outgoing.writeHead(503).end()
+      return
+    }
+    const forward = request(url, { method: incoming.method, headers: { ...incoming.headers, host: upstream.host } },
+      response => { outgoing.writeHead(response.statusCode, response.headers); response.pipe(outgoing) })
+    forward.on('error', () => outgoing.destroy())
+    outgoing.once('close', () => forward.destroy())
+    incoming.pipe(forward)
+  })
+  relay.listen(0, '127.0.0.1')
+  await once(relay, 'listening')
+  const proxied = new URL(admin)
+  proxied.host = '127.0.0.1:' + relay.address().port
+  proxied.searchParams.delete('backup')
+  const errors = []
+  const provider = createDubbo({
+    application: { name, metadataType: 'remote' },
+    registry: { main: registryConfig(proxied.href, 120), secondary: { address: zookeeperAddress } },
+    configCenter: { registry: 'main', group, providerConfigurators: true },
+    protocol: { tri: { host, port: 0 } }, onError: e => errors.push(e.message)
+  })
+  const identity = { group: name, version: serviceVersion }
+  provider.publish(service, { unary: value => ({ ...value, text: 'js:' + value.text }) },
+    { ...identity, weight: 90, timeoutMs: 5000 })
+  const { nacosConfigWriter, ...runtime } = registryConfig(nacosAddress, 120)
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry: { main: runtime } })
+  // Read each registry independently so deduplication cannot hide a stale revision.
+  const secondary = createDubbo({
+    application: { name: name + '-zk-reader' }, registry: { secondary: { address: zookeeperAddress } }
+  })
+  let peer
+  try {
+    await change(appKey, { weight: 65 })
+    await Promise.all([provider.start(), reader.start(), secondary.start()])
+    const ref = { ...identity, providedBy: name }
+    const view = reader.subscribe(service, ref)
+    const mirror = secondary.subscribe(service, ref)
+    const secondaryWeight = () => mirror.current()[0]?.service.params.weight
+    const client = reader.reference(service, ref)
+    const params = () => view.current()[0]?.service.params
+    await eventually(() => params()?.weight === '65', 12000)
+    const original = view.current()[0].instance.metadata[metadataRevisionKey]
+    await change(scoped, { weight: 32, 'Unary.timeout': 1900 })
+    await eventually(() => params()?.weight === '32', 12000)
+    assert.notEqual(original, view.current()[0].instance.metadata[metadataRevisionKey])
+    assert.equal(params()['Unary.timeout'], '1900')
+    offline = true
+    await eventually(() => failures >= 2 && errors.length > 0)
+    await change(scoped, { weight: 44 })
+    const count = failures
+    await eventually(() => failures >= count + 2)
+    assert.equal(params().weight, '32')
+    assert.equal((await client.unary({ text: 'during-outage' })).text, 'js:during-outage')
+    offline = false
+    await eventually(() => params()?.weight === '44', 12000)
+    assert.equal(params()['Unary.timeout'], undefined)
+    // Fail publication independently of the configuration watch, then supersede the failed revision.
+    const states = []
+    const stop = view.watch(() => states.push(params()?.weight))
+    blockWrites = true
+    await change(scoped, { weight: 17 })
+    await eventually(() => writeFailures > 0 && secondaryWeight() === '17')
+    assert.equal((await secondary.reference(service, ref).unary({ text: 'secondary' })).text, 'js:secondary')
+    assert.equal(provider.status().exportsReady, false)
+    assert.deepEqual(provider.status().services[0].pendingRegistryIds, ['main'])
+    assert.equal(params().weight, '44')
+    await change(scoped, { weight: 23 })
+    await eventually(() => provider.status().services[0].providerOverrides.weight === '23' &&
+      secondaryWeight() === '23')
+    assert.equal(params().weight, '44')
+    blockWrites = false
+    await eventually(() => params()?.weight === '23' && provider.status().exportsReady, 15000)
+    assert.deepEqual(provider.status().services[0].pendingRegistryIds, [])
+    assert.equal(view.current()[0].instance.metadata[metadataRevisionKey],
+      mirror.current()[0].instance.metadata[metadataRevisionKey])
+    assert.ok(!states.includes('17'))
+    stop()
+    const before = errors.length
+    await change(scoped, { weight: 1, token: 'private-fixture-value' })
+    await eventually(() => errors.slice(before).some(message => message.includes('invalid Dubbo configurator')))
+    assert.ok(!errors.join().includes('private-fixture-value'))
+    assert.equal(params().weight, '23')
+    const handle = provider.service(service, identity)
+    await handle.unregister()
+    await eventually(() => view.current().length === 0 && mirror.current().length === 0, 12000)
+    await change(scoped, { weight: 28 })
+    await eventually(() => provider.status().services[0].providerOverrides.weight === '28')
+    assert.equal(provider.status().services[0].registration, 'withdrawn')
+    assert.equal(view.current().length, 0)
+    await handle.register()
+    await eventually(() => params()?.weight === '28', 12000)
+    await change(scoped)
+    await eventually(() => params()?.weight === '65', 12000)
+    await change(appKey)
+    await eventually(() => params()?.weight === '90' && secondaryWeight() === '90', 12000)
+    peer = java('consumer', nacosAddress, name + '-java', 'remote', '0', name)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+    const moved = { ...ref, group: name + '-next' }
+    const next = reader.subscribe(service, moved)
+    const nextMirror = secondary.subscribe(service, moved)
+    await change(scoped, { weight: 33 })
+    await eventually(() => params()?.weight === '33', 12000)
+    await handle.reexport({ group: moved.group, path: 'interop/reexport', javaDiscoveryAlias: true })
+    await eventually(() => !view.current().length && !mirror.current().length &&
+      next.current()[0]?.service.params.weight === '90' && nextMirror.current()[0]?.service.params.weight === '90', 12000)
+    assert.equal(next.current()[0].instance.metadata[metadataRevisionKey],
+      nextMirror.current()[0].instance.metadata[metadataRevisionKey])
+    peer = java('consumer', nacosAddress, name + '-java-next', 'remote', '0', moved.group)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+    next.close(); nextMirror.close()
+  } finally {
+    offline = false
+    blockWrites = false
+    await Promise.allSettled([peer?.stop(), reader.close(), secondary.close(), provider.close(), change(scoped), change(appKey)])
+    relay.closeAllConnections()
+    relay.close()
+  }
+})
+
+test('RPC Basic authentication works in both directions with Java Triple and rejects invalid credentials', {
+  timeout: 48000
+}, async () => {
+  const auth = { username: 'fixture-user', password: 'fixture-pass' }
+  const name = 'dj-basic-' + suffix
+  const identity = { group: name, version: serviceVersion }
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const provider = createDubbo({
+    application: { name }, registry, protocol: { tri: { host, port: 0, httpJson: { port: 0 } } },
+    provider: { secured: { auth } }
+  })
+  let accepted = 0
+  provider.publish(service, {
+    unary(value) { accepted++; return { ...value, text: 'js:' + value.text } },
+    async *serverStream(value) { accepted++; yield value }
+  }, { ...identity, provider: 'secured' })
+  const both = { ...identity, group: name + '-both' }
+  let filtered = 0
+  provider.publish(service, { unary: value => value }, {
+    ...both, auth, token: 'fixture-token', filters: [() => { filtered++ }]
+  })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry, consumer: { signed: { auth } } })
+  let peer, server
+  try {
+    await Promise.all([reader.start(), provider.start()])
+    const ref = { ...identity, providedBy: name }
+    const [found] = await reader.subscribe(service, ref).ready(5000)
+    assert.doesNotMatch(JSON.stringify(found.service), /fixture-user|fixture-pass|authorization/i)
+    const unsigned = reader.reference(service, ref)
+    const signed = reader.reference(service, { ...ref, consumer: 'signed' })
+    await assert.rejects(unsigned.unary({}), { code: Code.Unauthenticated })
+    await assert.rejects(signed.unary({}, { headers: { authorization: 'Basic invalid' } }), { code: Code.Unauthenticated })
+    await assert.rejects(unsigned.serverStream({})[Symbol.asyncIterator]().next(), { code: Code.Unauthenticated })
+    const url = 'http://' + (host.includes(':') ? '[' + host + ']' : host) + ':' + provider.address().httpJsonPort
+    const secured = reader.reference(service, {
+      ...both, auth, url: url.replace(/:\d+$/, ':' + provider.address().port)
+    })
+    await assert.rejects(secured.unary({}), { code: Code.PermissionDenied })
+    await assert.rejects(secured.unary({}, { headers: { token: 'fixture-token', authorization: 'Basic invalid' } }),
+      { code: Code.Unauthenticated })
+    assert.equal(filtered, 0)
+    await secured.unary({}, { headers: { token: 'fixture-token' } })
+    assert.equal(filtered, 1)
+    assert.throws(() => reader.reference(service, { ...ref, auth: { ...auth, username: 'invalid:user' } }),
+      e => e.code === Code.InvalidArgument && !e.message.includes(auth.password))
+    const json = async headers => {
+      const response = await fetch(url + '/' + service.typeName + '/Unary', { method: 'POST', body: '{}',
+        headers: { ...headers, 'content-type': 'application/json', 'tri-service-version': serviceVersion, 'tri-service-group': name } })
+      await response.text()
+      return response.status
+    }
+    assert.equal(await json({}), 401)
+    assert.equal(accepted, 0)
+    assert.equal(await json({ authorization: 'Basic ' + Buffer.from('fixture-user:fixture-pass').toString('base64') }), 200)
+    assert.equal((await signed.unary({ text: 'ok' })).text, 'js:ok')
+    peer = java('consumer-basic', zookeeperAddress, name + '-consumer', 'local', '0', name)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+    assert.equal(accepted, 4)
+    const target = name + '-java'
+    server = java('provider-basic', zookeeperAddress, target, 'local', '-1', target)
+    assert.equal(await server.waitFor('DISCOVERY_READY'), version)
+    const remote = { group: target, version: serviceVersion, providedBy: target }
+    const client = reader.reference(service, { ...remote, auth })
+    assert.equal((await client.unary({ text: 'js' })).text, 'java:js')
+    await assert.rejects(reader.reference(service, remote).unary({ text: 'unsigned' }))
+    for (const encoding of ['wrapper', 'http-json']) {
+      const wrapped = reader.referenceJava(legacy, { ...remote, auth, encoding })
+      assert.match(await wrapped.describe('auth', 1), /auth/)
+      await assert.rejects(reader.referenceJava(legacy, { ...remote, encoding }).describe('unsigned', 1))
+    }
+  } finally {
+    await Promise.all([server?.stop(), peer?.stop(), provider.close(), reader.close()])
+  }
+})
+
+test('RPC filters gate provider execution and unwind across streams, rejection, cancellation and retries', async () => {
+  const log = []
+  const layer = label => async ({ headers, side }) => {
+    log.push('+' + label)
+    if (side === 'consumer') headers.set('x-chain', (headers.get('x-chain') ?? '') + label)
+    else if (headers.get('x-chain') !== 'abcd') throw new DubboError('missing scope', Code.PermissionDenied)
+    return code => log.push('-' + label + ':' + code)
+  }
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  let calls = 0
+  const provider = createDubbo({
+    application: { name: 'filter-provider' }, protocol: { tri: { host: '127.0.0.1', port: 0 } },
+    service: { filters: [layer('e')] }, provider: { api: { filters: [layer('f')] } }
+  }).publish(service, {
+    unary(input) { calls++; return input },
+    async *serverStream(input) { calls++; yield input; yield input }
+  }, { provider: 'api', filters: [layer('g')], executes: 1, methods: {
+    unary: { filters: [layer('h'), ctx => {
+      if (ctx.headers.get('x-deny')) throw new DubboError('not allowed', Code.PermissionDenied)
+    }] }
+  } })
+  const reader = createDubbo({
+    application: { name: 'filter-client' },
+    reference: { filters: [layer('a')] }, consumer: { read: { filters: [layer('b')] } }
+  })
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const url = 'http://127.0.0.1:' + provider.address().port
+    const client = reader.reference(service, { url, consumer: 'read', filters: [layer('c')],
+      methods: { unary: { filters: [layer('d')] } } })
+    const verify = (labels, code) => {
+      assert.deepEqual(log.splice(0), [
+        ...[...labels].map(x => '+' + x), ...[...labels].reverse().map(x => '-' + x + ':' + code)
+      ])
+    }
+    await client.unary({})
+    verify('abcdefgh', 0)
+    await assert.rejects(client.unary({}, { headers: { 'x-deny': 'yes' }, retries: 2, idempotent: true }),
+      { code: Code.PermissionDenied })
+    verify('abcdefgh', Code.PermissionDenied)
+    assert.equal(calls, 1)
+    const stream = client.serverStream({ text: 'ok' }, { filters: [layer('d')] })
+    for await (const value of stream) assert.equal(value.text, 'ok')
+    verify('abcdefg', 0)
+    await assert.rejects(client.unary({}, { filters: [() => { throw new Error('must-redact') }] }),
+      e => e.code === Code.Internal && !e.message.includes('must-redact'))
+    verify('abcd', Code.Internal)
+    await assert.rejects(client.unary({}, {
+      timeoutMs: 100, filters: [async () => { await held; return code => log.push('late:' + code) }]
+    }), { code: Code.DeadlineExceeded })
+    verify('abcd', Code.DeadlineExceeded)
+    release()
+    await eventually(() => log.length > 0)
+    assert.deepEqual(log.splice(0), ['late:' + Code.DeadlineExceeded])
+    assert.equal(calls, 2)
+    await client.unary({})
+    verify('abcdefgh', 0)
+  } finally {
+    release()
+    await Promise.all([provider.close(), reader.close()])
+  }
+})
+
+test('forking and broadcast use distinct eligible origins, share a deadline and never replay unsafe RPCs', {
+  timeout: 20000
+}, async () => {
+  const entered = []
+  const events = []
+  let canceled = 0
+  const providers = ['a', 'b', 'c'].map(label => createDubbo({
+    application: { name: 'multi-' + label }, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, {
+    async unary(input, ctx) {
+      entered.push(label)
+      if (input.text === 'race' && label === 'a') {
+        await once(ctx.signal, 'abort')
+        canceled++
+      }
+      if (input.text === 'race' && label === 'b') await eventually(() => entered.includes('a'))
+      if (input.text === 'slow') await delay(145)
+      if (input.text === 'peer-abort' && label === 'a') throw new DubboError('conflict', Code.Aborted)
+      if (input.text === 'all-fail' || (input.text === 'fail-a' && label === 'a'))
+        throw new DubboError('denied', Code.PermissionDenied)
+      return { text: label }
+    },
+    async *serverStream(input) { entered.push(label); yield input }
+  }))
+  const reader = createDubbo({
+    application: { name: 'multi-client' },
+    onEvent(event) { if (event.type === 'rpc' && event.phase === 'complete') events.push(event) }
+  })
+  try {
+    await Promise.all([reader.start(), ...providers.map(p => p.start())])
+    const url = providers.map(p => 'http://127.0.0.1:' + p.address().port)
+    const client = reader.reference(service, {
+      url, idempotent: true, cluster: 'forking', forks: 2, retries: 5,
+      actives: 1, activesScope: 'endpoint', loadbalance: list => list.candidates[0].url
+    })
+    const result = await client.unary({ text: 'race' })
+    assert.equal(result.text, 'b')
+    await eventually(() => canceled === 1)
+    assert.deepEqual(entered.splice(0).sort(), ['a', 'b'])
+    assert.equal(events.length, 1)
+    assert.equal(events[0].attempts, 2)
+    assert.equal((await client.unary({ text: 'fail-a' })).text, 'b')
+    assert.deepEqual(entered.splice(0).sort(), ['a', 'b'])
+    const selections = []
+    await assert.rejects(client.unary({ text: 'all-fail' }, {
+      loadbalance: ({ candidates, attempt }) => {
+        selections.push([attempt, candidates.length])
+        return candidates.at(-1).url
+      }
+    }), { code: Code.PermissionDenied })
+    assert.deepEqual(selections, [[1, 3], [2, 2]])
+    assert.deepEqual(entered.splice(0).sort(), ['b', 'c'])
+    await assert.rejects(client.unary({ text: 'all-fail' }, { forks: 0 }), { code: Code.PermissionDenied })
+    assert.deepEqual(entered.splice(0).sort(), ['a', 'b', 'c'])
+    assert.equal((await client.unary({}, { forks: 1, excludedEndpoints: [url[0]] })).text, 'b')
+    assert.deepEqual(entered.splice(0), ['b'])
+    const all = { cluster: 'broadcast' }
+    assert.equal((await client.unary({}, all)).text, 'c')
+    assert.deepEqual(entered.splice(0), ['a', 'b', 'c'])
+    await assert.rejects(client.unary({ text: 'fail-a' }, all), { code: Code.PermissionDenied })
+    assert.deepEqual(entered.splice(0), ['a', 'b', 'c'])
+    await assert.rejects(client.unary({ text: 'peer-abort' }, all), { code: Code.Aborted })
+    assert.deepEqual(entered.splice(0), ['a', 'b', 'c'])
+    await assert.rejects(client.unary({ text: 'all-fail' }, { ...all, broadcastFailPercent: 67 }),
+      { code: Code.PermissionDenied })
+    assert.deepEqual(entered.splice(0), ['a', 'b'])
+    await assert.rejects(client.unary({ text: 'fail-a' }, { ...all, broadcastFailPercent: 0 }), { code: Code.PermissionDenied })
+    assert.deepEqual(entered.splice(0), ['a'])
+    for (const cluster of ['broadcast', 'forking']) {
+      await assert.rejects(client.unary({}, { cluster, idempotent: false }), { code: Code.InvalidArgument })
+      await assert.rejects(client.serverStream({}, { cluster })[Symbol.asyncIterator]().next(), { code: Code.InvalidArgument })
+    }
+    await assert.rejects(client.unary({}, { forks: -1 }), { code: Code.InvalidArgument })
+    await assert.rejects(client.unary({}, { ...all, broadcastFailPercent: 101 }), { code: Code.InvalidArgument })
+    assert.equal(entered.length, 0)
+    await assert.rejects(client.unary({ text: 'slow' }, { ...all, timeoutMs: 205 }), { code: Code.DeadlineExceeded })
+    assert.deepEqual(entered.splice(0), ['a', 'b'])
+    const abort = new AbortController()
+    const pending = client.unary({ text: 'slow' }, { forks: 0, signal: abort.signal })
+    const done = assert.rejects(pending, { code: Code.Canceled })
+    await eventually(() => entered.length === 3)
+    abort.abort()
+    await done
+    assert.equal((await client.unary({}, { endpoint: url[0] })).text, 'a')
+  } finally {
+    await Promise.all([reader.close(), ...providers.map(p => p.close())])
+  }
+})
+
+test('call policy diagnostics explain typed defaults, property overrides, provider values, deadlines and per-call choices', {
+  timeout: 18000
+}, async () => {
+  const { createDeadlineSignal } = await import('@apachedubbo/dubbo/protocol')
+  const name = 'dj-policy-' + suffix
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const group = name + '-rules'
+  const prefix = 'dubbo.reference.' + service.typeName + '.Unary'
+  const provider = createDubbo({
+    application: { name }, registry, protocol: { tri: { host: '127.0.0.1', port: 0 } }
+  }).publish(service, { unary: value => value }, {
+    group: name, methods: { Unary: { timeoutMs: 2400, retries: 3, loadbalance: 'roundrobin' } }
+  })
+  const reports = []
+  const reader = createDubbo({
+    application: { name: name + '-reader' }, registry,
+    onPolicy: report => { reports.push(report) },
+    configCenter: {
+      registry: 'main', group, configurators: true,
+      externalConfig: { 'dubbo.consumer.retry-backoff': '25' },
+      appExternalConfig: { [prefix + '.retry']: 'false' }
+    },
+    reference: { cluster: 'failfast' },
+    consumer: { reads: { idempotent: true, methods: { Unary: { timeoutMs: 2800 } } } }
+  })
+  const ref = { group: name, providedBy: name, headers: { authorization: 'private-header' },
+    parameters: { token: 'private-parameter' } }
+  const scoped = service.typeName + '::' + name + '.configurators'
+  try {
+    await Promise.all([provider.start(), reader.start()])
+    const client = reader.reference(service, ref)
+    await client.unary({})
+    const policy = reports.shift()
+    assert.deepEqual(policy.timeoutMs, { value: 2400, source: 'provider', key: 'Unary.timeout' })
+    assert.deepEqual(policy.retries, { value: 0, source: 'appExternalConfig', key: prefix + '.retry' })
+    assert.equal(policy.cluster.source, 'referenceDefault')
+    assert.equal(policy.retryBackoffMs.source, 'externalConfig')
+    assert.equal(policy.loadbalance.source, 'provider')
+    assert.ok(!JSON.stringify(policy).includes('private-'))
+    const named = reader.reference(service, { ...ref, consumer: 'reads', timeoutMs: 4000, retries: 1 })
+    await named.unary({})
+    const template = reports.shift()
+    assert.equal(template.timeoutMs.source, 'consumerMethod')
+    assert.equal(template.timeoutMs.value, 2800)
+    assert.equal(template.retries.source, 'reference')
+    assert.equal(template.idempotent.source, 'consumer')
+    assert.equal(template.ordinaryRetriesEnabled, false)
+    const local = reader.reference(service, { ...ref, consumer: 'reads',
+      methods: { unary: { timeoutMs: 3300, loadbalance: 'random' } } })
+    await local.unary({})
+    assert.equal(reports.shift().timeoutMs.source, 'method')
+    await java('put-zookeeper-config', zookeeperAddress, group, scoped, JSON.stringify({
+      configVersion: 'v3.0', scope: 'service', key: name + '/' + service.typeName, enabled: true,
+      configs: [{ side: 'consumer', parameters: { 'Unary.timeout': 1800, retries: 1 } }]
+    })).finished()
+    await eventually(async () => {
+      await local.unary({})
+      return reports.at(-1)?.timeoutMs.source === 'configurator'
+    })
+    const configured = reports.pop()
+    assert.deepEqual(configured.timeoutMs, { source: 'configurator', key: 'Unary.timeout', document: scoped, value: 1800 })
+    assert.equal(configured.retries.source, 'configurator')
+    reports.length = 0
+    let single
+    await local.unary({}, { timeoutMs: 670, retries: 0, cluster: 'forking', forks: 1, headers: { cookie: 'private-cookie' },
+      onPolicy: policy => { single = policy; throw new Error('ignore reporter failure') } })
+    assert.equal(reports.length, 0)
+    assert.equal(single.forks.source, 'call')
+    assert.equal(single.timeoutMs.source, 'call')
+    assert.equal(single.timeoutMs.value, 670)
+    assert.equal(single.retries.source, 'call')
+    assert.equal(single.ordinaryRetriesEnabled, false)
+    assert.ok(!JSON.stringify(single).includes('private-'))
+    const deadline = createDeadlineSignal(1000)
+    try {
+      await local.unary({}, { signal: deadline.signal })
+      const capped = reports.shift()
+      assert.equal(capped.timeoutMs.source, 'deadline')
+      assert.ok(capped.timeoutMs.value > 0 && capped.timeoutMs.value <= 1000)
+    } finally { deadline.cleanup() }
+    const missing = reader.reference(service, { group: name + '-missing', providedBy: name, waitForReady: false })
+    await assert.rejects(missing.unary({}), { code: Code.Unavailable })
+    assert.equal(reports.shift().selected, false)
+  } finally { await Promise.all([reader.close(), provider.close()]) }
+})
+
+test('named RPC authenticators interoperate with a real Java Authenticator SPI in both directions', { timeout: 50000 }, async () => {
+  const name = 'dj-auth-ext-' + suffix
+  const ticket = 'interop-fixture-ticket'
+  const key = 'x-dubbo-test-ticket'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 100 } }
+  const signed = [], jobs = [], auth = { authenticator: 'ticket' }
+  const authenticators = { ticket: {
+    async sign(ctx) { signed.push([ctx.origin, ctx.group]); ctx.headers.set(key, ticket) },
+    async authenticate(ctx) {
+      if (ctx.headers.get(key) !== ticket) throw new Error('private credential detail')
+    }
+  } }
+  let served = 0, peer, server
+  const app = createDubbo({ application: { name }, registry, authenticators,
+    protocol: { tri: { host, port: 0, httpJson: { port: 0 } } }
+  }).publish(service, { unary(input) { served++; return { ...input, text: 'js:' + input.text } },
+    async *serverStream(input) { served++; yield input }
+  }, { group: name, version: serviceVersion, auth })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry, authenticators,
+    onEvent(e) { if (e.type === 'failback') jobs.push(e) } })
+  try {
+    await Promise.all([reader.start(), app.start()])
+    const ref = { providedBy: name, group: name, version: serviceVersion }
+    const [first] = await reader.subscribe(service, ref).ready(5000)
+    assert.doesNotMatch(JSON.stringify(first.service), /interop-fixture-ticket|x-dubbo-test-ticket/)
+    const unsigned = reader.reference(service, ref)
+    assert.throws(() => reader.reference(service, { ...ref, auth: { authenticator: 'missing' } }), { code: Code.InvalidArgument })
+    await assert.rejects(unsigned.serverStream({})[Symbol.asyncIterator]().next(),
+      e => e.code === Code.Unauthenticated && !e.message.includes('private credential'))
+    assert.equal(served, 0)
+    const json = await fetch(first.url.replace(/:\d+$/, ':' + app.address().httpJsonPort) + '/' + service.typeName + '/Unary', {
+      method: 'POST', headers: { 'content-type': 'application/json', [key]: ticket,
+        'tri-service-version': serviceVersion, 'tri-service-group': name }, body: '{"text":"browser"}'
+    })
+    assert.equal(json.status, 200)
+    assert.equal((await json.json()).text, 'js:browser')
+    peer = java('consumer-custom', zookeeperAddress, name + '-consumer', 'local', '0', name)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+    const target = name + '-java'
+    const remote = { group: target, providedBy: target, version: serviceVersion }
+    const deferred = reader.referenceJava(legacy, { ...remote, auth, encoding: 'wrapper',
+      idempotent: true, waitForReady: false, cluster: 'failback', retries: 10, failbackDelayMs: 1300 })
+    await assert.rejects(deferred.describe('invalid ack', 1), { code: Code.InvalidArgument })
+    assert.equal(await deferred.describe('replay on JVM', 1, { failbackResult: () => 'pending' }), 'pending')
+    assert.equal(jobs.at(-1)?.phase, 'queued')
+    server = java('provider-custom', zookeeperAddress, target, 'local', String(await freePort()), target)
+    assert.equal(await server.waitFor('DISCOVERY_READY'), version)
+    await eventually(() => jobs.some(e => e.phase === 'succeeded'), 14500)
+    assert.equal((await reader.reference(service, { ...remote, auth }).unary({ text: 'hello' })).text, 'java:hello')
+    await assert.rejects(reader.reference(service, remote).unary({}))
+    for (const encoding of ['wrapper', 'http-json']) {
+      assert.match(await reader.referenceJava(legacy, { ...remote, encoding, auth }).describe('signed', 1), /signed/)
+      await assert.rejects(reader.referenceJava(legacy, { ...remote, encoding }).describe('unsigned', 1))
+    }
+    assert.equal(signed.length, 4)
+    assert.ok(signed.every(([origin, group]) => /^https?:\/\//.test(origin) && group === target))
+
+    const trace = []
+    const merged = reader.reference(service, { providedBy: [name, target], group: name + ',' + target,
+      version: serviceVersion, cluster: 'mergeable', auth, idempotent: true,
+      merger: values => ({ text: values.map(v => v.text).sort().join('|') }), onSelection: e => trace.push(e) })
+    const all = reader.subscribe(service, { providedBy: [name, target], group: '*', version: serviceVersion })
+    await eventually(() => new Set(all.current().map(e => e.service.group)).size === 2)
+    // Warm up the independent reference directory before requiring both groups.
+    await eventually(async () => (await merged.unary({ text: 'both' })).text === 'java:both|js:both')
+    assert.ok(trace.filter(e => e.phase === 'dispatch').some(e => e.group === target))
+    assert.doesNotMatch(JSON.stringify(trace), /interop-fixture-ticket|x-dubbo-test-ticket/)
+    all.close()
+    const renamed = name + '-new'
+    await app.service(service, ref).reexport({ group: renamed, path: 'interop/renamed', javaDiscoveryAlias: true })
+    peer = java('consumer-custom', zookeeperAddress, name + '-new-consumer', 'local', '0', renamed)
+    assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+    await peer.finished()
+  } finally { await Promise.all([server?.stop(), peer?.stop(), reader.close(), app.close()]) }
+})
+
+test('mergeable selects one replica per group and reports physical selections', { timeout: 12000 }, async () => {
+  const calls = [], trace = [], signed = []
+  const make = name => createDubbo({ application: { name }, protocol: { tri: { host: '127.0.0.1', port: 0 } } })
+  const impl = (group, label) => ({ unary(input) {
+    calls.push(label)
+    if (input.text === 'all' || input.text === 'partial' && group === 'red') throw new DubboError('offline', Code.Unavailable)
+    if (input.text === 'forbidden' && group === 'red') throw new DubboError('denied', Code.PermissionDenied)
+    return { text: label }
+  } })
+  const a = make('merge-shared').publish(service, impl('blue', 'b1'), { group: 'blue' })
+    .publish(service, impl('red', 'r1'), { group: 'red' })
+  const b = make('merge-replica').publish(service, impl('blue', 'b2'), { group: 'blue' })
+  const reader = createDubbo({ application: { name: 'merge-client' }, authenticators: {
+    local: { sign(ctx) { signed.push(ctx.group); ctx.headers.set('x-fixture-ticket', 'demo-ticket') } }
+  } })
+  try {
+    await Promise.all([reader.start(), a.start(), b.start()])
+    const direct = (app, group) => 'tri://127.0.0.1:' + app.address().port + '/' + service.typeName + '?group=' + group
+    const options = { url: [direct(a, 'blue'), direct(b, 'blue'), direct(a, 'red')], group: '*',
+      idempotent: true, cluster: 'mergeable', auth: { authenticator: 'local' },
+      loadbalance: ({ candidates }) => candidates[0].url,
+      onSelection(evt) { trace.push(evt); throw new Error('diagnostics cannot fail the call') } }
+    const client = reader.reference(service, options)
+    assert.equal((await client.unary({})).text, 'b1')
+    assert.deepEqual(calls.splice(0), ['b1']); trace.length = 0; signed.length = 0
+    const merger = values => ({ text: values.map(v => v.text).join('+') })
+    const policies = []
+    assert.equal((await client.unary({}, { merger, onPolicy: policy => policies.push(policy) })).text, 'b1+r1')
+    assert.deepEqual(policies[0].merger, { source: 'call', key: 'merger', value: 'custom' })
+    assert.deepEqual(calls.splice(0).sort(), ['b1', 'r1'])
+    assert.deepEqual(signed.sort(), ['blue', 'red'])
+    for (const phase of ['selected', 'dispatch', 'response']) {
+      const events = trace.filter(e => e.phase === phase)
+      assert.deepEqual(events.map(e => e.selection).sort(), [1, 2])
+      assert.deepEqual(events.map(e => e.group).sort(), ['blue', 'red'])
+      assert.equal(new Set(events.map(e => e.origin)).size, 1)
+      assert.ok(events.every(e => e.directorySize === 3 && e.routed === 3 && e.eligible === 3))
+    }
+    assert.doesNotMatch(JSON.stringify(trace), /x-fixture-ticket|demo-ticket|\?group=/)
+    assert.equal((await client.unary({ text: 'partial' }, { merger, mergeErrors: 'skip' })).text, 'b1')
+    await assert.rejects(client.unary({ text: 'partial' }, { merger }), { code: Code.Unavailable })
+    await assert.rejects(client.unary({ text: 'all' }, { merger, mergeErrors: 'skip' }), { code: Code.Unavailable })
+    await assert.rejects(client.unary({ text: 'forbidden' }, { merger, mergeErrors: 'skip' }), { code: Code.PermissionDenied })
+    await assert.rejects(client.unary({}, { merger, idempotent: false }), { code: Code.InvalidArgument })
+  } finally { await Promise.all([a.close(), b.close(), reader.close()]) }
+})
+
+test('failback bounds, snapshots, retries and cancels deferred unary RPCs', { timeout: 15000 }, async () => {
+  const jobs = [], trace = [], received = []
+  let status = Code.Unavailable
+  const app = createDubbo({ application: { name: 'defer-provider' }, protocol: { tri: { host: '127.0.0.1', port: 0 } } })
+    .publish(service, { unary(input, ctx) {
+      received.push([input.text, ctx.requestHeader.get('x-original')])
+      if (status) throw new DubboError('provider refusal', status)
+      return input
+    } })
+  const reader = createDubbo({ application: { name: 'defer-client' },
+    onEvent(e) { if (e.type === 'failback') jobs.push(e) }, onSelection: e => trace.push(e) })
+  try {
+    await Promise.all([reader.start(), app.start()])
+    const ref = { url: 'http://127.0.0.1:' + app.address().port, idempotent: true, cluster: 'failback',
+      failbackTasks: 1, failbackDelayMs: 200, retries: 2, failbackResult: () => ({ text: 'queued' }) }
+    const client = reader.reference(service, ref)
+    const input = { text: 'first' }, headers = { 'x-original': 'before' }
+    const policies = []
+    assert.equal((await client.unary(input, { headers, onPolicy: policy => policies.push(policy) })).text, 'queued')
+    assert.deepEqual(policies[0].failbackTasks, { source: 'reference', key: 'failbackTasks', value: 1 })
+    assert.equal(policies[0].failbackDelayMs.value, 200)
+    input.text = 'changed'; headers['x-original'] = 'after'
+    let acknowledgements = 0
+    await assert.rejects(client.unary({ text: 'full' }, { failbackResult() { acknowledgements++; return {} } }),
+      { code: Code.ResourceExhausted })
+    assert.equal(acknowledgements, 0)
+    status = 0
+    await eventually(() => jobs.some(e => e.phase === 'succeeded'))
+    assert.deepEqual(received, [['first', 'before'], ['full', null], ['first', 'before']])
+    assert.deepEqual(jobs.map(e => [e.phase, e.attempt]), [['queued', 0], ['retry', 1], ['succeeded', 1]])
+    assert.equal(new Set(jobs.map(e => e.job)).size, 1)
+    assert.ok(trace.some(e => e.background && e.phase === 'dispatch' && e.job === jobs[0].job))
+    assert.ok(trace.some(e => !e.background && e.callId === jobs[0].callId))
+    assert.equal((await client.unary({ text: 'live' })).text, 'live')
+    jobs.length = 0; status = Code.PermissionDenied
+    await assert.rejects(client.unary({}), { code: Code.PermissionDenied })
+    status = Code.Unavailable
+    await assert.rejects(client.unary({}, { retries: 0 }), /provider refusal/)
+    await assert.rejects(client.unary({}, { idempotent: false }), { code: Code.InvalidArgument })
+    await assert.rejects(client.serverStream({})[Symbol.asyncIterator]().next(), { code: Code.InvalidArgument })
+    assert.equal(jobs.length, 0)
+    await client.unary({}, { failbackDelayMs: 20 })
+    await eventually(() => jobs.some(e => e.phase === 'exhausted'))
+    assert.deepEqual(jobs.map(e => e.phase), ['queued', 'retry', 'retry', 'exhausted'])
+    jobs.length = 0
+    const cancel = new AbortController()
+    await client.unary({}, { signal: cancel.signal }); cancel.abort()
+    await eventually(() => jobs.at(-1)?.phase === 'canceled')
+    jobs.length = 0
+    await client.unary({}); reader.releaseReference(client)
+    await eventually(() => jobs.at(-1)?.phase === 'canceled')
+    assert.equal(jobs.length, 2)
+    jobs.length = 0
+    const last = reader.reference(service, ref)
+    await last.unary({})
+    await reader.close()
+    assert.deepEqual(jobs.map(e => e.phase), ['queued', 'canceled'])
+  } finally { await Promise.all([reader.close(), app.close()]) }
+})
+
+test('service reexport drains, changes identity and policy, preserves visibility, and rolls back failed publication', { timeout: 22000 }, async () => {
+  const name = 'dj-reexport-' + suffix
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 60 } }
+  let unblock, entered = false
+  const gate = new Promise(resolve => { unblock = resolve })
+  const auth = { username: 'fixture', password: 'local-only' }
+  const app = createDubbo({ application: { name, metadataType: 'remote' }, registry, protocol: { tri: { host, port: 0 } } })
+    .publish(service, { async unary(input) {
+      if (input.text === 'hold') { entered = true; await gate }
+      return input
+    } }, { group: 'v1', weight: 5 })
+    .publish(service, { unary: () => ({ text: 'sibling' }) }, { group: 'sibling' })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  try {
+    await Promise.all([app.start(), reader.start()])
+    const view = reader.subscribe(service, { group: '*', providedBy: name })
+    const endpoint = group => view.current().find(e => e.service.group === group)
+    await eventually(() => endpoint('v1') && endpoint('sibling'))
+    const origin = endpoint('v1').url
+    const client = (group, extra = {}) => reader.reference(service, { url: origin, group, ...extra })
+    const old = client('v1'), sibling = client('sibling'), handle = app.service(service, { group: 'v1' })
+    await assert.rejects(handle.reexport({ group: 'sibling' }), { code: Code.AlreadyExists })
+    await assert.rejects(handle.reexport({ protocol: 'other' }), { code: Code.InvalidArgument })
+    const pending = old.unary({ text: 'hold' }, { timeoutMs: 8000 })
+    await eventually(() => entered)
+    await assert.rejects(handle.reexport({ group: 'discarded' }, 60), { code: Code.DeadlineExceeded })
+    assert.equal((await old.unary({ text: 'ok' })).text, 'ok')
+    const update = handle.reexport({ group: 'v2', path: 'example/renamed', weight: 77, auth })
+    await eventually(() => !endpoint('v1') && !endpoint('v2'))
+    assert.equal((await sibling.unary({})).text, 'sibling')
+    unblock()
+    assert.equal((await pending).text, 'hold'); await update
+    await eventually(() => endpoint('v2')?.service.params.weight === '77')
+    assert.equal(endpoint('v2').service.path, 'example/renamed')
+    assert.equal(endpoint('v2').url, origin)
+    assert.equal(handle, app.service(service, { group: 'v2' }))
+    await assert.rejects(old.unary({}))
+    const fresh = extra => reader.reference(service, { providedBy: name, group: 'v2', ...extra })
+    await assert.rejects(fresh({}).unary({}), { code: Code.Unauthenticated })
+    const signed = fresh({ auth })
+    assert.equal((await signed.unary({ text: 'new' })).text, 'new')
+    const [lease] = app.registrations, original = lease.update
+    let count = 0
+    lease.update = async (...args) => { await original(...args); if (++count === 2) throw new Error('replacement ack lost') }
+    await assert.rejects(handle.reexport({ path: 'example/failed' }), /replacement ack lost/)
+    lease.update = original
+    await eventually(() => endpoint('v2')?.service.path === 'example/renamed')
+    assert.equal((await signed.unary({ text: 'restored' })).text, 'restored')
+    await handle.unregister()
+    await eventually(() => !endpoint('v2'))
+    await handle.reexport({ weight: 10 })
+    assert.equal(endpoint('v2'), undefined)
+    await handle.register()
+    await eventually(() => endpoint('v2')?.service.params.weight === '10')
+    await handle.unexport()
+    await handle.reexport({ group: 'final' })
+    assert.equal(app.status().services.find(s => s.group === 'final').phase, 'unexported')
+    await handle.restore()
+    await eventually(() => endpoint('final') && !endpoint('v2'))
+    assert.equal((await sibling.unary({})).text, 'sibling')
+    view.close()
+  } finally { unblock(); await Promise.all([reader.close(), app.close()]) }
+})
+
+test('refreshExport follows service properties, retains the route on invalid input and respects typed identity', { timeout: 30000 }, async () => {
+  const name = 'dj-export-rules-' + suffix, file = name + '.properties'
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 60 } }
+  const prefix = 'dubbo.service.' + service.typeName + '.'
+  const put = (group, path) => java('put-zookeeper-config', zookeeperAddress, name, file,
+    [prefix + 'group=' + group, prefix + 'path=' + path, prefix + 'version=remote'].join('\n')).finished()
+  const errors = []
+  const app = createDubbo({ application: { name, metadataType: 'remote' }, registry,
+    configCenter: { registry: 'main', configFile: file }, onError: e => errors.push(e),
+    protocol: { tri: { host, port: 0 } }
+  }).publish(service, { unary: input => input }, { refreshExport: true, version: 'fixed', token: true })
+  const reader = createDubbo({ application: { name: name + '-reader' }, registry })
+  try {
+    await put('blue', 'rpc/blue')
+    await Promise.all([app.start(), reader.start()])
+    const view = reader.subscribe(service, { providedBy: name, group: '*', version: '*' })
+    const [first] = await view.ready(5000)
+    assert.equal(first.service.path, 'rpc/blue')
+    const handle = app.service(service, { group: 'blue', version: 'fixed' })
+    await put('green', 'rpc/green')
+    await eventually(() => view.current().length === 1 && view.current()[0].service.path === 'rpc/green')
+    const current = view.current()[0]
+    assert.equal(current.service.group, 'green')
+    assert.equal(current.service.version, 'fixed')
+    assert.equal(current.service.params.token, first.service.params.token)
+    assert.equal(handle, app.service(service, { group: 'green', version: 'fixed' }))
+    const client = reader.reference(service, { group: 'green', version: 'fixed', providedBy: name })
+    assert.equal((await client.unary({ text: 'after' })).text, 'after')
+    await put('bad', '../invalid')
+    await eventually(() => errors.length > 0)
+    assert.equal((await client.unary({ text: 'retained' })).text, 'retained')
+    await java('delete-zookeeper-config', zookeeperAddress, name, file).finished()
+    await eventually(() => view.current().length === 1 && !view.current()[0].service.group)
+    assert.equal(view.current()[0].service.path, service.typeName)
+    view.close()
+  } finally { await Promise.all([reader.close(), app.close()]) }
+})
+
+test('mergeable combines Java List and Map replies from two live service groups', { timeout: 42000 }, async () => {
+  const name = 'dj-group-java-' + suffix, groups = [name + '-a', name + '-b']
+  const registry = { main: { address: zookeeperAddress, pollIntervalMs: 70 } }
+  const collections = defineJavaInterface(legacy.name, {
+    echoList: javaUnary({ method: 'echoList', parameterTypes: ['java.util.List'], returnType: 'java.util.List' }),
+    echoMap: javaUnary({ method: 'echoMap', parameterTypes: ['java.util.Map'], returnType: 'java.util.Map' })
+  })
+  const app = createDubbo({ application: { name }, registry }), peers = []
+  try {
+    await app.start()
+    for (const group of groups) {
+      const peer = java('provider', zookeeperAddress, group, 'local', String(await freePort()), group)
+      peers.push(peer)
+      assert.equal(await peer.waitFor('DISCOVERY_READY'), version)
+    }
+    const identity = { group: groups.join(','), version: serviceVersion, providedBy: groups }
+    const view = app.subscribe({ name: legacy.name }, identity)
+    await eventually(() => view.current().length === 2)
+    for (const encoding of ['wrapper', 'http-json']) {
+      const trace = []
+      const client = app.referenceJava(collections, { ...identity, encoding, idempotent: true, cluster: 'mergeable',
+        onSelection: e => trace.push(e), methods: { echoList: { merger: 'default' }, echoMap: { merger: 'map' } } })
+      await eventually(async () => (await client.echoList(['one', 'two'])).length === 4)
+      trace.length = 0
+      assert.deepEqual(await client.echoList(['one', 'two']), ['one', 'two', 'one', 'two'])
+      assert.deepEqual(await client.echoList(['single'], { merger: false, onSelection() {} }), ['single'])
+      assert.deepEqual(Object.entries(await client.echoMap({ order: 'ok' })), [['order', 'ok']])
+      for (const method of ['echoList', 'echoMap']) {
+        assert.deepEqual(trace.filter(e => e.method === method && e.phase === 'dispatch').map(e => e.group).sort(), groups)
+      }
+    }
+    view.close()
+  } finally { await Promise.all([app.close(), ...peers.map(p => p.stop())]) }
+})

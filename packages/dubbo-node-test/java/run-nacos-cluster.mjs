@@ -375,7 +375,7 @@ DELETE FROM "roles" WHERE "username" = 'nacos' AND "role" = 'ROLE_ADMIN';
         'POSTGRES_PASSWORD',
         '-p',
         `${host}::5432`,
-        'postgres:16-alpine'
+        process.env.DUBBO_NACOS_POSTGRES_IMAGE || 'postgres:16-alpine'
       ],
       {
         env: { ...process.env, POSTGRES_PASSWORD: databasePassword },

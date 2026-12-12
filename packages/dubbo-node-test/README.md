@@ -52,6 +52,86 @@ to verify `providedBy`, exclusions, connection readiness and a custom load
 balancer. The provider-property case makes a real Java consumer call a JS
 service exported with Java-style deprecation and retry metadata.
 
+The startup cases use a Java fixture to update ZooKeeper properties, check
+named templates and property removal, and start two mutually dependent Node
+applications. They also verify rollback, manual registration, direct access,
+and retry counts observed by HTTP/2 servers that disconnect after dispatch.
+Run them from the workspace root after building the SDK and the generator.
+
+```sh
+DUBBO_JAVA_VERSION=3.3.7 node --test \
+  --test-name-pattern='Java startup|manual registration|Java failover defaults|named provider and consumer|reference startup|closing during the startup|closing an application cancels|checked Triple and HTTPS' \
+  packages/dubbo-node-test/java/discovery.mjs
+```
+
+The [wire fixture](java/src/main/proto/wire.proto) uses distinct IDL and
+Java packages. The path tests start both Java providers and consumers, check
+native stubs, Java POJO Wrapper and JSON routes, local and remote metadata,
+TLS, and reject invalid or conflicting routes before export. To run just
+these cases from the workspace root:
+
+```sh
+for version in 3.3.7 3.3.0; do
+  DUBBO_JAVA_VERSION="$version" node --test --test-name-pattern='service paths' \
+    packages/dubbo-node-test/java/discovery.mjs || exit 1
+done
+```
+
+The [configurator fixture](java/src/main/java/org/apache/dubbo/js/interop/ConfiguratorVectors.java)
+uses the Java release's ConfigParser, Configurator ordering and service
+affinity router. The discovery tests use a separate JVM to publish, replace
+and delete rules in ZooKeeper while Node clients have live subscriptions
+and streams. A separate ZooKeeper process hosts the configuration center for
+the outage case. It stops for longer than the session timeout while two
+services continue using their last valid rules. After restart the test swaps
+the disabled service, removes the rules and checks watch counts. Java 3.3.0
+lacks the service affinity router, so the Java affinity vector is skipped.
+
+```sh
+DUBBO_JAVA_VERSION=3.3.7 node --test \
+  --test-name-pattern='configurator vectors|configurators update|configurators retain|Java affinity vectors|service affinity respects' \
+  packages/dubbo-node-test/java/discovery.mjs
+```
+
+The provider tests use the Java parser against a provider URL, then check
+the same policy through real ZooKeeper discovery, HTTP JSON deadlines and a
+live Triple stream. They cover local and remote metadata, invalid documents,
+withdrawal, unexport, restoration and removal. The same selection checks
+listener registration, the Java defaults preset and scoped observers.
+
+```sh
+for version in 3.3.7 3.3.0; do
+  DUBBO_JAVA_VERSION="$version" node --test \
+    --test-name-pattern='provider configurators|protocol registration and external|scoped RPC observers|RPC observers pair|named provider and consumer|Java startup|manual registration|Java failover defaults|configurator vectors|configurators update|configurators retain|ZooKeeper service lifecycle|^service lifecycle|service paths resolve named|endpoint-scoped actives|method-scoped executes|provider timeout covers endpoint' \
+    packages/dubbo-node-test/java/discovery.mjs || exit 1
+done
+```
+
+The [registry fixture](java/src/main/java/org/apache/dubbo/js/interop/RegistryVectors.java)
+invokes the release's ZoneAwareClusterInvoker. Two ZooKeeper roots exercise
+overlapping addresses, forced zones and recovery. A controlled HTTP server
+tests transient Nacos empty lists, explicit removals and failed confirmations.
+
+```sh
+for version in 3.3.7 3.3.0; do
+  DUBBO_JAVA_VERSION="$version" node --test \
+    --test-name-pattern='Java registry vectors|zone-aware references|Nacos empty protection|aborting a directory waiter|reference refresh switches|directory changes honor' \
+    packages/dubbo-node-test/java/discovery.mjs || exit 1
+done
+```
+
+The metadata cases use embedded ZooKeeper and temporary encrypted files.
+They inject failures after individual writes, remove records, and start a
+[new Node process](java/isolated-consumer.mjs) to call the provider without a
+second metadata fetch. A separate case holds back live confirmation to check
+that cached mappings alone cannot authorize traffic.
+
+```sh
+DUBBO_JAVA_VERSION=3.3.7 node --test \
+  --test-name-pattern='metadata reporting|metadata report retry|encrypted discovery cache|manual registration' \
+  packages/dubbo-node-test/java/discovery.mjs
+```
+
 The [Java interoperability workflow](../../.github/workflows/java-interop.yml)
 runs both releases with embedded ZooKeeper and an authenticated Nacos 3.2.4
 cluster backed by PostgreSQL. Supply `java_runtime_version` on a manual
@@ -59,6 +139,7 @@ workflow run to include strict TLS discovery on the 3.3.7 fixture.
 
 To run the same suite locally on macOS or Linux, use Docker and the extracted
 [Nacos 3.2.4 distribution](https://github.com/alibaba/nacos/releases/tag/3.2.4).
+Set `DUBBO_NACOS_POSTGRES_IMAGE` to use a local PostgreSQL image instead of the default `postgres:16-alpine`.
 The runner starts three local Nacos members and a PostgreSQL container, creates
 scoped test accounts, and confirms Naming replication with a temporary
 instance before starting the suite. It stops those resources when the suite
@@ -79,6 +160,37 @@ DUBBO_NACOS_HOME=/path/to/nacos DUBBO_JAVA_VERSION=3.3.7 \
 The members use HTTP ports 19010, 19020, and 19030 by default. Use
 `DUBBO_NACOS_FIXTURE_PORT` to select a different starting port for a parallel
 run. Pass Node test options after `--` to run only matching discovery cases.
+
+For focused reruns after rebuilding the workspace, select the RPC and lifecycle cases from the repository root.
+
+```sh
+node --test --test-name-pattern='service lifecycle|managed Triple|private Triple sessions|RPC observers|RPC telemetry|unary policies validate' packages/dubbo-node-test/java/discovery.mjs
+node --test --test-name-pattern='Hessian2|Java.interface' packages/dubbo-node-test/java/interop.mjs
+```
+
+The service lifecycle cases check registry withdrawal, direct access, in-flight
+streams, rollback after a lost acknowledgement and Java discovery after
+restoration. Set the Nacos fixture address to include its variant. The RPC
+cases check retry counts, cancellation before dispatch and during a live
+stream, failing exporters, per-tenant cache isolation and fallback failures.
+The telemetry case uses an in-memory exporter in a fresh process so other
+tests cannot replace its global providers. It needs no external collector.
+The Wrapper cases cover decode budgets on both Java versions. Byte vectors
+target the pinned 3.3.7 serializer.
+
+### Diagnose HTTP/2 stream reuse
+
+Run the [single-stream regression](http2-early-response.mjs) after building
+the SDK. Use Node.js 26 to exercise the immediate reuse guard. Each round
+opens a new session with a one-stream limit and sends two POST requests. The
+test compares a server that waits for request EOF with one that replies early.
+The native early-response run reports reset codes for comparison. The SDK
+must reuse the same session with zero resets, even with no pending queue.
+
+```sh
+node --test packages/dubbo-node-test/http2-early-response.mjs
+DUBBO_HTTP2_REUSE_ROUNDS=3000 node --test packages/dubbo-node-test/http2-early-response.mjs
+```
 
 The discovery suite also covers delayed service export under the same
 application instance, including two aliases of the same Nacos cluster and
@@ -345,6 +457,32 @@ node --test \
   packages/dubbo-node-test/java/discovery.mjs
 ```
 
+### Provider governance, authentication and RPC policies
+
+From the repository root, build the SDK first. Run the following with
+`DUBBO_JAVA_VERSION` set to `3.3.7` or `3.3.0`. The first command starts
+the embedded ZooKeeper fixture and Java peers for Basic authentication and
+configuration updates. Filter and cluster cases use local Node providers.
+
+```sh
+export DUBBO_JAVA_VERSION=3.3.7
+node --test --test-name-pattern='RPC Basic authentication|RPC filters gate|RPC observers pair|forking and broadcast|call policy diagnostics' packages/dubbo-node-test/java/discovery.mjs
+
+DUBBO_NACOS_HOME=/path/to/unpacked/nacos \
+DUBBO_NACOS_POSTGRES_IMAGE=postgres:17-alpine \
+node packages/dubbo-node-test/java/run-nacos-cluster.mjs \
+  --test-name-pattern='Nacos 3.2 rapid revision|Nacos 3.2 provider governance|Nacos service lifecycle|Nacos re-registers'
+```
+
+Use the Nacos 3.2.4 distribution and Docker for the second command. It starts
+three authenticated members. Eight publishers alternate between two real
+revisions for 48 transitions. A loopback proxy separately rejects the provider's
+configuration reads, then only metadata writes. The assertions cover last
+valid state, pending revisions, superseding a failed update, deletion,
+withdrawal, recovery, and Java discovery. A separate ZooKeeper subscriber
+checks that its registry receives newer revisions during the Nacos write
+failure. The two readers must agree on the recovered revision.
+
 ## Canary rollback under load
 
 Run an open-loop Triple workload before publishing a JS canary, while Java and
@@ -422,3 +560,19 @@ temporary consumer directory. It loads both module formats, type-checks the two
 formats and the generated Protobuf service code, then bundles the installed Web
 entry points. The Java protocol suite uses the installed packages and
 generators. Set `DUBBO_JAVA_VERSION` to choose the Java release.
+
+### Group merging, custom authentication, failback and service re-export
+
+From the repository root after building the workspace, run the focused matrix
+with the Java fixture prerequisites above. Each run starts an embedded ZooKeeper.
+
+```sh
+for version in 3.3.0 3.3.7; do
+  DUBBO_JAVA_VERSION="$version" node --test --test-reporter=spec \
+    --test-name-pattern='named RPC authenticators|^mergeable|^failback bounds|^service reexport|^refreshExport|unary calls explicitly unprocessed' \
+    packages/dubbo-node-test/java/discovery.mjs || exit 1
+done
+```
+
+The Java fixture includes a test-only `Authenticator` SPI. It exercises signing in both directions, managed Java Hessian and HTTP JSON, a group merge across JS and Java, deferred Java invocation and rediscovery after changing the JS group. Separate cases check queue capacity, payload snapshots, cancellation, per-selection events, drain timeouts, lost registry acknowledgements and rejected property changes.
+The Nacos cluster command above accepts `--test-name-pattern='Nacos 3.2 provider governance'` to verify a group change across Nacos and ZooKeeper.

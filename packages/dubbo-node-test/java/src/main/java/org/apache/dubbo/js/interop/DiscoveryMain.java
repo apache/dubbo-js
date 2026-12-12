@@ -24,6 +24,7 @@ import com.alibaba.nacos.api.config.ConfigService;
 
 import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.stream.StreamObserver;
+import org.apache.dubbo.config.AbstractInterfaceConfig;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ConfigCenterConfig;
 import org.apache.dubbo.config.MetadataReportConfig;
@@ -54,10 +55,32 @@ import java.util.List;
 import java.util.Properties;
 
 public final class DiscoveryMain {
+    private static boolean rpcAuth;
+    private static boolean customAuth;
     private static final String SERVICE_VERSION = "2.1.0";
 
     public static void main(String[] args) throws Exception {
         String role = args[0];
+        if (role.equals("registry-vectors")) {
+            RegistryVectors.run();
+            return;
+        }
+        if (role.equals("affinity-vectors")) {
+            ConfiguratorVectors.affinity();
+            return;
+        }
+        if (role.equals("configurator-vectors")) {
+            ConfiguratorVectors.run(args);
+            return;
+        }
+        if (role.equals("hash-vectors")) {
+            HashVectors.run(args);
+            return;
+        }
+        if (role.equals("limit-vectors")) {
+            LimitVectors.run();
+            return;
+        }
         if (role.equals("zookeeper")) {
             System.setProperty("zookeeper.admin.enableServer", "false");
             System.setProperty("zookeeper.4lw.commands.whitelist", "wchp");
@@ -80,8 +103,8 @@ public final class DiscoveryMain {
             runEnsemble();
             return;
         }
-        if (role.equals("put-zookeeper-config")) {
-            writeConfig(args[1], args[2], args[3], args[4]);
+        if (role.equals("put-zookeeper-config") || role.equals("delete-zookeeper-config")) {
+            writeConfig(args[1], args[2], args[3], role.startsWith("delete-") ? null : args[4]);
             return;
         }
         if (role.equals("nacos-mapping-cas")) {
@@ -116,8 +139,21 @@ public final class DiscoveryMain {
             metadataReport.setAddress(metadataAddress);
             bootstrap.metadataReport(metadataReport);
         }
-        if (role.equals("provider")) {
+        customAuth = role.equals("provider-custom") || role.equals("consumer-custom");
+        rpcAuth = customAuth || role.equals("provider-basic") || role.equals("consumer-basic");
+        if (role.equals("provider-basic") || role.equals("provider-custom")) {
+            provide(bootstrap, port, group, null, null, true, null);
+        } else if (role.equals("provider")) {
             provide(bootstrap, port, group, args.length > 6 ? args[6] : null, args.length > 7 ? args[7] : null, false, null);
+        } else if (role.equals("provider-path")) {
+            providePaths(bootstrap, port, group, args[6]);
+        } else if (role.equals("consumer-path")) {
+            consumePath(bootstrap, group);
+        } else if (role.equals("provider-token")) {
+            ProviderConfig defaults = new ProviderConfig();
+            defaults.setToken(args[6]);
+            bootstrap.provider(defaults);
+            provide(bootstrap, port, group, null, null, true, null);
         } else if (role.equals("provider-roundrobin")) {
             provide(bootstrap, port, group, null, null, false, "roundrobin");
         } else if (role.equals("provider-policy")) {
@@ -133,7 +169,7 @@ public final class DiscoveryMain {
             provide(bootstrap, port, group, null, null, true, null);
         } else if (graceful) {
             provide(bootstrap, port, group, null, null, false, null);
-        } else if (role.equals("consumer")) {
+        } else if (role.equals("consumer") || role.equals("consumer-basic") || role.equals("consumer-custom")) {
             consume(bootstrap, group, "js", null, false);
         } else if (role.equals("consumer-adaptive-feedback")) {
             consume(bootstrap, group, "js", null, false, true);
@@ -221,12 +257,74 @@ public final class DiscoveryMain {
                 address.substring("zookeeper://".length()), new RetryOneTime(150))) {
             client.start();
             String path = "/dubbo/config/" + group + "/" + key;
+            if (content == null) {
+                client.delete().forPath(path);
+                return;
+            }
             byte[] data = content.getBytes(StandardCharsets.UTF_8);
             if (client.checkExists().forPath(path) == null) {
                 client.create().creatingParentsIfNeeded().forPath(path, data);
             } else {
                 client.setData().forPath(path, data);
             }
+        }
+    }
+
+    private static void providePaths(DubboBootstrap bootstrap, int port, String group, String context) {
+        ProtocolConfig protocol = new ProtocolConfig("tri", port);
+        protocol.setSerialization("hessian2");
+        if (!context.isEmpty()) protocol.setContextpath(context);
+        ServiceConfig<WireInterop> service = new ServiceConfig<>();
+        service.setInterface(WireInterop.class);
+        service.setGroup(group);
+        service.setVersion(SERVICE_VERSION);
+        service.setRef(new DubboWireInteropTriple.WireInteropImplBase() {
+            @Override
+            public Payload unary(Payload request) {
+                return request.toBuilder().setText("wire:" + request.getText()).build();
+            }
+
+            @Override
+            public void serverStream(Payload request, StreamObserver<Payload> responses) {
+                responses.onNext(unary(request));
+                responses.onCompleted();
+            }
+        });
+        ServiceConfig<LegacyService> legacy = new ServiceConfig<>();
+        legacy.setInterface(LegacyService.class);
+        legacy.setGroup(group);
+        legacy.setVersion(SERVICE_VERSION);
+        legacy.setPath("billing");
+        legacy.setRef(new InteropMain.LegacyProvider());
+        bootstrap.protocol(protocol).service(service).service(legacy).start();
+        try {
+            for (ServiceConfig<?> exported : List.of(service, legacy)) {
+                exported.getExportedUrls().stream().filter(url -> "tri".equals(url.getProtocol()))
+                        .forEach(url -> System.out.println("EXPORTED_PATH " + url.getServiceInterface() + " " + url.getPath()));
+            }
+            System.out.println("DISCOVERY_READY " + Version.getVersion());
+            bootstrap.await();
+        } finally {
+            bootstrap.stop();
+        }
+    }
+
+    private static void consumePath(DubboBootstrap bootstrap, String group) {
+        ReferenceConfig<WireInterop> reference = new ReferenceConfig<>();
+        reference.setInterface(WireInterop.class);
+        reference.setGroup(group);
+        reference.setVersion(SERVICE_VERSION);
+        reference.setProtocol("tri");
+        reference.setCheck(true);
+        reference.setTimeout(5000);
+        reference.setRetries(0);
+        try {
+            bootstrap.reference(reference).start();
+            Payload result = reference.get().unary(Payload.newBuilder().setText("java").build());
+            if (!result.getText().equals("js:java")) throw new AssertionError(result);
+            System.out.println("DISCOVERY_OK " + Version.getVersion());
+        } finally {
+            bootstrap.stop();
         }
     }
 
@@ -243,6 +341,7 @@ public final class DiscoveryMain {
         }
         ServiceConfig<TripleInterop> service = new ServiceConfig<>();
         service.setInterface(TripleInterop.class);
+        if (rpcAuth) configureAuth(service);
         service.setGroup(group);
         service.setVersion(SERVICE_VERSION);
         if (loadBalance != null) {
@@ -294,6 +393,7 @@ public final class DiscoveryMain {
         });
         ServiceConfig<LegacyService> legacy = new ServiceConfig<>();
         legacy.setInterface(LegacyService.class);
+        if (rpcAuth) configureAuth(legacy);
         legacy.setGroup(group);
         legacy.setVersion(SERVICE_VERSION);
         legacy.setRef(new InteropMain.LegacyProvider());
@@ -323,6 +423,7 @@ public final class DiscoveryMain {
             throws IOException {
         ReferenceConfig<TripleInterop> reference = new ReferenceConfig<>();
         reference.setInterface(TripleInterop.class);
+        if (rpcAuth) configureAuth(reference);
         reference.setGroup(group);
         reference.setVersion(SERVICE_VERSION);
         reference.setProtocol("tri");
@@ -358,6 +459,14 @@ public final class DiscoveryMain {
         } finally {
             bootstrap.stop();
         }
+    }
+
+    private static void configureAuth(AbstractInterfaceConfig config) {
+        config.setAuth(true);
+        config.setAuthenticator(customAuth ? "fixture" : "basic");
+        if (customAuth) return;
+        config.setUsername("fixture-user");
+        config.setPassword("fixture-pass");
     }
 
     private static void assertUnary(TripleInterop proxy, String text, String expectedTarget, String tag) {
