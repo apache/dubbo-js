@@ -17,6 +17,8 @@ export {
   dubboErrorDetails,
   dubboErrorFromReason,
 } from "./dubbo-error.js";
+export type { TripleCodec } from "./protocol/triple-codec.js";
+export type { CustomContentType } from "./protocol/content-type.js";
 export { Code } from "./code.js";
 export {
   encodeBinaryHeader,

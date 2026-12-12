@@ -67,18 +67,15 @@ import {
   metadataUrlKey,
   metadataVersion
 } from '../../dubbo-node/dist/esm/microservice/metadata.js'
-import { buildJavaFixture } from './build-fixture.mjs'
+import {
+  buildJavaFixture, fixtureVersion, runtimeVersion, dubboVersion as version
+} from './build-fixture.mjs'
+import { codec, hessian } from './codec.mjs'
 import { createManualMetricReader } from './metric-reader.mjs'
 import { sampleRpcLoad } from './load-baseline.mjs'
 import { executable } from '../src/helpers/executable.mjs'
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
-const fixtureVersion = process.env.DUBBO_JAVA_VERSION ?? '3.3.7'
-const runtimeVersion = process.env.DUBBO_JAVA_RUNTIME_VERSION
-const version = (runtimeVersion ?? fixtureVersion).replace(
-  /-\d{8}\.\d{6}-\d+$/,
-  '-SNAPSHOT'
-)
 const runs = new Set()
 const count = 9_007_199_254_740_993n
 const host =
@@ -92,6 +89,7 @@ let javaClasspath
 let buildDirectory
 let zooKeeper
 let zookeeperAddress = process.env.DUBBO_ZOOKEEPER_ADDRESS
+const customMedia = process.env.DUBBO_TEST_TRIPLE_CODECS === '1'
 const nacosAddress = process.env.DUBBO_NACOS_ADDRESS
 const nacosApiVersion = nacosAddress
   ? new URL(nacosAddress).searchParams.get('nacosApiVersion') ?? 'v1'
@@ -147,6 +145,415 @@ function discoveryRegistryOptions(address, metadataAddress) {
   }
 }
 
+if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
+  test('Triple media keeps admitted streams alive across rolling capability withdrawals',
+    { timeout: 60000 }, async () => {
+    const group = 'dj-stream-' + suffix
+    const names = [0, 1, 2].map(i => group + '-' + i)
+    const registry = discoveryRegistryOptions(zookeeperAddress)
+    const identity = { group, version: serviceVersion }
+    const binary = 'application/grpc+proto'
+    const json = 'application/grpc+json'
+    const both = [binary, json]
+    const gates = [], hits = [], streams = [], pending = []
+    const providers = names.map((name, i) => createDubbo({
+      application: { name, metadataType: 'remote' }, ...registry,
+      protocol: { tri: { host, port: 0 } }
+    }).publish(service, {
+      async *serverStream(input, ctx) {
+        const gate = new Promise(resolve => { gates[i] = resolve })
+        hits.push([i, ctx.requestHeader.get('content-type')])
+        yield { text: name, count: input.count }
+        await gate
+        yield { text: name, count: input.count + 1n }
+      },
+      unary(input, ctx) {
+        hits.push([i, ctx.requestHeader.get('content-type')])
+        return { text: name }
+      }
+    }, { ...identity, contentTypes: both }))
+    const reader = createDubbo({ application: { name: group + '-reader' }, ...registry })
+    const lookup = { ...identity, providedBy: names }
+    try {
+      await Promise.all(providers.map(p => p.start()))
+      const client = reader.reference(service, { ...lookup, check: true, retries: 0, timeoutMs: 5000 })
+      await reader.start()
+      const view = reader.subscribe(service, lookup)
+      const endpoint = i => view.current().find(e => e.instance.application === names[i])
+      const ready = n => view.current().length === n && reader.status().references[0].endpoints === n
+      const update = (i, contentTypes) => providers[i].service(service, identity).reexport({ contentTypes }, 20000)
+      await eventually(() => ready(3))
+      for (const i of [0, 1]) {
+        const stream = client.serverStream({ count }, {
+          endpoint: endpoint(i).url, contentType: json, timeoutMs: 30000
+        })[Symbol.asyncIterator]()
+        streams.push(stream)
+        const first = await stream.next()
+        assert.equal(first.value.text, names[i])
+        assert.equal(first.value.count, count)
+        const withdrawal = update(i, [binary])
+        pending.push(withdrawal)
+        await eventually(() => ready(2 - i) && !endpoint(i))
+      }
+      const unary = () => client.unary({}, { contentType: json })
+      assert.equal((await unary()).text, names[2])
+      for (const i of [1, 0]) {
+        gates[i]()
+        const last = await streams[i].next()
+        assert.equal(last.value.text, names[i])
+        assert.equal(last.value.count, count + 1n)
+        assert.equal((await streams[i].next()).done, true)
+        await pending[i]
+        await eventually(() => endpoint(i)?.service.params['tri.content-types'] === binary)
+      }
+      await eventually(() => ready(3))
+      assert.equal((await unary()).text, names[2])
+      assert.deepEqual(hits, [[0, json], [1, json], [2, json], [2, json]])
+      for (const i of [0, 1]) {
+        await update(i, both)
+        await eventually(() => endpoint(i)?.service.params['tri.content-types'].includes(json))
+        assert.equal((await client.unary({}, { endpoint: endpoint(i).url, contentType: json })).text, names[i])
+      }
+      assert.deepEqual(hits.slice(4), [[0, json], [1, json]])
+      view.close()
+    } finally {
+      for (const release of gates) release?.()
+      await Promise.allSettled([...pending, ...streams.map(stream => stream.return())])
+      await Promise.all([reader.close(), ...providers.map(p => p.close())])
+    }
+  })
+
+  test('Triple media failback reselects and re-signs after a capability change',
+    { timeout: 50000 }, async () => {
+    const group = 'dj-defer-' + suffix
+    const names = [group + '-first', group + '-second']
+    const identity = { group, version: serviceVersion }
+    const registry = discoveryRegistryOptions(zookeeperAddress)
+    const binary = ['application/grpc+proto']
+    const json = 'application/grpc+json'
+    const both = [...binary, json]
+    const jobs = [], hits = [], trace = []
+    let signed = 0
+    const providers = names.map((name, i) => createDubbo({
+      application: { name, metadataType: 'remote' }, ...registry,
+      protocol: { tri: { host, port: 0 } }
+    }).publish(service, {
+      unary(input, ctx) {
+        hits.push([i, input.text, ctx.requestHeader.get('content-type'), ctx.requestHeader.get('x-ticket')])
+        if (!i || input.text === 'withdraw') throw new DubboError('retry later', Code.Unavailable)
+        return input
+      }
+    }, { ...identity, contentTypes: i ? binary : both }))
+    const reader = createDubbo({
+      application: { name: group + '-reader' }, ...registry,
+      authenticators: { local: { sign(ctx) { ctx.headers.set('x-ticket', String(++signed)) } } },
+      onSelection: e => trace.push(e),
+      onEvent(e) { if (e.type === 'failback') jobs.push(e.phase) }
+    })
+    const lookup = { ...identity, providedBy: names }
+    try {
+      await Promise.all(providers.map(provider => provider.start()))
+      await reader.start()
+      const view = reader.subscribe(service, lookup)
+      const hasJson = index => view.current().find(e =>
+        e.instance.application === names[index])?.service.params['tri.content-types']?.includes(json)
+      await eventually(() => hasJson(0) === true && hasJson(1) === false, 12000)
+      const client = reader.reference(service, {
+        ...lookup, cluster: 'failback', retries: 1, idempotent: true, timeoutMs: 5000, waitForReady: true,
+        failbackDelayMs: 3000, failbackResult: () => ({ text: 'queued' }), auth: { authenticator: 'local' }
+      })
+      const input = { text: 'initial' }
+      const options = { contentType: json }
+      assert.equal((await client.unary(input, options)).text, 'queued')
+      assert.deepEqual(hits, [[0, 'initial', json, '1']])
+      input.text = 'changed'
+      options.contentType = binary[0]
+      const update = (index, contentTypes) => providers[index].service(service, identity).reexport({ contentTypes })
+      await Promise.all([update(0, binary), update(1, both)])
+      await eventually(() => hasJson(0) === false && hasJson(1) === true)
+      await eventually(() => jobs.includes('succeeded'), 9000)
+      assert.deepEqual(hits, [[0, 'initial', json, '1'], [1, 'initial', json, '2']])
+      assert.deepEqual(jobs.splice(0), ['queued', 'retry', 'succeeded'])
+
+      assert.equal((await client.unary({ text: 'withdraw' }, { contentType: json })).text, 'queued')
+      await update(1, binary)
+      await eventually(() => hasJson(1) === false)
+      await eventually(() => jobs.includes('exhausted'), 9000)
+      assert.deepEqual(jobs, ['queued', 'retry', 'exhausted'])
+      assert.ok(trace.some(e => e.background && e.reason === 'incompatible-content-type'))
+      assert.deepEqual(hits.slice(2), [[1, 'withdraw', json, '3']])
+      assert.equal(signed, 3)
+      view.close()
+    } finally {
+      await Promise.all([reader.close(), ...providers.map(p => p.close())])
+    }
+  })
+
+  const byProvider = ([left], [right]) => left - right
+  for (const mixed of [false, true]) {
+    test('Triple media mergeable checks every routed group across ' + (mixed ? 'ZooKeeper and Nacos' : 'two ZooKeeper roots'),
+      { timeout: 65000, skip: mixed && !nacosAddress }, async () => {
+      const prefix = 'dj-merge-' + (mixed ? 'mix-' : 'zk-') + suffix
+      const names = [prefix + '-a', prefix + '-b']
+      const registry = {
+        east: { ...registryConfig(zookeeperAddress, 120), zone: 'a', rootPath: '/east-' + prefix },
+        west: { ...mixed ? registryConfig(nacosAddress, 150) :
+          { ...registryConfig(zookeeperAddress, 120), rootPath: '/west-' + prefix }, zone: 'b' }
+      }
+      const hits = [], trace = []
+      const json = 'application/grpc+json'
+      const both = ['application/grpc+proto', json]
+      const identities = names.map(group => ({ group, version: serviceVersion }))
+      const providers = names.map((name, i) => createDubbo({
+        application: { name, metadataType: 'remote' }, registry: i ? { west: registry.west } : { east: registry.east },
+        protocol: { tri: { host, port: 0 } }
+      }).publish(service, { unary(input, ctx) {
+        hits.push([i, ctx.requestHeader.get('content-type')])
+        return { text: i ? 'west' : 'east' }
+      } }, { ...identities[i], contentTypes: both }))
+      const reader = createDubbo({ application: { name: prefix + '-reader' }, registry, onSelection: e => trace.push(e) })
+      const identity = { group: names.join(','), version: serviceVersion, providedBy: names }
+      const options = { ...identity, cluster: 'mergeable', idempotent: true, retries: 0, timeoutMs: 5000 }
+      const combine = { contentType: json, merger: values => ({ text: values.map(v => v.text).sort((a, b) => a.localeCompare(b, 'en')).join('+') }) }
+      try {
+        await Promise.all(providers.map(p => p.start()))
+        await reader.start()
+        const view = reader.subscribe(service, identity)
+        const client = reader.reference(service, options)
+        const zoned = reader.reference(service, {
+          ...options, registryStrategy: 'zone-aware', registryZone: 'a', registryZoneForce: true
+        })
+        const ready = () => view.current().length === 2
+        await eventually(ready, 18000)
+        assert.equal((await client.unary({}, combine)).text, 'east+west')
+        assert.deepEqual(hits.splice(0).sort(byProvider), [[0, json], [1, json]])
+        const handle = providers[1].service(service, identities[1])
+        await handle.reexport({ contentTypes: [both[0]] })
+        await eventually(() => ready() && view.current().some(endpoint =>
+          endpoint.service.group === names[1] && endpoint.service.params['tri.content-types'] === both[0]), 16000)
+        for (const mergeErrors of ['fail', 'skip']) {
+          await assert.rejects(client.unary({}, { ...combine, mergeErrors }), { code: Code.FailedPrecondition })
+          assert.equal(trace.at(-1).reason, 'incompatible-content-type')
+        }
+        assert.deepEqual(hits, [])
+        assert.equal((await client.unary({}, { contentType: json })).text, 'east')
+        assert.equal((await zoned.unary({}, combine)).text, 'east')
+        assert.deepEqual(hits.splice(0), [[0, json], [0, json]])
+        await handle.reexport({ contentTypes: both })
+        await eventually(() => ready() && view.current().every(endpoint =>
+          endpoint.service.params['tri.content-types'].includes(json)), 16000)
+        assert.equal((await client.unary({}, combine)).text, 'east+west')
+        hits.sort(byProvider)
+        assert.deepEqual(hits, [[0, json], [1, json]])
+        view.close()
+      } finally {
+        await Promise.all([reader.close(), ...providers.map(p => p.close())])
+      }
+    })
+  }
+
+  test('zookeeper Java consumer checks replicas inside multi-group directories', { timeout: 95000 }, async () => {
+    const prefix = 'dj-groups-' + suffix
+    const groups = [prefix + '-a', prefix + '-b']
+    const contentType = 'application/grpc+json'
+    const binary = 'application/grpc+proto'
+    const hits = []
+    const providers = [0, 1, 2].map(i => createDubbo({
+      application: { name: prefix + '-node-' + i, metadataType: 'remote' },
+      ...discoveryRegistryOptions(zookeeperAddress),
+      protocol: { tri: { host, port: 0 } }
+    }).publish(service, { unary(input, ctx) {
+      hits.push([i, ctx.requestHeader.get('content-type')])
+      return { text: 'js:' + input.text, count: input.count }
+    } }, { group: groups[i === 2 ? 1 : 0], version: serviceVersion,
+      contentTypes: i === 1 ? [binary, contentType] : [binary] }))
+    const invoke = async (role, expectFailure) => {
+      const peer = spawnJava([role, zookeeperAddress, prefix + '-java', 'local', '0', groups.join(',')],
+        undefined, { contentType })
+      try {
+        if (expectFailure) await assert.rejects(peer.waitFor('DISCOVERY_OK'), /No compatible Triple provider/)
+        else {
+          assert.equal(await peer.waitFor('DISCOVERY_OK'), version)
+          await peer.finished()
+        }
+      } finally { await peer.stop() }
+    }
+    try {
+      for (const provider of providers) await provider.start()
+      await invoke('consumer-merge', true)
+      assert.deepEqual(hits, [])
+      await invoke('consumer', false)
+      assert.deepEqual(hits.splice(0), [[1, contentType], [1, contentType]])
+      await providers[2].service(service, { group: groups[1], version: serviceVersion })
+        .reexport({ contentTypes: [binary, contentType] })
+      await invoke('consumer-merge', false)
+      hits.sort(byProvider)
+      assert.deepEqual(hits, [[1, contentType], [1, contentType], [2, contentType], [2, contentType]])
+    } finally { await Promise.all(providers.map(p => p.close())) }
+  })
+
+  test('zookeeper Java consumer honors method capabilities before load balancing', { timeout: 65000 }, async () => {
+    const group = `dj-reader-${suffix}`
+    const build = (label, allowed) => {
+      const app = createDubbo({
+        application: { name: group + '-' + label, metadataType: 'remote' },
+        ...discoveryRegistryOptions(zookeeperAddress),
+        protocol: { tri: { host, port: 0 } }
+      })
+      const hits = []
+      app.publish(service, {
+        unary(request, context) {
+          hits.push(context.requestHeader.get('content-type'))
+          return { text: label + ':' + request.text, count: request.count }
+        }
+      }, { group, version: serviceVersion, ...allowed })
+      return { app, hits }
+    }
+    const binary = 'application/grpc'
+    const contentType = 'application/grpc+json'
+    const legacy = build('old')
+    const restricted = build('restricted', {
+      contentTypes: [binary, contentType],
+      methods: { unary: { contentTypes: [binary] } }
+    })
+    const capable = build('js', { contentTypes: [binary, contentType] })
+    const consume = () => spawnJava(
+      ['consumer', zookeeperAddress, group + '-java', 'local', '0', group],
+      undefined, { contentType }
+    )
+    try {
+      await legacy.app.start()
+      await restricted.app.start()
+      const rejected = consume()
+      try {
+        await assert.rejects(rejected.waitFor('DISCOVERY_OK'), /No compatible Triple provider/)
+      } finally {
+        await rejected.stop()
+      }
+      await capable.app.start()
+      const active = consume()
+      try {
+        assert.equal(await active.waitFor('DISCOVERY_OK'), version)
+        await active.finished()
+      } finally {
+        await active.stop()
+      }
+      assert.deepEqual(legacy.hits, [])
+      assert.deepEqual(restricted.hits, [])
+      assert.deepEqual(capable.hits, [contentType, contentType])
+    } finally {
+      await Promise.all([legacy.app.close(), restricted.app.close(), capable.app.close()])
+    }
+  })
+
+  for (const [kind, registryAddress] of [['zookeeper', () => zookeeperAddress], ['nacos', () => nacosAddress]]) {
+    test(`${kind} mixed releases filter per instance across withdrawal and reexport`,
+      { timeout: 110_000, skip: kind === 'nacos' && !nacosAddress }, async () => {
+      const address = registryAddress()
+      const group = `dj-mixed-${kind}-${suffix}`
+      const names = ['old', 'new', 'js'].map(role => `${group}-${role}`)
+      const registry = discoveryRegistryOptions(address)
+      const previous = await buildJavaFixture(fixtureVersion, fixtureVersion, process.env.DUBBO_JAVA_BASELINE_SHA256 || null)
+      const legacyProvider = spawnJava(
+        ['provider', address, names[0], 'remote', String(await freePort()), group],
+        undefined, { classpath: previous.classpath }
+      )
+      const modern = spawnJava(
+        ['provider', address, names[1], 'remote', String(await freePort()), group],
+        undefined, { media: true }
+      )
+      const provider = createDubbo({
+        application: { name: names[2], metadataType: 'remote' },
+        ...registry, protocol: { tri: { host, port: 0 } }
+      })
+      const events = []
+      const consumer = createDubbo({
+        application: { name: `${group}-reader` }, ...registry,
+        codecs: customMedia ? [codec] : [],
+        onSelection: event => events.push(event)
+      })
+      const identity = { group, version: serviceVersion }
+      const formats = ['application/grpc', 'application/grpc+json']
+      const lookup = { ...identity, providedBy: names, timeoutMs: 5000 }
+      let calls = 0
+      provider.publish(service, {
+        unary(request) {
+          calls++
+          return { text: 'js:' + request.text, count: request.count }
+        }
+      }, { ...identity, contentTypes: formats })
+      const request = { text: 'mixed', count }
+      const json = { contentType: 'application/grpc+json' }
+      try {
+        assert.equal(await legacyProvider.waitFor('DISCOVERY_READY'), fixtureVersion)
+        assert.equal(await modern.waitFor('DISCOVERY_READY'), version)
+        await provider.start()
+        await consumer.start()
+        const view = consumer.subscribe(service, lookup)
+        const client = consumer.reference(service, lookup)
+        const endpoint = index => view.current().find(item => item.instance.application === names[index])
+        await eventually(() => view.current().length === 3, 18_000)
+        const old = endpoint(0).url
+        const js = endpoint(2).url
+        assert.equal(endpoint(0).service.params['tri.content-types'], undefined)
+        const revision = endpoint(2).instance.metadata[metadataRevisionKey]
+        const mismatch = { code: Code.FailedPrecondition }
+        await assert.rejects(client.unary(request, { ...json, endpoint: old }), mismatch)
+        assert.equal(events.at(-1).reason, 'incompatible-content-type')
+        assert.equal((await client.unary(request, { endpoint: old })).text, 'java:mixed')
+        for (const index of [1, 2]) {
+          const reply = await client.unary(request, { ...json, endpoint: endpoint(index).url })
+          assert.equal(reply.text, (index === 1 ? 'java:' : 'js:') + 'mixed')
+        }
+        const sticky = consumer.reference(service, {
+          ...lookup, sticky: true,
+          loadbalance: ({ candidates }) => candidates.find(c => c.application === names[1])?.url ?? candidates[0].url
+        })
+        assert.equal((await sticky.unary(request, { endpoint: old })).text, 'java:mixed')
+        assert.equal((await sticky.unary(request)).text, 'java:mixed')
+        assert.equal(events.at(-1).origin, old)
+        assert.equal((await sticky.unary(request, json)).text, 'java:mixed')
+        assert.equal(events.at(-1).origin, endpoint(1).url)
+        assert.equal((await sticky.unary(request)).text, 'java:mixed')
+        assert.equal(events.at(-1).origin, endpoint(1).url)
+        if (customMedia) {
+          const custom = { contentType: codec.contentType }
+          await assert.rejects(sticky.unary(request, { ...custom, endpoint: old }), mismatch)
+          await assert.rejects(sticky.unary(request, { ...custom, endpoint: js }), mismatch)
+          assert.equal((await sticky.unary(request, custom)).text, 'java:mixed')
+        }
+        await modern.stop()
+        await eventually(() => view.current().length === 2, 18_000)
+        if (customMedia) await assert.rejects(sticky.unary(request, { contentType: codec.contentType }), mismatch)
+        assert.equal((await client.unary(request, json)).text, 'js:mixed')
+        for (const cluster of ['broadcast', 'forking']) {
+          const reply = await client.unary(request, { ...json, cluster, idempotent: true })
+          assert.equal(reply.text, 'js:mixed')
+        }
+        const handle = provider.service(service, identity)
+        await handle.reexport({ contentTypes: ['application/grpc'] })
+        await eventually(() => endpoint(2)?.service.params['tri.content-types'] === 'application/grpc+proto', 16_000)
+        assert.notEqual(endpoint(2).instance.metadata[metadataRevisionKey], revision)
+        await assert.rejects(client.unary(request, { ...json, retries: 3 }), mismatch)
+        await assert.rejects(client.unary(request, {
+          ...json, idempotent: true, cluster: 'failback', retries: 1
+        }), mismatch)
+        assert.equal(calls, 4)
+        assert.equal((await client.unary(request, { endpoint: old })).text, 'java:mixed')
+        assert.equal((await client.unary(request, { endpoint: js })).text, 'js:mixed')
+        await handle.reexport({ contentTypes: formats })
+        await eventually(() => endpoint(2)?.instance.metadata[metadataRevisionKey] === revision, 16_000)
+        assert.equal((await client.unary(request, json)).text, 'js:mixed')
+        assert.equal(calls, 6)
+        view.close()
+      } finally {
+        await Promise.all([consumer.close(), provider.close(), legacyProvider.stop(), modern.stop()])
+        await rm(previous.directory, { recursive: true, force: true })
+      }
+    })
+  }
+}
+
 for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
   const splitMetadata = registryType === 'nacos-zookeeper-metadata'
   const getAddress = () =>
@@ -160,8 +567,9 @@ for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
       address,
       splitMetadata ? metadataAddress : undefined
     )
+  const media = process.env.DUBBO_TEST_TRIPLE_MEDIA === '1'
   const launchJava = (...args) =>
-    spawnJava(args, splitMetadata ? zookeeperAddress : undefined)
+    spawnJava(args, splitMetadata ? zookeeperAddress : undefined, { media })
   for (const mode of ['remote', 'local']) {
     test(
       `${registryType} ${mode} metadata Java to JS discovery`,
@@ -184,6 +592,7 @@ for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
         )
         const consumer = createDubbo({
           application: { name: `js-reader-${suffix}` },
+          codecs: customMedia ? [codec] : [],
           ...registryOptions(address),
           onError: (error) => errors.push(error)
         })
@@ -235,6 +644,30 @@ for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
           const response = await client.unary({ text: 'discovered', count }, policy)
           assert.equal(response.text, 'java:discovered')
           assert.equal(response.count, count)
+          if (media) {
+            const params = endpoints[0].service.params
+            const extra = customMedia ? [codec.contentType] : []
+            assert.equal(params['tri.content-types.h2'], ['application/grpc+json','application/grpc+proto',
+              'application/json','application/proto', ...extra].join(','))
+            assert.equal(params['tri.content-types.h1'], ['application/json','application/proto', ...extra].join(','))
+            for (const contentType of ['application/grpc+json','application/proto','application/json', ...extra]) {
+              const reply = await client.unary({ text: contentType, count }, { ...policy, contentType })
+              assert.equal(reply.text, 'java:' + contentType)
+              assert.equal(reply.count, count)
+            }
+            const explicit = consumer.referenceJava(legacy, { ...lookup(), contentType: 'application/triple+wrapper' })
+            assert.equal(await explicit.describe('Ada', 3, policy), 'Ada:3')
+            if (customMedia) {
+              const fixed = consumer.referenceJava(legacy, { ...lookup(), contentType: hessian })
+              assert.equal(await fixed.describe('fixed', 2, policy), 'fixed:2')
+              assert.equal(await explicit.describe('explicit', 3, { ...policy, contentType: hessian }), 'explicit:3')
+              const http = consumer.reference(service, { ...lookup(), httpVersion: '1.1', contentType: codec.contentType })
+              assert.equal((await http.unary({ text: 'http', count }, policy)).text, 'java:http')
+            }
+            const javaJson = consumer.referenceJava(legacy, { ...lookup(), contentType: 'application/grpc+json' })
+            assert.equal(await javaJson.describe('Bob', 4, policy), 'Bob:4')
+            assert.equal(await explicit.describe('Ted', 5, { ...policy, contentType: 'application/grpc+json' }), 'Ted:5')
+          }
           const javaClient = consumer.referenceJava(legacy, {
             ...lookup(),
             encoding: 'http-json'
@@ -279,20 +712,26 @@ for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
         const name = `dj-js-${registryType}-${mode}-${suffix}`
         const group = name
         const address = getAddress()
+        const port = media && await freePort()
+        const seen = []
         const provider = createDubbo({
           application: { name, metadataType: mode },
           ...registryOptions(address),
-          protocol: { tri: { host, port: 0 } }
+          codecs: customMedia ? [codec] : [],
+          protocol: { tri: { host, port: 0,
+            ...(media && { httpJson: { port, advertisedPort: port } }) } }
         })
         provider.publish(
           service,
           {
-            unary: (request) => ({
-              text: `js:${request.text}`,
-              count: request.count
-            })
+            unary(request, context) {
+              seen.push(context.requestHeader.get('content-type')?.split(';')[0])
+              return { text: `js:${request.text}`, count: request.count }
+            }
           },
-          { group, version: serviceVersion }
+          { group, version: serviceVersion, ...(media && { contentTypes: [
+            'application/grpc','application/grpc+json','application/json','application/proto',
+            ...(customMedia ? [codec.contentType] : [])] }) }
         )
         try {
           await provider.start()
@@ -316,19 +755,26 @@ for (const registryType of ['zookeeper', 'nacos', 'nacos-zookeeper-metadata']) {
             text: 'js:http1',
             count: String(count)
           })
-          const consumer = launchJava(
-            'consumer',
-            address,
-            `java-reader-${suffix}`,
-            'local',
-            '0',
-            group
-          )
-          try {
-            assert.equal(await consumer.waitFor('DISCOVERY_OK'), version)
-            await consumer.finished()
-          } finally {
-            await consumer.stop()
+          const formats = media ? [
+            ['application/grpc+json', '2'],
+            ['application/proto', '2'],
+            ['application/json', '1.1'],
+            ...(customMedia ? [[codec.contentType, '2'], [codec.contentType, '1.1']] : [])
+          ] : [[]]
+          for (const [contentType, httpVersion] of formats) {
+            seen.length = 0
+            const consumer = spawnJava(
+              ['consumer', address, `java-reader-${suffix}`, 'local', '0', group],
+              splitMetadata ? zookeeperAddress : undefined,
+              { contentType, httpVersion }
+            )
+            try {
+              assert.equal(await consumer.waitFor('DISCOVERY_OK'), version)
+              await consumer.finished()
+              if (media) assert.deepEqual(seen, [contentType, contentType])
+            } finally {
+              await consumer.stop()
+            }
           }
         } finally {
           await provider.close()
@@ -4201,7 +4647,8 @@ test(
       const altNames = 'DNS:dubbo-test.local,IP:' + host
       const cert = await issueCertificate('provider', altNames, 1)
       const name = `dj-java-tls-${suffix}`
-      provider = java(
+      const media = process.env.DUBBO_TEST_TRIPLE_MEDIA === '1'
+      provider = spawnJava([
         'provider',
         zookeeperAddress,
         name,
@@ -4210,7 +4657,7 @@ test(
         name,
         file('provider.pem'),
         file('provider.key')
-      )
+      ], undefined, { media })
       await provider.waitFor('DISCOVERY_READY')
       const consumer = createDubbo({
         application: { name: name + '-reader' },
@@ -4236,6 +4683,12 @@ test(
         'java:tls'
       )
       assert.equal(await javaClient.describe('TLS', 2), 'TLS:2')
+      if (media) {
+        const h1 = consumer.reference(service, { ...identity, httpVersion: '1.1', contentType: 'application/json' })
+        assert.equal((await h1.unary({ text: 'secure' })).text, 'java:secure')
+        const explicit = consumer.referenceJava(legacy, { ...identity, contentType: 'application/triple+wrapper' })
+        assert.equal(await explicit.describe('secure', 3), 'secure:3')
+      }
       const [endpoint] = await consumer.subscribe(service, identity).ready()
       assert.equal(new URL(endpoint.url).protocol, 'https:')
       consumer.rotateClientTls({ ca: [] })
@@ -4473,7 +4926,9 @@ test(
       })
       applications.push(jsProvider, jsConsumer)
       const jsIdentity = { ...identity, group: jsName, application: jsName }
-      jsProvider.publish(service, { unary: (request) => request }, jsIdentity)
+      jsProvider.publish(service, { unary: (request) => request }, {
+        ...jsIdentity, ...(media && { contentTypes: ['application/grpc', 'application/grpc+json', 'application/json'] })
+      })
       await jsProvider.start()
       assert.equal(jsProvider.address().secure, false)
       const jsClient = jsConsumer.reference(service, jsIdentity)
@@ -4484,6 +4939,12 @@ test(
       assert.equal(new URL(ingressEndpoint.url).protocol, 'https:')
       assert.equal(Number(new URL(ingressEndpoint.url).port), ingressPort)
       assert.equal((await jsClient.unary({ text: 'ingress' })).text, 'ingress')
+      if (media) {
+        assert.equal(ingressEndpoint.service.params['tri.content-types.h1'], undefined)
+        assert.equal(ingressEndpoint.service.params['tri.http1.port'], undefined)
+        const reply = await jsClient.unary({ text: 'ingress' }, { contentType: 'application/grpc+json' })
+        assert.equal(reply.text, 'ingress')
+      }
       assert.equal(fingerprints.size, 1)
 
       ingress.setSecureContext({
@@ -9877,7 +10338,7 @@ function backupAuthorities(address) {
     .filter(Boolean)
 }
 
-function spawnJava(args, metadataAddress) {
+function spawnJava(args, metadataAddress, { media, contentType, httpVersion = '2', classpath = javaClasspath } = {}) {
   if (args[1]?.startsWith('nacos:')) {
     const address = new URL(process.env.DUBBO_NACOS_JAVA_ADDRESS ?? args[1])
     const backups = backupAuthorities(address)
@@ -9899,6 +10360,9 @@ function spawnJava(args, metadataAddress) {
     executable('java'),
     [
       '-Ddubbo.application.logger=jdk',
+      ...(media ? ['-Dinterop.media=true'] : []),
+      ...(media && customMedia ? ['-Dinterop.codec=true'] : []),
+      ...(contentType ? ['-Dinterop.type=' + contentType, '-Dinterop.version=' + httpVersion] : []),
       ...(args[0] === 'consumer-tls'
         ? [
             '-Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=HTTPS',
@@ -9906,7 +10370,7 @@ function spawnJava(args, metadataAddress) {
           ]
         : []),
       '-cp',
-      javaClasspath,
+      classpath,
       'org.apache.dubbo.js.interop.DiscoveryMain',
       ...args
     ],

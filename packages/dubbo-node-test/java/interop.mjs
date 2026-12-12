@@ -51,14 +51,16 @@ import {
 } from "@apachedubbo/dubbo-node";
 import { createDubboTransport as createWebTransport } from "@apachedubbo/dubbo-web";
 import grpc from "@grpc/grpc-js";
-import { buildJavaFixture } from "./build-fixture.mjs";
+import {
+  buildJavaFixture, fixtureVersion, runtimeVersion, dubboVersion as version,
+} from "./build-fixture.mjs";
 import { createManualMetricReader } from "./metric-reader.mjs";
+import { registerContentTypeTests } from "./content-type.mjs";
 import { registerHessianCompatibilityTests } from "./hessian-compat.mjs";
 import { registerHessianTypeTests } from "./hessian-types.mjs";
 import { registerHessianWireTests } from "./hessian-wire.mjs";
 import { executable } from "../src/helpers/executable.mjs";
 
-const version = process.env.DUBBO_JAVA_VERSION ?? "3.3.7";
 const directory = fileURLToPath(new URL(".", import.meta.url));
 const options = { serviceGroup: "interop", serviceVersion: "2.1.0" };
 const host = "127.0.0.1";
@@ -121,8 +123,11 @@ const javaMethods = defineJavaInterface(legacyName, {
 
 let Payload;
 let TripleInterop;
+let FormatInterop;
+let FormatSample;
 let classpath;
 let buildDirectory;
+let hessianVersion;
 let javaProvider;
 let javaPort;
 let javaSession;
@@ -159,23 +164,20 @@ const nodeImplementation = {
 
 before(
   async () => {
-    const fixture = await buildJavaFixture(version);
+    const fixture = await buildJavaFixture(fixtureVersion, runtimeVersion);
     buildDirectory = fixture.directory;
     classpath = fixture.classpath;
     Payload = fixture.Payload;
     TripleInterop = fixture.TripleInterop;
+    FormatInterop = fixture.FormatInterop;
+    FormatSample = fixture.FormatSample;
 
     javaPort = await freePort();
     javaProvider = java("provider", javaPort);
     await javaProvider.waitFor("JAVA_READY");
     assert.equal(javaProvider.line("DUBBO_VERSION"), version);
-    const hessianLiteVersions = { "3.3.0": "4.0.3", "3.3.7": "4.0.5" };
-    if (version in hessianLiteVersions) {
-      assert.equal(
-        javaProvider.line("HESSIAN_LITE_VERSION"),
-        hessianLiteVersions[version]
-      );
-    }
+    hessianVersion = fixture.hessian;
+    assert.equal(javaProvider.line("HESSIAN_LITE_VERSION"), hessianVersion);
     javaSession = new Http2SessionManager(`http://${host}:${javaPort}`);
 
     handler = dubboNodeAdapter({
@@ -194,6 +196,7 @@ before(
       ],
       routes(router) {
         router.service(TripleInterop, nodeImplementation, options);
+        router.service(FormatInterop, { echo: (request) => request }, options);
       },
     });
     nodeH2 = createHttp2Server((request, response) => {
@@ -228,6 +231,20 @@ after(async () => {
     if (buildDirectory) await rm(buildDirectory, { recursive: true, force: true });
   }
 });
+
+if (processEnv.DUBBO_TEST_TRIPLE_BROWSER === "1") {
+  test("Triple browser CORS with Java and Node providers", { timeout: 120000 }, async () => {
+    assert.equal(processEnv.DUBBO_TEST_TRIPLE_CODECS, "1", "Browser interop needs the TripleCodec fixture");
+    const { verifyBrowser } = await import("./browser-cors.mjs");
+    await verifyBrowser({ java, listen, close, freePort, TripleInterop, buildDirectory, options });
+  });
+}
+
+registerContentTypeTests(() => ({
+  javaPort, Payload, TripleInterop, handler, javaMethods, version,
+  httpPort: nodeHttp.address().port,
+  assertJavaConsumer, listen, close,
+}));
 
 test("Java and JS generate the same Protobuf bytes for the reference request", () => {
   const expected = Buffer.from("0a0568656c6c6f108180808080808010", "hex");
@@ -292,14 +309,245 @@ test(
 );
 
 test("Node invokes all four Protobuf RPC types on Java over HTTP/2", async () => {
-  const client = createPromiseClient(
+  await verifyRpcTypes(javaIdlClient(false));
+});
+
+function javaIdlClient(json, sessionManager = javaSession) {
+  const transport = {
+    baseUrl: `http://${host}:${javaPort}`,
+    sessionManager,
+  };
+  return createPromiseClient(
     TripleInterop,
-    createTripleTransport({
-      baseUrl: `http://${host}:${javaPort}`,
-      sessionManager: javaSession,
-    }),
+    createTripleTransport(json ? { ...transport, contentType: "application/grpc+json" } : transport),
     options
   );
+}
+
+if (process.env.DUBBO_TEST_JAVA_PEERS === "1" && runtimeVersion && runtimeVersion !== fixtureVersion) {
+  test("Content-Type: release and candidate Java peers preserve IDL and Wrapper in both directions", async () => {
+    const release = await buildJavaFixture(fixtureVersion, fixtureVersion, process.env.DUBBO_JAVA_BASELINE_SHA256 || null);
+    let provider, consumer;
+    try {
+      consumer = launchJava(release.classpath, "java-peer", javaPort);
+      await consumer.waitFor("JAVA_CONSUMER_OK");
+      assert.equal(await consumer.exit, 0, consumer.output());
+      assert.equal(consumer.line("DUBBO_VERSION"), fixtureVersion);
+      const port = await freePort();
+      provider = launchJava(release.classpath, "provider-baseline", port);
+      await provider.waitFor("JAVA_READY");
+      assert.equal(provider.line("DUBBO_VERSION"), fixtureVersion);
+      await assertJavaConsumer("java-peer", port);
+      if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
+        for (const type of ["application/proto", "application/json"]) {
+          for (const version of ["2", "1.1"]) await assertJavaConsumer("java-peer", javaPort, type, version);
+        }
+      }
+    } finally {
+      await consumer?.stop();
+      await provider?.stop();
+      await rm(release.directory, { recursive: true, force: true });
+    }
+  });
+}
+
+test("Content-Type: managed provider intersects policies, isolates routes and rolls back invalid reexports", async () => {
+  const proto = "application/proto", json = "application/json", grpc = "application/grpc";
+  const unary = { ...TripleInterop, methods: { unary: TripleInterop.methods.unary } };
+  let calls = 0;
+  const impl = { unary(input) { calls++; return input; } };
+  const app = createDubbo({
+    application: { name: "format-provider" },
+    protocol: { tri: { host, port: 0, contentTypes: [json, grpc, proto] } },
+  }).publish(unary, impl, { register: false, group: "first", contentTypes: [json, proto],
+      methods: { unary: { contentTypes: [json, grpc] } } })
+    .publish(unary, impl, { register: false, group: "second", contentTypes: [grpc] });
+  try {
+    await app.start();
+    const url = `http://${host}:${app.address().port}`;
+    const client = group => app.reference(unary, { url, group, retries: 0 });
+    const first = client("first"), second = client("second");
+    const invoke = (client, contentType) => client.unary({ text: "ok" }, { ...call, contentType });
+    assert.equal((await invoke(first, json)).text, "ok");
+    await assert.rejects(invoke(first, grpc));
+    await assert.rejects(invoke(first, proto));
+    await assert.rejects(invoke(second, json));
+    assert.equal((await invoke(second, grpc)).text, "ok");
+    assert.equal(calls, 2);
+    const handle = app.service(unary, { group: "first" });
+    await assert.rejects(handle.reexport({ contentTypes: [proto] }), { code: Code.InvalidArgument });
+    assert.equal((await invoke(first, json)).text, "ok");
+    await handle.reexport({ contentTypes: [grpc] });
+    await assert.rejects(invoke(first, json));
+    assert.equal((await invoke(first, grpc)).text, "ok");
+    assert.equal(calls, 4);
+  } finally {
+    await app.close();
+  }
+});
+
+if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
+  for (const httpVersion of ["2", "1.1"]) {
+    test(`Content-Type HTTP/${httpVersion} managed Node switches formats without leaking call settings`, async () => {
+      const app = createDubbo({ application: { name: "managed-http" },
+        protocol: { tri: { contentType: "application/json" } } });
+      const policies = [];
+      const client = app.reference(TripleInterop, { url: `http://${host}:${javaPort}`, httpVersion,
+        group: options.serviceGroup, version: options.serviceVersion, onPolicy: p => policies.push(p.contentType) });
+      try {
+        await app.start();
+        for (const contentType of [undefined, "application/proto", undefined]) {
+          assertPayload(await client.unary({ text: "混合", count }, { ...call, contentType }), "java:混合", count);
+        }
+        assert.deepEqual(policies.map(p => p.source), ["protocol", "call", "protocol"]);
+        const binary = client.unary({ text: "grpc", count }, { ...call, contentType: "application/grpc" });
+        if (httpVersion === "2") assertPayload(await binary, "java:grpc", count);
+        else await assert.rejects(binary, { code: Code.InvalidArgument });
+      } finally {
+        await app.close();
+      }
+    });
+    for (const type of ["json", "proto"]) {
+      const contentType = "application/" + type;
+      test(`Content-Type HTTP/${httpVersion} Node calls Java with ${type}`, async () => {
+        const transport = createDubboTransport({
+          baseUrl: `http://${host}:${javaPort}`, httpVersion, contentType,
+          ...(httpVersion === "2" ? { sessionManager: javaSession } : {}),
+        });
+        const client = createPromiseClient(TripleInterop, transport, options);
+        assertPayload(await client.unary({ text: "你好", count }, call), "java:你好", count);
+        assertPayload(await client.unary({}, call), "java:", 0n);
+        const sample = FormatSample.fromJson({
+          data: "AAH/", state: "READY", id: count.toString(), time: "2023-11-14T22:13:20.123456789Z",
+        });
+        const echo = createPromiseClient(FormatInterop, transport, options);
+        assert.ok(FormatSample.equals(await echo.echo(sample, call), sample));
+        if (httpVersion === "1.1") {
+          const web = createWebTransport({ baseUrl: `http://${host}:${javaPort}` });
+          const browser = createPromiseClient(FormatInterop, web, options);
+          assert.ok(FormatSample.equals(await browser.echo(sample, { ...call, contentType }), sample));
+        }
+      });
+      test(`Content-Type HTTP/${httpVersion} Java Reference calls Node with ${type}`, async () => {
+        const sockets = new Set();
+        const seen = [];
+        const server = (httpVersion === "2" ? createHttp2Server : createHttpServer)((req, res) => {
+          seen.push(req.headers["content-type"]);
+          if (req.url.endsWith("/Unary") && seen.length <= 2) sockets.add(req.stream?.session ?? req.socket);
+          if (seen.length >= 3 && seen.length <= 5) {
+            req.resume();
+            if (seen.length === 3) res.setHeader("content-type", type === "proto" ? "application/json" : "application/proto");
+            if (seen.length === 4) {
+              res.statusCode = 415;
+              res.setHeader("content-type", contentType);
+            }
+            // The body is valid for the requested type. A lax client could silently accept it.
+            const reply = new Payload({ text: "should-not-parse", count });
+            res.end(type === "proto" ? reply.toBinary() : reply.toJsonString());
+            return;
+          }
+          handler(req, res);
+        });
+        try {
+          await assertJavaConsumer(`bare-${type}-${httpVersion}`, await listen(server, "::1"));
+          assert.deepEqual(seen, Array(7).fill(contentType));
+          assert.equal(sockets.size, 1);
+        } finally {
+          await close(server);
+        }
+      });
+    }
+  }
+}
+
+if (process.env.DUBBO_TEST_GRPC_JSON === "1") {
+  test("Content-Type: Node invokes Java with gRPC ProtoJSON on all four RPC types", async () => {
+    await verifyRpcTypes(javaIdlClient(true));
+  });
+  test("Content-Type: Java invokes Node with gRPC ProtoJSON on all four RPC types", async () => {
+    const seen = [];
+    const server = createHttp2Server((req, res) => {
+      seen.push(req.headers["content-type"]);
+      handler(req, res);
+    });
+    try {
+      await assertJavaConsumer("consumer-json", await listen(server, "::1"));
+      assert.deepEqual(seen, Array(5).fill("application/grpc+json"));
+    } finally {
+      await close(server);
+    }
+  });
+  test("Content-Type: managed direct IDL calls honor the method and per-call format", async () => {
+    const app = createDubbo({ application: { name: "format-consumer" } });
+    const policies = [];
+    const reference = app.reference(TripleInterop, {
+      url: `http://${host}:${javaPort}`,
+      group: options.serviceGroup,
+      version: options.serviceVersion,
+      contentType: "application/grpc+json",
+      methods: { unary: { contentType: "application/grpc+proto" } },
+      onPolicy: policy => policies.push(policy.contentType),
+    });
+    try {
+      await app.start();
+      await verifyRpcTypes(reference);
+      assert.deepEqual(policies.map(p => p.source), ["method", "reference", "reference", "reference", "method"]);
+      const json = "application/grpc+json";
+      assertPayload(await reference.unary({ text: "once", count }, { ...call, contentType: json }), "java:once", count);
+      assert.deepEqual(policies.at(-1), { source: "call", key: "contentType", value: json });
+      assertPayload(await reference.unary({ text: "again", count }, call), "java:again", count);
+      assert.equal(policies.at(-1).value, "application/grpc+proto");
+      await assert.rejects(reference.unary({}, { ...call, headers: { "Content-Type": json } }), {
+        code: Code.InvalidArgument,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+  test("Content-Type: mixed HTTP/2 calls keep their own format across 32 concurrent streams", async () => {
+    const manager = new Http2SessionManager(`http://${host}:${javaPort}`);
+    const request = manager.request.bind(manager);
+    const connections = new Set();
+    const streamIds = new Set();
+    manager.request = async (...args) => {
+      const stream = await request(...args);
+      assert.ok(stream.session);
+      connections.add(stream.session);
+      const record = () => streamIds.add(stream.id);
+      if (stream.pending) stream.once("ready", record);
+      else record();
+      return stream;
+    };
+    try {
+      const clients = [javaIdlClient(false, manager), javaIdlClient(true, manager)];
+      if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
+        for (const contentType of ["application/proto", "application/json"]) {
+          clients.push(createPromiseClient(TripleInterop, createDubboTransport({
+            baseUrl: `http://${host}:${javaPort}`, httpVersion: "2", sessionManager: manager, contentType,
+          }), options));
+        }
+      }
+      const calls = async () => (await javaIdlClient(false).unary({ text: "wire-calls" }, call)).count;
+      const before = await calls();
+      for (const first of [0, 1]) {
+        await Promise.all(Array.from({ length: 32 }, async (_, i) => {
+          for (let j = 0; j < 16; j++) {
+            const text = `mix-${first}-${i}-${j}`;
+            const response = await clients[(first + i + j) % clients.length].unary({ text, count }, call);
+            assertPayload(response, `java:${text}`, count);
+          }
+        }));
+      }
+      assert.equal(connections.size, 1);
+      assert.equal(streamIds.size, 1024);
+      assert.equal(await calls() - before, 1024n);
+    } finally {
+      manager.abort();
+    }
+  });
+}
+
+async function verifyRpcTypes(client) {
   const request = { text: "hello", count };
   assertPayload(await client.unary(request, call), "java:hello", count);
   const list = await collect(client.serverStream(request, call));
@@ -328,7 +576,7 @@ test("Node invokes all four Protobuf RPC types on Java over HTTP/2", async () =>
   await assert.rejects(client.unary({ text: "reject" }, call), {
     code: Code.InvalidArgument,
   });
-});
+}
 
 test("Node reads a fragmented Java response and enforces its message limit", async () => {
   const baseUrl = `http://${host}:${javaPort}`;
@@ -2015,14 +2263,14 @@ const hessianConnection = () => ({
 });
 registerHessianTypeTests(hessianConnection);
 
-if (version === "3.3.7") {
+if (version !== "3.3.0") {
   registerHessianWireTests(async (fixture) => {
     const process = java("hessian-wire", 0, fixture);
     try {
       await process.waitFor("JAVA_HESSIAN_WIRE_OK");
       assert.equal(await process.exit, 0, process.output());
       assert.equal(process.line("DUBBO_VERSION"), version);
-      assert.equal(process.line("HESSIAN_LITE_VERSION"), "4.0.5");
+      assert.equal(process.line("HESSIAN_LITE_VERSION"), hessianVersion);
     } finally {
       await process.stop();
     }
@@ -2439,6 +2687,10 @@ async function assertJavaConsumer(mode, port, ...args) {
 }
 
 function java(mode, port, ...args) {
+  return launchJava(classpath, mode, port, ...args);
+}
+
+function launchJava(classpath, mode, port, ...args) {
   // The Java 3.3.7 TLS client initializes its Netty engine without a peer host.
   // This fixture trusts only the generated self-signed server certificate.
   const tlsProperties = mode === "consumer-tls" && version === "3.3.7"
@@ -2449,10 +2701,23 @@ function java(mode, port, ...args) {
     [
       "-Ddubbo.application.logger=jdk",
       ...tlsProperties,
+      ...(processEnv.DUBBO_TEST_TRIPLE_CODECS === "1" && mode === "provider"
+        ? ["-Dinterop.codec=true"] : []),
+      ...(processEnv.DUBBO_TEST_GRPC_JSON === "1" && mode === "provider"
+        ? ["-Dinterop.grpc.json.provider=true"] : []),
+      ...(processEnv.DUBBO_TEST_TRIPLE_MEDIA === "1" && mode === "provider"
+        ? ["-Dinterop.wrapper.provider=true"] : []),
+      ...(processEnv.DUBBO_TEST_TRIPLE_HTTP === "1" && mode === "provider"
+        ? ["-Dinterop.http.provider=true"] : []),
+      ...(mode.startsWith("bare-") ? [
+        "-Dinterop.http.format=application/" + mode.split("-")[1],
+        "-Dinterop.http.version=" + mode.split("-")[2],
+      ] : []),
+      ...(mode === "consumer-json" ? ["-Dinterop.grpc.json.consumer=true"] : []),
       "-cp",
       classpath,
       "org.apache.dubbo.js.interop.InteropMain",
-      mode,
+      mode === "provider-baseline" ? "provider" : mode === "consumer-json" || mode.startsWith("bare-") ? "consumer" : mode,
       String(port),
       ...args,
     ],

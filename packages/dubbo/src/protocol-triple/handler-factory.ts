@@ -97,6 +97,8 @@ import {
   transformSplitEnvelope,
   untilFirst,
 } from "../protocol/async-iterable.js";
+import { customMedia, customType, isCustomType, type CustomContentType } from "../protocol/content-type.js";
+import { codecSerializers, registerTripleCodecs, requireTripleCodec } from "../protocol/triple-codec.js";
 import { contentTypeMatcher } from "../protocol/content-type-matcher.js";
 import { createMethodUrl } from "../protocol/create-method-url.js";
 import {
@@ -122,6 +124,9 @@ export function createHandlerFactory(
   options: Partial<UniversalHandlerOptions>
 ): ProtocolHandlerFactory {
   const opt = validateUniversalHandlerOptions(options);
+  const codecs = registerTripleCodecs(opt.codecs);
+  const customTypes = opt.contentTypes?.filter(isCustomType) ?? [];
+  for (const type of customTypes) requireTripleCodec(codecs, type);
   const endStreamSerialization = createEndStreamSerialization(opt.jsonOptions);
 
   function fact(spec: MethodImplSpec) {
@@ -136,7 +141,8 @@ export function createHandlerFactory(
     switch (spec.kind) {
       case MethodKind.Unary:
         contentTypeRegExp = contentTypeUnaryRegExp;
-        h = createUnaryHandler(opt, spec, serialization);
+        h = createUnaryHandler(opt, spec, serialization, new Map(customTypes.map(type =>
+          [type, codecSerializers(spec.method, requireTripleCodec(codecs, type), opt)])));
         break;
       default:
         contentTypeRegExp = contentTypeStreamRegExp;
@@ -154,7 +160,8 @@ export function createHandlerFactory(
     }
     return Object.assign(h, {
       protocolNames: [protocolName],
-      supportedContentType: contentTypeMatcher(contentTypeRegExp),
+      supportedContentType: spec.kind === MethodKind.Unary && customTypes.length
+        ? contentTypeMatcher(contentTypeRegExp, customMedia) : contentTypeMatcher(contentTypeRegExp),
       allowedMethods,
       requestPath: createMethodUrl("/", spec.service, spec.method),
       service: spec.service,
@@ -169,7 +176,8 @@ export function createHandlerFactory(
 function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
   opt: UniversalHandlerOptions,
   spec: MethodImplSpec<I, O> & { kind: MethodKind.Unary },
-  serialization: MethodSerializationLookup<I, O>
+  serialization: MethodSerializationLookup<I, O>,
+  extensions: ReadonlyMap<CustomContentType, MethodSerializationLookup<I, O>>
 ) {
   return async function handle(
     req: UniversalServerRequest
@@ -182,7 +190,10 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
     const compressionRequested = isGet
       ? queryParams.get(paramCompression)
       : req.header.get(headerUnaryEncoding);
-    const type = isGet
+    const custom = customType(req.header.get(headerContentType));
+    const codec = custom && extensions.get(custom);
+    if (custom && (isGet || !codec)) return uResponseUnsupportedMediaType;
+    const type = custom ? { binary: true, stream: false } : isGet
       ? parseEncodingQuery(queryParams.get(paramEncoding))
       : parseContentType(req.header.get(headerContentType));
     if (type == undefined || type.stream) {
@@ -201,9 +212,7 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       requestSignal: req.signal,
       requestHeader: req.header,
       responseHeader: {
-        [headerContentType]: type.binary
-          ? contentTypeUnaryProto
-          : contentTypeUnaryJson,
+        [headerContentType]: custom ?? (type.binary ? contentTypeUnaryProto : contentTypeUnaryJson),
       },
     });
     const compression = compressionNegotiate(
@@ -249,11 +258,12 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       const input = parseUnaryMessage(
         spec.method,
         type.binary,
-        serialization,
+        codec || serialization,
         reqBody
       );
       const output = await invokeUnaryImplementation(spec, context, input);
-      body = serialization.getO(type.binary).serialize(output);
+      body = (codec || serialization).getO(type.binary).serialize(output);
+      if (custom) context.responseHeader.set(headerContentType, custom);
       const compressed = body.byteLength >= opt.compressMinBytes;
       if (compression.response && compressed) {
         body = await compressWithSignal(

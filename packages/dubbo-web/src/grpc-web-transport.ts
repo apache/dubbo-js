@@ -32,6 +32,10 @@ import type {
   UnaryResponse,
 } from "@apachedubbo/dubbo";
 import {
+  checkContentType,
+  checkUserContentType,
+  resolveTransportFormat,
+  type GrpcWebContentType,
   createClientMethodSerializers,
   createConsumerCallMetrics,
   type CommonTransportOptions,
@@ -50,6 +54,7 @@ import {
   validateResponse,
   validateTrailer,
 } from "@apachedubbo/dubbo/protocol-grpc-web";
+import type { CallOptions } from "@apachedubbo/dubbo";
 import type { TripleClientServiceOptions } from "@apachedubbo/dubbo/protocol-triple";
 import { assertFetchApi } from "./assert-fetch-api.js";
 import {
@@ -87,6 +92,9 @@ export interface GrpcWebTransportOptions {
    * not all gRPC-web implementations support JSON.
    */
   useBinaryFormat?: boolean;
+
+  /** Explicit gRPC-Web message format. */
+  contentType?: GrpcWebContentType;
 
   /**
    * Interceptors that should be applied to all calls running through
@@ -145,14 +153,16 @@ export function createGrpcWebTransport(
 ): Transport {
   assertFetchApi();
   const metrics = createConsumerCallMetrics(options.observableOptions, "grpc-web");
-  const useBinaryFormat = options.useBinaryFormat ?? true;
+  const defaults = resolveTransportFormat(
+    "grpc-web", options, true
+  );
   const fetch = options.fetch ?? globalThis.fetch;
   const limits = validateReadWriteMaxBytes(
     options.readMaxBytes,
     options.writeMaxBytes,
     undefined
   );
-  function validateResponseHeaders(status: number, headers: Headers) {
+  function validateResponseHeaders(status: number, headers: Headers, useBinaryFormat: boolean) {
     const result = validateResponse(status, headers);
     if (result.foundStatus) return result;
 
@@ -179,8 +189,12 @@ export function createGrpcWebTransport(
       timeoutMs: number | undefined,
       header: Headers,
       message: PartialMessage<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<UnaryResponse<I, O>> {
+      const { useBinaryFormat, explicitContentType } = call?.contentType === undefined
+        ? defaults : resolveTransportFormat("grpc-web", call, defaults.useBinaryFormat);
+      if (explicitContentType) checkUserContentType("grpc-web", header, useBinaryFormat);
       const { normalize, serialize, parse } = createClientMethodSerializers(
         method,
         useBinaryFormat,
@@ -208,6 +222,9 @@ export function createGrpcWebTransport(
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
+          if (explicitContentType) {
+            checkContentType("grpc-web", req.header, useBinaryFormat, "request");
+          }
           const body = encodeEnvelope(0, serialize(req.message));
           const response = await fetch(req.url, {
             ...req.init,
@@ -218,7 +235,7 @@ export function createGrpcWebTransport(
           const { foundStatus } = validateFetchResponse(
             response,
             req.signal,
-            validateResponseHeaders
+            (status, headers) => validateResponseHeaders(status, headers, useBinaryFormat)
           );
           if (!response.body) {
             throw "missing response body";
@@ -291,8 +308,12 @@ export function createGrpcWebTransport(
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
       input: AsyncIterable<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<StreamResponse<I, O>> {
+      const { useBinaryFormat, explicitContentType } = call?.contentType === undefined
+        ? defaults : resolveTransportFormat("grpc-web", call, defaults.useBinaryFormat);
+      if (explicitContentType) checkUserContentType("grpc-web", header, useBinaryFormat);
       const codec = createServerStreamingCodec(method, useBinaryFormat, options, limits);
 
       async function* parseResponseBody(
@@ -353,6 +374,9 @@ export function createGrpcWebTransport(
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req) => {
+          if (explicitContentType) {
+            checkContentType("grpc-web", req.header, useBinaryFormat, "request");
+          }
           const body = await codec.encodeRequest(req.message);
           const fRes = await fetch(req.url, {
             ...req.init,
@@ -363,7 +387,7 @@ export function createGrpcWebTransport(
           const { foundStatus } = validateFetchResponse(
             fRes,
             req.signal,
-            validateResponseHeaders
+            (status, headers) => validateResponseHeaders(status, headers, useBinaryFormat)
           );
           if (!fRes.body) {
             throw "missing response body";

@@ -17,7 +17,7 @@ import { Code, DubboError } from '@apachedubbo/dubbo'
 
 import type { ServiceConfig } from './application.js'
 
-const reexportKeys = ['group', 'version', 'path', 'javaDiscoveryAlias', 'useJavaPackageAsPath', 'token', 'auth',
+const reexportKeys = ['contentTypes', 'group', 'version', 'path', 'javaDiscoveryAlias', 'useJavaPackageAsPath', 'token', 'auth',
   'filters', 'rpcObservers', 'timeoutMs', 'maxTimeoutMs', 'retries', 'weight', 'executes', 'executesScope',
   'loadbalance', 'tag', 'warmupMs', 'deprecated', 'validate', 'parameters', 'methods'] as const
 export type ReexportConfig = Pick<ServiceConfig, typeof reexportKeys[number]>

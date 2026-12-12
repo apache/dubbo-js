@@ -23,6 +23,7 @@ import type {
   PartialMessage,
 } from "@bufbuild/protobuf";
 import { DubboError } from "../dubbo-error.js";
+import type { CommonTransportOptions } from "./transport-options.js";
 import { Code } from "../code.js";
 import { assertReadMaxBytes, assertWriteMaxBytes } from "./limit-io.js";
 
@@ -77,29 +78,32 @@ export function createMethodSerializationLookup<
     readMaxBytes: number;
   }
 ): MethodSerializationLookup<I, O> {
-  const inputBinary = limitSerialization(
-    createBinarySerialization(method.I, binaryOptions),
-    limitOptions
-  );
-  const inputJson = limitSerialization(
-    createJsonSerialization(method.I, jsonOptions),
-    limitOptions
-  );
-  const outputBinary = limitSerialization(
-    createBinarySerialization(method.O, binaryOptions),
-    limitOptions
-  );
-  const outputJson = limitSerialization(
-    createJsonSerialization(method.O, jsonOptions),
-    limitOptions
-  );
-  return {
-    getI(useBinaryFormat) {
-      return useBinaryFormat ? inputBinary : inputJson;
-    },
-    getO(useBinaryFormat) {
-      return useBinaryFormat ? outputBinary : outputJson;
-    },
+  // A binary-only RPC never needs the JSON encoder, decoder or option copies.
+  function forType<T extends Message<T>>(type: MessageType<T>) {
+    let binary: Serialization<T> | undefined;
+    let json: Serialization<T> | undefined;
+    return (useBinaryFormat: boolean) => {
+      if (useBinaryFormat) {
+        return binary ??= limitSerialization(createBinarySerialization(type, binaryOptions), limitOptions);
+      }
+      return json ??= limitSerialization(createJsonSerialization(type, jsonOptions), limitOptions);
+    };
+  }
+  return { getI: forType(method.I), getO: forType(method.O) };
+}
+
+/** Share codecs within one transport. The format is still chosen by each call. */
+export function createClientSerializationCache(
+  options: Pick<CommonTransportOptions, "binaryOptions" | "jsonOptions" | "readMaxBytes" | "writeMaxBytes">
+) {
+  // Generated descriptors are stable. A dynamic descriptor must not keep its types alive.
+  const methods = new WeakMap<object, unknown>();
+  return function lookup<I extends Message<I>, O extends Message<O>>(method: MethodInfo<I, O>) {
+    const cached = methods.get(method) as MethodSerializationLookup<I, O> | undefined;
+    if (cached) return cached;
+    const codecs = createMethodSerializationLookup(method, options.binaryOptions, options.jsonOptions, options);
+    methods.set(method, codecs);
+    return codecs;
   };
 }
 

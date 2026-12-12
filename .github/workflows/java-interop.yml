@@ -25,8 +25,27 @@ on:
   workflow_dispatch:
     inputs:
       java_runtime_version:
-        description: Java runtime artifact for the strict TLS discovery cases
+        description: Java runtime version for direct RPC and discovery with the 3.3.7 fixture
         type: string
+      java_runtime_sha256:
+        description: Expected SHA-256 of the selected Dubbo runtime jar
+        type: string
+      triple_codecs:
+        description: Exercise Hessian2, custom HTTP codecs and browser CORS with a TripleCodec runtime
+        type: boolean
+        default: false
+      triple_media:
+        description: Exercise Triple discovery, mixed releases and Java interface formats with a compatible Java runtime
+        type: boolean
+        default: false
+      triple_http:
+        description: Exercise native Java and Node unary HTTP with a compatible Java runtime
+        type: boolean
+        default: false
+      grpc_json:
+        description: Exercise opt-in gRPC ProtoJSON with a compatible Java runtime
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -103,4 +122,10 @@ jobs:
         env:
           DUBBO_JAVA_VERSION: ${{ matrix.dubbo }}
           DUBBO_JAVA_RUNTIME_VERSION: ${{ matrix.dubbo == '3.3.7' && inputs.java_runtime_version || '' }}
+          DUBBO_JAVA_RUNTIME_SHA256: ${{ matrix.dubbo == '3.3.7' && inputs.java_runtime_sha256 || '' }}
+          DUBBO_TEST_TRIPLE_BROWSER: ${{ matrix.dubbo == '3.3.7' && inputs.triple_codecs && '1' || '' }}
+          DUBBO_TEST_TRIPLE_CODECS: ${{ matrix.dubbo == '3.3.7' && inputs.triple_codecs && '1' || '' }}
+          DUBBO_TEST_TRIPLE_MEDIA: ${{ matrix.dubbo == '3.3.7' && (inputs.triple_media || inputs.triple_codecs) && '1' || '' }}
+          DUBBO_TEST_TRIPLE_HTTP: ${{ matrix.dubbo == '3.3.7' && (inputs.triple_http || inputs.triple_codecs) && '1' || '' }}
+          DUBBO_TEST_GRPC_JSON: ${{ matrix.dubbo == '3.3.7' && (inputs.grpc_json || inputs.triple_codecs) && '1' || '' }}
         run: npm run test:interop:nacos --workspace=@apachedubbo/dubbo-node-test

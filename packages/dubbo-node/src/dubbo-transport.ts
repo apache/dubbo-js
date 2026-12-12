@@ -19,7 +19,12 @@ import type {
   JsonWriteOptions,
 } from "@bufbuild/protobuf";
 import type { Interceptor, Transport } from "@apachedubbo/dubbo";
-import type { Compression } from "@apachedubbo/dubbo/protocol";
+import {
+  type Compression,
+  type UnaryContentType,
+  type TripleCodec,
+  resolveTransportFormat,
+} from "@apachedubbo/dubbo/protocol";
 import { createTransport } from "@apachedubbo/dubbo/protocol-triple";
 import {
   type DeprecatedNodeTransportOptions,
@@ -50,6 +55,10 @@ type DubboTransportOptions = NodeTransportOptions &
      * By default, dubbo-node clients use the binary format.
      */
     useBinaryFormat?: boolean;
+
+    /** Select the bare unary HTTP format. Streaming requires the default transport. */
+    contentType?: UnaryContentType;
+    codecs?: readonly TripleCodec[];
 
     /**
      * Interceptors that should be applied to all calls running through
@@ -132,5 +141,6 @@ type DubboTransportOptions = NodeTransportOptions &
 export function createDubboTransport(
   options: DubboTransportOptions
 ): Transport {
-  return createTransport(validateNodeTransportOptions(options));
+  const format = resolveTransportFormat("http", options, true);
+  return createTransport({ ...validateNodeTransportOptions(options), codecs: options.codecs, ...format });
 }

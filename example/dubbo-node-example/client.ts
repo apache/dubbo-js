@@ -83,7 +83,14 @@ try {
         console.log("Discovered policy", { url, listener, weight, timeout });
       }
     }
+    const contentType = process.env.DUBBO_CONTENT_TYPE;
+    if (contentType !== undefined && contentType !== "application/grpc+proto" &&
+        contentType !== "application/grpc+json" && contentType !== "application/json" &&
+        contentType !== "application/proto") {
+      throw new Error("Unsupported Triple content type");
+    }
     const reply = await client.say({ sentence: process.argv[2] ?? "Hello World" }, {
+      contentType,
       timeoutMs: 1000,
       waitForReady: true,
     });

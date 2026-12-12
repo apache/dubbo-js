@@ -35,7 +35,14 @@ const app = createDubbo({
       port: Number(process.env.DUBBO_TRIPLE_PORT ?? "50051"),
       accepts: 256,
       triple: { maxMessageSize: 4 * 1024 * 1024, maxConcurrentStreams: 100 },
-      httpJson: { port: Number(process.env.DUBBO_JSON_PORT ?? "8080") },
+      httpJson: {
+        port: Number(process.env.DUBBO_JSON_PORT ?? "8080"),
+        advertisedPort: process.env.DUBBO_ADVERTISED_JSON_PORT
+          ? Number(process.env.DUBBO_ADVERTISED_JSON_PORT) : undefined,
+      },
+      contentTypes: process.env.DUBBO_TRIPLE_MEDIA === "1"
+        ? ["application/grpc", "application/grpc+json", "application/json", "application/proto"]
+        : undefined,
     },
   },
 });

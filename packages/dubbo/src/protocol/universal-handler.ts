@@ -29,6 +29,8 @@ import type {
 } from './universal.js'
 import { uResponseMethodNotAllowed, uResponseUnsupportedMediaType, uResponseVersionNotSupported } from './universal.js'
 import type { ContentTypeMatcher } from './content-type-matcher.js'
+import type { TripleCodec } from "./triple-codec.js";
+import { isCustomType, acceptsResponse, methodContentTypes, normalizeContentType, unary, type ProviderContentType } from "./content-type.js";
 import { contentTypeMatcher } from './content-type-matcher.js'
 import type { Compression } from './compression.js'
 import type { ProtocolHandlerFactory } from './protocol-handler-factory.js'
@@ -47,6 +49,9 @@ import { rpcMetricStatus } from './rpc-metrics.js'
  * @private Internal code, does not follow semantic versioning.
  */
 export interface UniversalHandlerOptions {
+  /** Restrict this route to an explicit set of wire formats. */
+  contentTypes?: readonly ProviderContentType[];
+  codecs?: readonly TripleCodec[];
   /**
    * Compression algorithms available to a server for decompressing request
    * messages, and for compressing response messages.
@@ -210,6 +215,8 @@ export function validateUniversalHandlerOptions(
       opt.writeMaxBytes,
       opt.compressMinBytes
     ),
+    ...(opt.codecs === undefined ? {} : { codecs: opt.codecs }),
+    ...(opt.contentTypes === undefined ? {} : { contentTypes: opt.contentTypes }),
     jsonOptions: opt.jsonOptions,
     binaryOptions: opt.binaryOptions,
     maxTimeoutMs,
@@ -231,10 +238,11 @@ export function validateUniversalHandlerOptions(
  */
 export function createUniversalServiceHandlers(
   spec: ServiceImplSpec,
-  protocols: ProtocolHandlerFactory[]
+  protocols: ProtocolHandlerFactory[],
+  contentTypes?: readonly ProviderContentType[]
 ): UniversalHandler[] {
   return Object.entries(spec.methods).map(([, implSpec]) =>
-    createUniversalMethodHandler(implSpec, protocols)
+    createUniversalMethodHandler(implSpec, protocols, contentTypes)
   );
 }
 
@@ -248,9 +256,10 @@ export function createUniversalServiceHandlers(
  */
 export function createUniversalMethodHandler(
   spec: MethodImplSpec,
-  protocols: ProtocolHandlerFactory[]
+  protocols: ProtocolHandlerFactory[],
+  contentTypes?: readonly ProviderContentType[]
 ): UniversalHandler {
-  return negotiateProtocol(protocols.map((f) => f(spec)));
+  return negotiateProtocol(protocols.map((f) => f(spec)), contentTypes);
 }
 
 /**
@@ -267,7 +276,8 @@ export function createUniversalMethodHandler(
  * @private Internal code, does not follow semantic versioning.
  */
 export function negotiateProtocol(
-  protocolHandlers: UniversalHandler[]
+  protocolHandlers: UniversalHandler[],
+  contentTypes?: readonly ProviderContentType[]
 ): UniversalHandler {
   if (protocolHandlers.length == 0) {
     throw new DubboError("at least one protocol is required", Code.Internal);
@@ -295,11 +305,18 @@ export function negotiateProtocol(
       Code.Internal
     );
   }
+  const allowed = methodContentTypes(contentTypes, method.kind === MethodKind.Unary);
+  if (allowed && !allowed.some(type => protocolHandlers.some(h => h.supportedContentType(type))))
+    throw new DubboError("no enabled protocol supports contentTypes", Code.InvalidArgument);
+
   async function protocolNegotiatingHandler(
     request: UniversalServerRequest
   ): Promise<UniversalServerResponse> {
     const startedAt = performance.now();
     const contentType = request.header.get("Content-Type") ?? "";
+    const type = allowed && normalizeContentType(request.method === "GET"
+      ? "application/" + new URL(request.url).searchParams.get("encoding")
+      : contentType);
     const matchingMethod = protocolHandlers.filter((h) =>
       h.allowedMethods.includes(request.method)
     );
@@ -347,8 +364,10 @@ export function negotiateProtocol(
         };
       } else if (matchingMethod.length === 0) {
         response = uResponseMethodNotAllowed;
-      } else if (selected === undefined) {
+      } else if (!selected || (allowed && (!type || !allowed.includes(type)))) {
         response = uResponseUnsupportedMediaType;
+      } else if (type && (unary.test(type) || isCustomType(type)) && !acceptsResponse(request.header.get("accept"), type)) {
+        response = { status: 406 };
       } else {
         response = await selected(request);
       }

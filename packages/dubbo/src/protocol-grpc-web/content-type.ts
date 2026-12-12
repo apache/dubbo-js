@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { grpcWeb } from "../protocol/content-type.js";
+
 /**
  * Regular Expression that matches any valid gRPC-web Content-Type header value.
  * Note that this includes application/grpc-web-text with the additional base64
@@ -19,8 +21,7 @@
  *
  * @private Internal code, does not follow semantic versioning.
  */
-export const contentTypeRegExp =
-  /^application\/grpc-web(-text)?(?:\+(?:(json)(?:; ?charset=utf-?8)?|proto))?$/i;
+export const contentTypeRegExp = grpcWeb;
 
 export const contentTypeProto = "application/grpc-web+proto";
 export const contentTypeJson = "application/grpc-web+json";

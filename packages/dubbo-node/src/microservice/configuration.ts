@@ -16,6 +16,7 @@
 import { Code, DubboError } from '@apachedubbo/dubbo'
 import { Headers } from 'headers-polyfill'
 import type { ApplicationProperties } from './config-center.js'
+import { intersectContentTypes } from '@apachedubbo/dubbo/protocol'
 import { captureOrigins } from './call-policy.js'
 import type { TracedKey } from './call-policy.js'
 import type { RpcFilter } from './rpc-filters.js'
@@ -104,10 +105,21 @@ export function resolveServiceConfig(options: DubboOptions, service?: ServiceCon
     { parameters: options.application.parameters, rpcObservers: options.rpcObservers }, options.service, named,
     { parameters: protocol?.parameters, register: protocol?.register }, service
   ])
+  const router = protocol?.router
+  const types = intersectContentTypes(router?.contentTypes, protocol?.contentTypes, ...layers.map(layer => layer?.contentTypes))
+  if (types) config.contentTypes = types.filter(type =>
+    type.startsWith('application/grpc-web') ? router?.grpcWeb !== false :
+      type.startsWith('application/grpc') ? router?.grpc !== false : router?.triple !== false)
+  if (config.contentTypes?.length === 0)
+    throw new DubboError('no contentTypes enabled on this listener', Code.InvalidArgument)
   return {
     config,
-    method: resolveMethods<ServiceMethodConfig>(layers, matches =>
-      merge([{ rpcObservers: config.rpcObservers, filters: config.filters }, ...matches]))
+    method: resolveMethods<ServiceMethodConfig>(layers, matches => {
+      const method = merge<ServiceMethodConfig>([{ rpcObservers: config.rpcObservers, filters: config.filters }, ...matches])
+      const accepted = intersectContentTypes(config.contentTypes, ...matches.map(m => m.contentTypes))
+      if (accepted) method.contentTypes = accepted
+      return method
+    })
   }
 }
 

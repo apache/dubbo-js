@@ -43,9 +43,11 @@ const GreetingService = defineJavaInterface("org.apache.dubbo.example.GreetingSe
 });
 
 const encoding = process.argv[2] ?? "wrapper";
-if (encoding !== "wrapper" && encoding !== "http-json") {
-  throw new Error('Choose "wrapper" or "http-json".');
+if (encoding !== "wrapper" && encoding !== "http-json" &&
+    encoding !== "application/triple+wrapper" && encoding !== "application/grpc+json") {
+  throw new Error("Choose wrapper, http-json, application/triple+wrapper or application/grpc+json.");
 }
+const hessian = { maxDepth: 32, maxCollectionSize: 1024, maxReferences: 2048 };
 
 const app = createDubbo({ application: { name: "java-example-consumer" }, ...discoveryOptions() });
 const target = process.env.DUBBO_JAVA_URL;
@@ -54,16 +56,17 @@ const client = app.referenceJava(GreetingService, {
   ...(target || !registryAddress
     ? { url: target ?? "http://127.0.0.1:50052", subscribe: false }
     : {}),
-  ...(encoding === "wrapper"
-    ? { encoding, hessian: { maxDepth: 32, maxCollectionSize: 1024, maxReferences: 2048 } }
-    : { encoding }),
+  ...(encoding === "wrapper" ? { encoding, hessian }
+    : encoding === "http-json" ? { encoding }
+    : encoding === "application/triple+wrapper" ? { contentType: encoding, hessian }
+    : { contentType: encoding }),
   check: true,
   checkTimeoutMs: 5000,
 });
 try {
   await app.start();
   console.log(await client.greet(process.argv[3] ?? "Ada", { timeoutMs: 1500 }));
-  if (encoding === "wrapper") {
+  if (encoding === "wrapper" || encoding === "application/triple+wrapper") {
     const profile = await client.findProfile(9007199254740993n, { timeoutMs: 1500 });
     console.log(profile.id.toString(), profile.tags.join(", "));
   }

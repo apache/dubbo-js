@@ -165,6 +165,12 @@ configs:
 
 要验证只直连的服务，在提供方设置 `DUBBO_DIRECT_ONLY=1` 后重新启动。客户端使用 `DUBBO_URL=http://127.0.0.1:50051`。不注册不会阻止其他客户端直连，请另行设置访问控制。
 
+## 在发现的实例中选择报文格式
+
+设置 `DUBBO_TRIPLE_MEDIA=1` 启动示例服务，显式允许二进制 gRPC、gRPC JSON、一元 JSON 和一元 Protobuf。使用上面的注册中心配置启动客户端时，加上 `DUBBO_CONTENT_TYPE=application/grpc+json` 即可限定本次调用的格式。没有兼容实例时，客户端返回 `FailedPrecondition`。取消这两个环境变量即可恢复默认模式。
+
+明文 HTTP/1.1 使用单独的监听端口。若要允许客户端通过注册中心发现该端口，将 `DUBBO_ADVERTISED_JSON_PORT` 设为客户端能访问的端口，例如 `8080`。本例的 Node 客户端默认走 HTTP/2。
+
 ## 调用 Java 接口
 
 安装 JDK 17 或以上版本及 Maven。在一个终端启动示例 Java 服务，在另一个终端使用 Node.js 调用。
@@ -179,6 +185,22 @@ pnpm --filter dubbo-node-example client:java http-json Ada
 ```
 
 两种调用均返回 `Hello, Ada`。Wrapper 模式还调用 `findProfile(long)`，用 Hessian2 value schema 将 Java DTO 中的 `long` 和 `List<String>` 解码为 `bigint` 和数组，输出 `9007199254740993 dubbo, hessian2`。
+
+### 使用支持显式媒体类型的 Java 版本
+
+先将支持 `tri.content-types` 的 Java 构件安装到 Maven 仓库，设置 `DUBBO_VERSION` 为该构件的版本号。停止前面的服务，执行下列命令启动支持新旧调用的提供方。
+
+```sh
+DUBBO_TRIPLE_MEDIA=1 mvn -f example/dubbo-node-example/java-provider/pom.xml \
+  -Ddubbo.version="$DUBBO_VERSION" compile exec:java
+```
+
+在另一个终端调用。第一条使用 Hessian2 参数类型向量，第二条用 gRPC 帧传输 Java 参数 JSON，适用于能按方法名唯一定位的一元方法。
+
+```sh
+pnpm --filter dubbo-node-example client:java application/triple+wrapper Ada
+pnpm --filter dubbo-node-example client:java application/grpc+json Ada
+```
 
 用 `DUBBO_JAVA_URL` 可指定直连端点。要通过注册中心发现 Java 服务，为 Java 进程设置 `DUBBO_JAVA_REGISTRY_URL`，为 Node.js 进程设置指向同一注册中心的 `DUBBO_REGISTRY_URL`。Java 侧使用实例注册和 Triple 元数据服务。使用 Nacos 时，Java 地址使用 Java SDK 的格式，Node.js 地址可带 `nacosApiVersion` 查询参数。
 

@@ -85,6 +85,10 @@ export type {
   AsyncIterableSink,
   WritableIterable,
 } from "./async-iterable.js";
+export { registerTripleCodecs, requireTripleCodec, codecSerializers } from "./triple-codec.js";
+export type { TripleCodec } from "./triple-codec.js";
+export { wrapperType, hessianType, wrapperMedia, wrapperHeader, isCustomType, customType, isWrapperType, normalizeContentType, intersectContentTypes, methodContentTypes, resolveTransportFormat, checkContentType, checkUserContentType } from "./content-type.js";
+export type { WrapperContentType, CustomContentType, ProviderContentType, IdlContentType, GrpcContentType, GrpcWebContentType, UnaryContentType } from "./content-type.js";
 export { contentTypeMatcher } from "./content-type-matcher.js";
 export type { ContentTypeMatcher } from "./content-type-matcher.js";
 export {

@@ -36,6 +36,76 @@ and both transports honor `serviceGroup` and `serviceVersion` in the client
 configuration when the server requires them. Both accept an `AbortSignal` in
 the call options.
 
+### Select an explicit message format
+
+For unary methods, `createDubboTransport` accepts `contentType` values
+`"application/json"` and `"application/proto"`. Leave `contentType` unset
+for automatic unary and streaming framing. For a gRPC-Web endpoint, use
+`createGrpcWebTransport` with `"application/grpc-web+proto"` or
+`"application/grpc-web+json"`. The server must support the selected format.
+A conflicting `useBinaryFormat` value fails before Fetch starts. Successful
+responses must match the explicit format.
+
+A call can override the transport default within the same protocol. For
+example, `client.greet({ name: "Ada" }, { contentType: "application/proto" })`
+selects a binary unary response from a Triple HTTP endpoint. The next call
+uses the original transport default. A gRPC-Web client accepts only its own
+media types. An incompatible override fails before sending the request.
+
+### Supply a browser codec
+
+For a Protobuf IDL unary POST, supply a browser-compatible `TripleCodec` and
+select its exact media type. The endpoint must explicitly allow the same type.
+Use a browser implementation that returns `Uint8Array` and reconstructs the
+declared message class in `parse`.
+
+```ts
+import type { TripleCodec } from "@apachedubbo/dubbo";
+import { createDubboTransport } from "@apachedubbo/dubbo-web";
+
+export function transportFor(codec: TripleCodec) {
+  return createDubboTransport({
+    baseUrl: "https://api.example.com",
+    codecs: [codec],
+    contentType: codec.contentType,
+  });
+}
+```
+
+Use `application/vnd.triple.<name>` without parameters. Omit `useBinaryFormat`.
+Custom calls always use POST, even with `useHttpGet`. Fetch checks the successful
+response type before decoding. Configure CORS for cross-origin requests.
+The [provider configuration and Java SPI](../dubbo-node/README.md#register-an-http-unary-codec)
+describe the peer contract. Keep streaming and gRPC-Web on their built-in media.
+
+### Allow a browser origin
+
+A browser preflights a cross-origin POST with OPTIONS. Configure the exact
+page origin (scheme, host and port) on the provider. For a Node adapter, use
+`cors.allowedHeaders` and `cors.exposedHeaders` from `@apachedubbo/dubbo` in
+the CORS middleware, add any application-specific headers and vary responses
+by `Origin`. Handle preflight before RPC routing. Apply the same origin policy
+to the actual POST.
+
+For a Java provider with Triple HTTP and CORS support, configure the protocol
+before starting Dubbo. Supply the origin of the web page that initiates the request.
+
+```java
+CorsConfig cors = protocol.getTripleOrDefault().getRestOrDefault().getCorsOrDefault();
+cors.setAllowedOrigins(new String[] {"https://app.example.com"});
+cors.setAllowedMethods(new String[] {"POST"});
+cors.setAllowedHeaders(new String[] {
+    "content-type", "tri-protocol-version", "tri-service-group",
+    "tri-service-version", "tri-service-timeout"
+});
+```
+
+Import `org.apache.dubbo.config.nested.CorsConfig`. The browser must receive
+`Access-Control-Allow-Origin` on the preflight and the actual response.
+A plain 204 response with only `Allow` is insufficient.
+See the [local browser test](../dubbo-node-test/java/browser-cors.mjs) for
+separate allowed and denied origins.
+
 ## Message size limits
 
 Set `writeMaxBytes` to bound the serialized request message before it is framed

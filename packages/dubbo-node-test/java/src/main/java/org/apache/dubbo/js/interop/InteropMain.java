@@ -19,21 +19,28 @@ package org.apache.dubbo.js.interop;
 
 import com.alibaba.com.caucho.hessian.io.Hessian2Input;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.Timestamp;
 import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.common.utils.JsonUtils;
 import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.MethodConfig;
 import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.config.SslConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
+import org.apache.dubbo.config.nested.CorsConfig;
+import org.apache.dubbo.config.nested.RestConfig;
 import org.apache.dubbo.config.nested.TripleConfig;
 import org.apache.dubbo.remoting.http12.rest.Mapping;
 import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.protocol.tri.TripleInvoker;
 
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.curator.framework.CuratorFrameworkFactory;
@@ -52,6 +59,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class InteropMain {
     private static final String GROUP = "interop";
@@ -61,9 +69,30 @@ public final class InteropMain {
 
     public static void main(String[] args) throws Exception {
         System.out.println("DUBBO_VERSION " + Version.getVersion());
+        if ("runtime".equals(args[0])) {
+            System.out.println("TRIPLE_JAR " + Path.of(
+                    TripleInvoker.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+            System.out.println("HESSIAN_LITE_VERSION " + Hessian2Input.class.getPackage().getImplementationVersion());
+            System.out.println("HESSIAN_JAR " + Path.of(
+                    Hessian2Input.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+            return;
+        }
         int port = Integer.parseInt(args[1]);
         switch (args[0]) {
+            case "http-content-types" -> {
+                HttpContentTypeClient.verify(port, GROUP, VERSION);
+                System.out.println("JAVA_CONSUMER_OK");
+            }
+            case "codec-client" -> callCodec(port, args[2], args[3]);
+            case "lost-reply" -> loseReply(port, args[2]);
+            case "java-peer" -> callJavaPeer(port, args.length > 2 ? args[2] : null,
+                    args.length > 3 ? args[3] : "2");
             case "provider" -> provide(port, null, null, null);
+            case "provider-cors" -> {
+                System.setProperty("interop.codec", "true");
+                System.setProperty("interop.origin", args[2]);
+                provide(port, null, null, null);
+            }
             case "provider-limited" -> provide(port, null, null, 1);
             case "provider-tls" -> provide(port, args[2], args[3], null);
             case "registry" -> register(port);
@@ -87,6 +116,19 @@ public final class InteropMain {
         ProtocolConfig protocol = new ProtocolConfig("tri", port);
         protocol.setHost("127.0.0.1");
         protocol.setSerialization("hessian2");
+        String origin = System.getProperty("interop.origin");
+        if (origin != null) {
+            CorsConfig cors = new CorsConfig();
+            cors.setAllowedOrigins(new String[] {origin});
+            cors.setAllowedMethods(new String[] {"POST"});
+            cors.setAllowedHeaders(new String[] {
+                "content-type", "tri-protocol-version", "tri-service-group", "tri-service-version", "tri-service-timeout"
+            });
+            cors.setMaxAge(0L);
+            RestConfig rest = new RestConfig();
+            rest.setCors(cors);
+            protocol.getTripleOrDefault().setRest(rest);
+        }
         if (maxConcurrentStreams != null) {
             TripleConfig triple = new TripleConfig();
             triple.setMaxConcurrentStreams(maxConcurrentStreams);
@@ -97,6 +139,14 @@ public final class InteropMain {
                 .service(service(TripleInterop.class, new IdlProvider()))
                 .service(service(LegacyService.class, new LegacyProvider()))
                 .service(service(HessianTypesService.class, new HessianTypesService.Provider()));
+        if (Boolean.getBoolean("interop.http.provider")) {
+            bootstrap.service(service(FormatInterop.class, new DubboFormatInteropTriple.FormatInteropImplBase() {
+                @Override
+                public FormatSample echo(FormatSample request) {
+                    return request;
+                }
+            }));
+        }
         if (certificate != null) {
             protocol.setSslEnabled(true);
             SslConfig ssl = new SslConfig();
@@ -168,7 +218,96 @@ public final class InteropMain {
         config.setGroup(GROUP);
         config.setVersion(VERSION);
         config.setRef(implementation);
+        if (type == LegacyService.class && Boolean.getBoolean("interop.codec")) {
+            config.setParameters(Map.of("tri.content-types",
+                    "application/grpc+proto,application/grpc+json,application/json,application/triple+wrapper,application/triple+hessian2"));
+        } else if (type == TripleInterop.class && Boolean.getBoolean("interop.codec")) {
+            config.setParameters(Map.of("tri.content-types",
+                    "application/grpc+proto,application/grpc+json,application/json,application/proto,application/vnd.triple.base64"));
+        } else if (type == LegacyService.class && Boolean.getBoolean("interop.wrapper.provider")) {
+            config.setParameters(Map.of("tri.content-types","application/grpc+proto,application/grpc+json,application/json,application/triple+wrapper"));
+        } else if ((type == TripleInterop.class || type == FormatInterop.class) && Boolean.getBoolean("interop.http.provider")) {
+            // The same fixture is compiled with release generators which predate these setters.
+            try {
+                config.getClass().getMethod("setContentTypes", String[].class).invoke(config,
+                        (Object) new String[]{"application/grpc+proto", "application/grpc+json", "application/json", "application/proto"});
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Runtime does not support ServiceConfig.contentTypes", e);
+            }
+        } else if (type == TripleInterop.class && Boolean.getBoolean("interop.grpc.json.provider")) {
+            config.setParameters(Map.of("tri.content-types", "application/grpc+proto,application/grpc+json"));
+        }
         return config;
+    }
+
+    private static <T> ReferenceConfig<T> javaPeer(Class<T> type, int port) {
+        ReferenceConfig<T> reference = new ReferenceConfig<>();
+        reference.setInterface(type);
+        reference.setUrl("tri://127.0.0.1:" + port);
+        reference.setGroup(GROUP);
+        reference.setVersion(VERSION);
+        reference.setTimeout(5000);
+        reference.setRetries(0);
+        return reference;
+    }
+
+    private static void callCodec(int port, String type, String version) {
+        ReferenceConfig<TripleInterop> reference = javaPeer(TripleInterop.class, port);
+        reference.setUrl("tri://[::1]:" + port);
+        reference.setParameters(Map.of("tri.content-type", type, "tri.http-version", version));
+        DubboBootstrap bootstrap = DubboBootstrap.getInstance().application(application("codec-client"))
+                .registry(new RegistryConfig("N/A")).reference(reference);
+        bootstrap.start();
+        try {
+            for (String text : List.of("hello", "互通")) {
+                assertEqual(payload("js:" + text, LARGE_COUNT), reference.get().unary(payload(text, LARGE_COUNT)));
+            }
+            System.out.println("JAVA_CONSUMER_OK");
+        } finally {
+            bootstrap.stop();
+        }
+    }
+
+    private static void loseReply(int port, String type) {
+        ReferenceConfig<TripleInterop> reference = javaPeer(TripleInterop.class, port);
+        reference.setUrl("tri://[::1]:" + port);
+        reference.setParameters(Map.of("tri.content-type", type, "tri.http-version", "2"));
+        DubboBootstrap bootstrap = DubboBootstrap.getInstance().application(application("lost-reply"))
+                .registry(new RegistryConfig("N/A")).reference(reference);
+        bootstrap.start();
+        try {
+            reference.get().unary(payload("lost-reply", LARGE_COUNT));
+            throw new AssertionError("Expected the relay to drop the reply");
+        } catch (RpcException expected) {
+            System.out.println("JAVA_CONSUMER_OK");
+        } finally {
+            bootstrap.stop();
+        }
+    }
+
+    private static void callJavaPeer(int port, String type, String version) throws Exception {
+        ReferenceConfig<TripleInterop> idl = javaPeer(TripleInterop.class, port);
+        ReferenceConfig<LegacyService> legacy = javaPeer(LegacyService.class, port);
+        if ("application/triple+wrapper".equals(type) || "application/triple+hessian2".equals(type) || "java-json".equals(type)) {
+            legacy.setParameters(Map.of("tri.content-type", "java-json".equals(type) ? "application/grpc+json" : type));
+        } else if (type != null) {
+            idl.setParameters(Map.of("tri.content-type", type, "tri.http-version", version));
+        }
+        DubboBootstrap bootstrap = DubboBootstrap.getInstance().application(application("java-peer"))
+                .registry(new RegistryConfig("N/A")).reference(idl).reference(legacy);
+        bootstrap.start();
+        try {
+            assertEqual(payload("java:peer", LARGE_COUNT), idl.get().unary(payload("peer", LARGE_COUNT)));
+            assertEqual("Ada:3", legacy.get().describe("Ada", 3));
+            if ("java-json".equals(type)) {
+                assertEqual(LARGE_COUNT, legacy.get().echoLong(LARGE_COUNT));
+                assertEqual(List.of("a","b"), legacy.get().echoList(List.of("a","b")));
+                legacy.get().ping();
+            }
+            System.out.println("JAVA_CONSUMER_OK");
+        } finally {
+            bootstrap.stop();
+        }
     }
 
     private static void consume(int port, String certificate, String key, boolean cancelUpload) throws Exception {
@@ -177,10 +316,34 @@ public final class InteropMain {
         reference.setGroup(GROUP);
         reference.setVersion(VERSION);
         reference.setUrl("tri://[::1]:" + port + (certificate == null ? "" : "?ssl-enabled=true"));
+        String format = System.getProperty("interop.http.format");
+        if (format != null) {
+            reference.getClass().getMethod("setContentType", String.class).invoke(reference, format);
+            reference.setParameters(Map.of("tri.http-version", System.getProperty("interop.http.version", "2")));
+        } else if (Boolean.getBoolean("interop.grpc.json.consumer")) {
+            reference.setParameters(Map.of("tri.content-type", "application/grpc+json"));
+        }
         reference.setTimeout(5000);
         reference.setRetries(0);
         DubboBootstrap bootstrap = DubboBootstrap.getInstance().application(application("dubbo-js-interop-consumer"))
                 .registry(new RegistryConfig("N/A")).reference(reference);
+        ReferenceConfig<FormatInterop> samples = null;
+        if (format != null) {
+            samples = new ReferenceConfig<>();
+            samples.setInterface(FormatInterop.class);
+            samples.setGroup(GROUP);
+            samples.setVersion(VERSION);
+            samples.setUrl(reference.getUrl());
+            samples.setRetries(0);
+            samples.setTimeout(5000);
+            samples.getClass().getMethod("setContentType", String.class).invoke(samples, "application/grpc+proto");
+            MethodConfig method = new MethodConfig();
+            method.setName("echo");
+            method.getClass().getMethod("setContentType", String.class).invoke(method, format);
+            samples.setMethods(List.of(method));
+            samples.setParameters(reference.getParameters());
+            bootstrap.reference(samples);
+        }
         if (certificate != null) {
             SslConfig ssl = new SslConfig();
             ssl.setClientKeyCertChainPath(certificate);
@@ -191,6 +354,28 @@ public final class InteropMain {
         bootstrap.start();
         try {
             TripleInterop client = reference.get();
+            if (format != null) {
+                for (String text : List.of("你好", "again")) {
+                    assertEqual(payload("js:" + text, LARGE_COUNT), client.unary(payload(text, LARGE_COUNT)));
+                }
+                for (String text : List.of("wrong-type", "wrong-status", "missing-type")) {
+                    try {
+                        client.unary(payload(text, LARGE_COUNT));
+                        throw new AssertionError("Accepted invalid HTTP response " + text);
+                    } catch (RuntimeException expected) {
+                        // The server counts all requests so a format retry cannot go unnoticed.
+                    }
+                }
+                assertEqual(payload("js:recovered", LARGE_COUNT), client.unary(payload("recovered", LARGE_COUNT)));
+                FormatSample sample = FormatSample.newBuilder()
+                        .setId(LARGE_COUNT).setState(FormatSample.State.READY)
+                        .setData(ByteString.copyFrom(new byte[]{0, 1, -1}))
+                        .setTime(Timestamp.newBuilder().setSeconds(1700000000).setNanos(123456789))
+                        .build();
+                assertEqual(sample, samples.get().echo(sample));
+                System.out.println("JAVA_CONSUMER_OK");
+                return;
+            }
             if (cancelUpload) {
                 Collector replies = new Collector();
                 StreamObserver<Payload> input = client.bidiStream(replies);
@@ -279,6 +464,8 @@ public final class InteropMain {
     }
 
     private static final class IdlProvider extends DubboTripleInteropTriple.TripleInteropImplBase {
+        private final AtomicInteger calls = new AtomicInteger();
+
         // The generated async unary overload otherwise shares the HTTP/1.1 mapping.
         @Override
         @Mapping(enabled = false)
@@ -288,6 +475,10 @@ public final class InteropMain {
 
         @Override
         public Payload unary(Payload request) {
+            if ("wire-calls".equals(request.getText())) {
+                return payload("java:wire-calls", calls.get());
+            }
+            calls.incrementAndGet();
             if ("wire-deadline".equals(request.getText())) {
                 Object timeout = RpcContext.getServiceContext().getInvocation().get(CommonConstants.TIMEOUT_KEY);
                 return payload("java:wire-deadline", timeout instanceof Number budget ? budget.longValue() : -1);

@@ -30,7 +30,7 @@ describe("custom fetch", function () {
       const web = protocol === "grpc-web";
       let advertised = "";
       const response = new SimpleResponse({ username: "deadline" });
-      const options: Parameters<typeof createGrpcWebTransport>[0] = {
+      const options = {
         baseUrl: "https://example.com",
         interceptors: [
           (next) => async (request) => {
@@ -58,7 +58,7 @@ describe("custom fetch", function () {
                 headers: { "content-type": "application/json" },
               });
         },
-      };
+      } satisfies Parameters<typeof createGrpcWebTransport>[0];
       const transport = web
         ? createGrpcWebTransport(options)
         : createDubboTransport(options);
@@ -71,6 +71,51 @@ describe("custom fetch", function () {
       expect(remaining).toBeLessThanOrEqual(960);
     });
   }
+
+  it("keeps custom codecs on POST even for cacheable methods and limits the encoded bytes", async () => {
+    const contentType = "application/vnd.triple.reverse";
+    let requests = 0;
+    const client = createPromiseClient(TestService, createDubboTransport({
+      baseUrl: "https://example.com",
+      contentType,
+      codecs: [{
+        contentType,
+        serialize: message => message.toBinary().reverse(),
+        parse: (type, bytes) => type.fromBinary(bytes.slice().reverse()),
+      }],
+      useHttpGet: true,
+      readMaxBytes: 16,
+      fetch: async (_url, init) => {
+        requests++;
+        expect(init?.method).toBe("POST");
+        expect(new Headers(init?.headers).get("content-type")).toBe(contentType);
+        const input = SimpleRequest.fromBinary(new Uint8Array(await new Response(init?.body).arrayBuffer()).reverse());
+        const reply = new SimpleResponse({ username: "x".repeat(input.responseSize) });
+        return new Response(reply.toBinary().reverse(), { headers: { "content-type": contentType } });
+      },
+    }));
+    await expectAsync(client.cacheableUnaryCall({ responseSize: 20 }))
+      .toBeRejectedWith(jasmine.objectContaining({ code: Code.ResourceExhausted }));
+    expect((await client.cacheableUnaryCall({ responseSize: 2 })).username).toBe("xx");
+    expect(requests).toBe(2);
+  });
+
+  it("selects gRPC-Web JSON and validates the actual framed reply", async () => {
+    const contentType = "application/grpc-web+json";
+    const client = createPromiseClient(TestService, createGrpcWebTransport({
+      baseUrl: "https://example.com",
+      contentType,
+      fetch: async (_url, init) => {
+        expect(new Headers(init?.headers).get("content-type")).toBe(contentType);
+        const response = new SimpleResponse({ username: "json" });
+        return new Response(encodeEnvelopes(
+          { flags: 0, data: new TextEncoder().encode(response.toJsonString()) },
+          { flags: trailerFlag, data: trailerSerialize(new Headers({ "grpc-status": "0" })) }
+        ), { headers: { "content-type": contentType } });
+      },
+    }));
+    expect((await client.unaryCall({})).username).toBe("json");
+  });
 
   describe("framed response completion", function () {
     const payload = new SimpleResponse({ username: "browser" }).toBinary();

@@ -64,7 +64,8 @@ export class UnaryCache {
       throw new DubboError('invalid unary cache configuration', Code.InvalidArgument)
   }
 
-  key(args: readonly unknown[], request: Uint8Array, headers: Headers, endpoint: ServiceEndpoint): string | undefined {
+  key(args: readonly unknown[], request: Uint8Array, headers: Headers, endpoint: ServiceEndpoint,
+    contentType: string | undefined): string | undefined {
     const partition = this.options.partition(args)
     if (partition === undefined) return
     if (typeof partition !== 'string' || !partition)
@@ -74,7 +75,7 @@ export class UnaryCache {
     const { name, group, version, path, params } = endpoint.service
     const identity = JSON.stringify([
       name, group, version, path, endpoint.url, endpoint.instance.metadata['dubbo.metadata.revision'],
-      params.token, partition, fields
+      params.token, partition, contentType, fields
     ])
     return createHash('sha256').update(identity).update(request).digest('hex')
   }
