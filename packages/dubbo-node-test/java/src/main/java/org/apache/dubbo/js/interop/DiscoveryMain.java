@@ -38,6 +38,7 @@ import org.apache.dubbo.config.SslConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.rpc.Constants;
 import org.apache.dubbo.rpc.RpcContext;
+import org.apache.dubbo.rpc.cluster.Merger;
 
 import org.apache.curator.framework.CuratorFramework;
 import org.apache.curator.framework.CuratorFrameworkFactory;
@@ -52,6 +53,7 @@ import java.io.InputStreamReader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 public final class DiscoveryMain {
@@ -171,6 +173,8 @@ public final class DiscoveryMain {
             provide(bootstrap, port, group, null, null, false, null);
         } else if (role.equals("consumer") || role.equals("consumer-basic") || role.equals("consumer-custom")) {
             consume(bootstrap, group, "js", null, false);
+        } else if (role.equals("consumer-merge")) {
+            consume(bootstrap, group, "merged", null, false, false, true);
         } else if (role.equals("consumer-adaptive-feedback")) {
             consume(bootstrap, group, "js", null, false, true);
         } else if (role.equals("consumer-tls")) {
@@ -397,6 +401,17 @@ public final class DiscoveryMain {
         legacy.setGroup(group);
         legacy.setVersion(SERVICE_VERSION);
         legacy.setRef(new InteropMain.LegacyProvider());
+        if (Boolean.getBoolean("interop.codec")) {
+            service.setParameters(Map.of("tri.content-types",
+                    "application/grpc,application/grpc+json,application/json,application/proto,application/vnd.triple.base64"));
+            legacy.setParameters(Map.of("tri.content-types",
+                    "application/grpc,application/grpc+json,application/json,application/triple+wrapper,application/triple+hessian2"));
+        } else if (Boolean.getBoolean("interop.media")) {
+            service.setParameters(Map.of("tri.content-types",
+                    "application/grpc,application/grpc+json,application/json,application/proto"));
+            legacy.setParameters(Map.of("tri.content-types",
+                    "application/grpc,application/grpc+json,application/json,application/triple+wrapper"));
+        }
         bootstrap.protocol(protocol).service(service).service(legacy).start();
         if (certificate != null) {
             service.getExportedUrls().stream()
@@ -421,6 +436,22 @@ public final class DiscoveryMain {
     private static void consume(DubboBootstrap bootstrap, String group, String expectedTarget, String tag,
                                 boolean interactive, boolean checkAdaptiveFeedback)
             throws IOException {
+        consume(bootstrap, group, expectedTarget, tag, interactive, checkAdaptiveFeedback, false);
+    }
+
+    public static final class PayloadMerger implements Merger<Payload> {
+        @Override
+        public Payload merge(Payload... values) {
+            if (values.length != 2 || !values[0].equals(values[1])) {
+                throw new AssertionError("Expected matching replies from both groups");
+            }
+            return values[0].toBuilder().setText(values[0].getText().replaceFirst("^js:", "merged:")).build();
+        }
+    }
+
+    private static void consume(DubboBootstrap bootstrap, String group, String expectedTarget, String tag,
+                                boolean interactive, boolean checkAdaptiveFeedback, boolean merge)
+            throws IOException {
         ReferenceConfig<TripleInterop> reference = new ReferenceConfig<>();
         reference.setInterface(TripleInterop.class);
         if (rpcAuth) configureAuth(reference);
@@ -430,6 +461,11 @@ public final class DiscoveryMain {
         reference.setCheck(true);
         reference.setTimeout(10_000);
         reference.setRetries(0);
+        if (merge) reference.setMerger("fixture");
+        if (System.getProperty("interop.type") != null) {
+            reference.setParameters(Map.of("tri.content-type",System.getProperty("interop.type"),
+                    "tri.http-version",System.getProperty("interop.version","2")));
+        }
         try {
             bootstrap.reference(reference).start();
             TripleInterop proxy = reference.get();

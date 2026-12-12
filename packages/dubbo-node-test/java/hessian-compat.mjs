@@ -114,6 +114,30 @@ export function registerHessianCompatibilityTests(getConnection) {
       timeoutMs,
     });
 
+  if (process.env.DUBBO_TEST_TRIPLE_MEDIA === "1") {
+    test("Content-Type: explicit Wrapper preserves aliases, cyclic graphs, exceptions and limits", async () => {
+      const options = { ...getConnection(), contentType: "application/triple+wrapper", timeoutMs };
+      const sdk = createJavaInterfaceClient(service, options);
+      const strict = createJavaInterfaceClient(service, {
+        ...options, hessian: { allowedTypes: [userType] },
+      });
+      assertProfile(await sdk.javaProfile());
+      const graph = new Map();
+      graph.set("self", graph);
+      const value = await sdk.echoGraph(graph);
+      assert.equal(value.get("self"), value);
+      const link = await sdk.javaLink();
+      assert.equal(link.next, link);
+      assert.equal(link.alias, link);
+      await assert.rejects(strict.javaLink(), { code: Code.PermissionDenied });
+      await assert.rejects(sdk.fail(), error =>
+        error.code === Code.Unknown && error.metadata.has("tri-exception-code") &&
+        error.rawMessage === "Hessian business failure"
+      );
+      assert.deepEqual(await strict.echoUser(user), user);
+    });
+  }
+
   test("Hessian2 checks class names on Java replies, aliases and exceptions before conversion", async () => {
     const strict = client({ allowedTypes: [userType, linkType] });
     assert.deepEqual(await strict.echoUser({ ...user, futureField: "ignored" }), user);

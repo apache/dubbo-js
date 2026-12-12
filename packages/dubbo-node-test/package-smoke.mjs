@@ -155,18 +155,32 @@ try {
     typeImports +
     `
 import type { MetricReader } from "@opentelemetry/sdk-metrics"
+import type { CallOptions, TripleCodec } from "@apachedubbo/dubbo"
 import type { HessianDecodeLimits, ReferenceConfig, ServiceHandle, TlsIdentity } from "@apachedubbo/dubbo-node"
 declare const metricReader: MetricReader
 declare const identity: TlsIdentity
 createObservable({ configuration: { metricReader } })
+const codec: TripleCodec = {
+  contentType: "application/vnd.triple.sample",
+  serialize: message => message.toBinary(),
+  parse: (type, bytes) => type.fromBinary(bytes)
+}
+createDubboTransport({ baseUrl: "https://example.com", contentType: codec.contentType, codecs: [codec] })
+const hessian: CallOptions = { contentType: "application/triple+hessian2" }
+const once: CallOptions = { contentType: "application/grpc-web+json" }
+const http: ReferenceConfig = { httpVersion: "1.1", contentType: "application/proto" }
 const reference: ReferenceConfig = {
+  contentType: "application/grpc+proto", methods: { greet: { contentType: "application/grpc+json" } },
   init: true, lazy: true, checkTimeoutMs: 1500, tls: { minVersion: "TLSv1.3" },
   connections: 2, cache: { ttlMs: 100, partition: () => "public" }
 }
+createTripleTransport({ baseUrl: "https://example.com", contentType: "application/grpc+json" })
+createDubboTransport({ baseUrl: "https://example.com", contentType: "application/json" })
+createGrpcWebTransport({ baseUrl: "https://example.com", contentType: "application/grpc-web+proto" })
 const limits: HessianDecodeLimits = { maxDepth: 32, allowedTypes: ["shop.Order"] }
 const app = createDubbo({
-  application: { name: "package-smoke" }, reference,
-  protocol: { tri: { accepts: 200, triple: { maxConcurrentStreams: 4 } } },
+  application: { name: "package-smoke" }, reference, codecs: [codec],
+  protocol: { tri: { accepts: 200, contentTypes: ["application/json", "application/grpc"], triple: { maxConcurrentStreams: 4 } } },
   rpcObservers: [createRpcTelemetry(), accessLog(entry => void entry.durationMs)]
 })
 const handle: ServiceHandle = app.service({ name: "shop.Order" })
@@ -222,14 +236,7 @@ app.rotateClientTls({ ca: [] }, { drainTimeoutMs: 2000 })
     'Installed Web packages bundle with the browser telemetry entry point'
   )
 
-  const loader = new URL('java/resolve-installed.mjs', import.meta.url).href
-  const registerLoader =
-    'data:text/javascript,' +
-    encodeURIComponent(
-      "import { register } from 'node:module'; register(" +
-        JSON.stringify(loader) +
-        ')'
-    )
+  const registerLoader = new URL('java/register-installed.mjs', import.meta.url).href
   execFileSync(
     process.execPath,
     ['--import', registerLoader, '--test', join(javaFixture, 'interop.mjs')],

@@ -35,6 +35,134 @@ settings apply to `test:interop`. Each run has its own Maven and Protobuf
 build output, so the two Java versions can run in parallel. For concurrent
 Nacos runs, use separate test namespaces.
 
+### Reproduce the Triple wire tests
+
+Both direct and discovery suites accept `DUBBO_JAVA_RUNTIME_VERSION`. It
+selects the Maven `org.apache.dubbo:dubbo` runtime independently of the
+compiler and stub generator selected by `DUBBO_JAVA_VERSION`. The fixture
+prints the version reported by Java, the actual Triple jar and its SHA-256,
+the loaded Hessian Lite version, and the JS package version. Set
+`DUBBO_JAVA_RUNTIME_SHA256` to reject a different artifact before running
+the suite. Prefer an isolated local Maven version for a modified Java runtime.
+
+Run the following commands from the dubbo-js root after building the packages.
+Use the same candidate version in both commands. The first one builds the Java
+aggregate jar from a local checkout at `../dubbo`.
+
+```sh
+candidate=3.3.8-content-type-SNAPSHOT
+(cd ../dubbo && mvn -B -ntp -Pdubbo-all -Drevision="$candidate" \
+  -pl dubbo-distribution/dubbo-all -am -DskipTests -Dmaven.javadoc.skip=true install)
+jar="$HOME/.m2/repository/org/apache/dubbo/dubbo/$candidate/dubbo-$candidate.jar"
+export DUBBO_JAVA_RUNTIME_VERSION="$candidate"
+export DUBBO_JAVA_RUNTIME_SHA256="$(shasum -a 256 "$jar" | cut -d ' ' -f 1)"
+node --test --test-name-pattern='Content-Type|all four Protobuf' packages/dubbo-node-test/java/interop.mjs
+DUBBO_TEST_TRIPLE_MEDIA=1 DUBBO_TEST_GRPC_JSON=1 DUBBO_TEST_TRIPLE_HTTP=1 DUBBO_TEST_JAVA_PEERS=1 \
+  node --test packages/dubbo-node-test/java/interop.mjs
+DUBBO_TEST_TRIPLE_MEDIA=1 node --test \
+  --test-name-pattern='^Triple media|^zookeeper (mixed releases|Java consumer (honors|checks)|(local|remote) metadata (Java to JS|JS to Java) discovery)|^JS verifies discovery' \
+  packages/dubbo-node-test/java/discovery.mjs
+# With DUBBO_NACOS_HOME, Docker and the Nacos cluster prerequisites below
+DUBBO_TEST_TRIPLE_MEDIA=1 node packages/dubbo-node-test/java/run-nacos-cluster.mjs \
+  --test-name-pattern='^Triple media mergeable .*ZooKeeper and Nacos|^nacos(-zookeeper-metadata)? (mixed releases|(local|remote) metadata (Java to JS|JS to Java) discovery)'
+# For a runtime that includes the TripleCodec SPI
+# Set CHROME_BIN to the Chrome executable if it is not on the default path.
+DUBBO_TEST_TRIPLE_CODECS=1 DUBBO_TEST_TRIPLE_BROWSER=1 \
+  node --test --test-name-pattern='Triple browser' packages/dubbo-node-test/java/interop.mjs
+DUBBO_TEST_TRIPLE_CODECS=1 DUBBO_TEST_TRIPLE_PROFILE=media \
+  node --expose-gc --test --test-name-pattern='Triple profile' packages/dubbo-node-test/java/interop.mjs
+DUBBO_TEST_TRIPLE_CODECS=1 DUBBO_TEST_TRIPLE_MEDIA=1 DUBBO_TEST_TRIPLE_HTTP=1 DUBBO_TEST_GRPC_JSON=1 \
+  node --test --test-name-pattern='Content-Type P2' packages/dubbo-node-test/java/interop.mjs
+DUBBO_TEST_TRIPLE_CODECS=1 DUBBO_TEST_TRIPLE_MEDIA=1 \
+  node packages/dubbo-node-test/java/run-nacos-cluster.mjs \
+  --test-name-pattern='^Triple media|^(zookeeper|nacos|nacos-zookeeper-metadata) (mixed releases|Java consumer|(local|remote) metadata (Java to JS|JS to Java) discovery)|^JS verifies discovery'
+unset DUBBO_JAVA_RUNTIME_VERSION DUBBO_JAVA_RUNTIME_SHA256
+```
+
+Leave the test switches unset when using an unmodified release as
+the primary runtime. The default run checks historical header mismatches
+and includes an independent JDK HTTP client.
+
+- `DUBBO_TEST_GRPC_JSON=1` checks framed ProtoJSON in both directions for
+  all four RPC shapes. The mixed test sends 1,024 calls on one HTTP/2
+  connection and counts actual provider invocations.
+- `DUBBO_TEST_TRIPLE_BROWSER=1` with `DUBBO_TEST_TRIPLE_CODECS=1` runs
+  [headless Chrome](java/browser-cors.mjs) from two local page origins.
+  It exercises the Web SDK against native Java CORS and Node middleware,
+  including JSON, binary Protobuf, a custom codec and both Node gRPC-Web
+  formats. The test verifies denied preflights with business call counts.
+  It uses a fresh Chrome profile, the default browser security policy and
+  a temporary bundle of the generated service. On Linux the default binary
+  is `google-chrome`. On macOS it is the system Google Chrome application.
+- `DUBBO_TEST_TRIPLE_PROFILE=media` with `DUBBO_TEST_TRIPLE_CODECS=1`
+  compares five IDL and four Java interface encodings on a shared HTTP/2
+  connection. Each case warms up with 8192 validated calls and measures six
+  rounds of 8192 calls at concurrency 32. The order reverses within pairs
+  and rotates between pairs. Compare medians **within each service** since
+  the two methods use different messages. Run the profile separately from
+  other tests. Timing is diagnostic and has no machine-specific threshold.
+- `DUBBO_TEST_TRIPLE_PROFILE=1` adds a local unary profile. Run
+  `node --expose-gc --test --test-name-pattern='^Triple profile' packages/dubbo-node-test/java/interop.mjs`
+  with that variable set. After warmup the test checks 8192 replies at
+  concurrency 32, then reports throughput, latency, event loop lag, CPU time
+  per request and the heap delta after GC. To compare versions, also set
+  `DUBBO_TEST_TRIPLE_BASELINE` to an absolute path containing separately
+  installed `node_modules/@apachedubbo/dubbo` and `dubbo-node` packages.
+  Each client warms up with 8192 requests on its own connection to the same
+  provider JVM. Six pairs of measurements alternate which client goes first.
+  Retained heap deltas do not measure allocation rates.
+- `DUBBO_TEST_TRIPLE_CODECS=1` compiles the [Java codec](java/src/codec/Base64Codec.java)
+  and writes its SPI entry only for the selected candidate runtime. Keep the
+  release generator version separate. The tests compare fixed Hessian2 Wrapper
+  bytes, exchange custom Protobuf messages over HTTP/1.1 and HTTP/2, and
+  exercise discovery with legacy peers. Enable `triple_codecs` in a manual
+  workflow run for these tests plus browser CORS, media, HTTP and gRPC JSON. To check
+  rollback, run the same candidate with `DUBBO_TEST_TRIPLE_MEDIA=1` and leave
+  the codecs switch unset. The `Content-Type P1-only` test expects HTTP 415
+  for both new types and compares the existing Wrapper reply byte for byte.
+- `DUBBO_TEST_TRIPLE_MEDIA=1` enables Java interface gRPC JSON and explicit
+  Wrapper tests, metadata assertions and real mixed-release discovery. The
+  ZooKeeper and Nacos fixtures run release and candidate Java processes
+  alongside Node, withdraw and restore capabilities and check business
+  invocation counts. The workflow dispatch input is `triple_media`.
+  The `Triple media` discovery cases cover active streams during reexport,
+  failback, signing and merging groups across registries. Java consumers also
+  merge replies from two Node groups using a fixture-specific Merger SPI.
+  Enable `DUBBO_TEST_TRIPLE_HTTP` and `DUBBO_TEST_GRPC_JSON` as well to run
+  the `response loss` test. It forwards the original HTTP/2 requests, drains
+  successful replies and disconnects before delivering a byte to either
+  caller. Node uses `idempotent: false` and Java uses `retries=0`.
+- `DUBBO_TEST_TRIPLE_HTTP=1` enables native Java Reference and Service
+  options. It exercises bare JSON and Protobuf on HTTP/1.1 and HTTP/2,
+  connection reuse, status and media mismatches, and recovery. When both
+  switches are set, the mixed test uses all four media types. The separate
+  `formats.proto` sample checks bytes, enum, oneof, int64 and Timestamp.
+- `DUBBO_TEST_JAVA_PEERS=1` builds a second fixture with the release
+  identified by `DUBBO_JAVA_VERSION`. It checks default IDL and Hessian2
+  Wrapper calls between release and candidate Java processes in both
+  directions. Set `DUBBO_JAVA_BASELINE_SHA256` to pin the release jar too.
+  With the HTTP switch enabled it also runs native Java HTTP round trips.
+
+The SHA-256 of `java/content-type-vectors.json` must also match the resource
+in `dubbo-rpc/dubbo-rpc-triple/src/test/resources` in the Java repository.
+Run `TripleWireCompatibilityTest`, `TripleContentTypeTest` and
+`TripleClientStreamTest` there when changing the wire format.
+
+To check a previous installation, point `DUBBO_TEST_PACKAGE_CONSUMER` at a
+separate npm consumer containing the old core, Node, Web, observable and ES
+generator packages, `@bufbuild/protoc-gen-es` and `@grpc/grpc-js`. On Node 22,
+the loader checks that all SDK imports resolve from that installation.
+Use the runtime variables above to pair it with a candidate JVM.
+
+```sh
+DUBBO_TEST_PACKAGE_CONSUMER=/path/to/consumer node \
+  --import ./packages/dubbo-node-test/java/register-installed.mjs --test \
+  --test-name-pattern='all four Protobuf|Node invokes a Java interface|Java HTTP client sends|Node Java interface client emits|Java mappings|HTTPS clients share' \
+  packages/dubbo-node-test/java/interop.mjs
+```
+
+### Registry and configuration cases
+
 The ZooKeeper configuration cases publish two groups and versions of the same
 interface, verify scoped Triple and HTTP/1.1 JSON requests, and exercise a
 configuration change with an existing reference and a new one. They also check
@@ -290,7 +418,7 @@ DUBBO_JAVA_RUNTIME_VERSION=3.3.8-20261128.122246-9 \
 ```
 
 `DUBBO_JAVA_RUNTIME_VERSION` selects the Maven `org.apache.dubbo:dubbo` runtime
-used by the discovery suite. This command pins an Apache snapshot. The
+used by the direct and discovery suites. This command pins an Apache snapshot. The
 compiler and serializer fixtures use `DUBBO_JAVA_VERSION`, which defaults
 to 3.3.7. The strict cases explicitly enable Netty's HTTPS endpoint
 verification and resolve the published test DNS name inside the Java JVM.

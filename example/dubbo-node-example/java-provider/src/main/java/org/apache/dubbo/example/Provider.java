@@ -21,6 +21,7 @@ import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 
+import java.util.Collections;
 import java.util.List;
 
 public final class Provider {
@@ -42,6 +43,10 @@ public final class Provider {
 
         ServiceConfig<GreetingService> service = new ServiceConfig<>();
         service.setInterface(GreetingService.class);
+        if ("1".equals(System.getenv("DUBBO_TRIPLE_MEDIA"))) {
+            service.setParameters(Collections.singletonMap("tri.content-types",
+                    "application/grpc+proto,application/json,application/grpc+json,application/triple+wrapper"));
+        }
         service.setGroup("dubbo");
         service.setVersion("1.0.0");
         service.setRef(new GreetingService() {

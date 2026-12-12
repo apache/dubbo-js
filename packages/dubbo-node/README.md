@@ -1053,7 +1053,7 @@ order. Setting an empty list on one method preserves application observers.
 To log only one operation, put `rpcObservers: [accessLog(write)]` under
 `methods.say` and omit the application-wide logger.
 
-Register observers on the consumer and the provider separately. `accessLog` writes one completion record per logical call, dispatched attempt and provider execution. The fields are service, method, scope, optional attempt number, elapsed milliseconds and status code. A call canceled in the admission queue has no attempt. A stream finishes at completion or cancellation. `createRpcTelemetry()` uses the application's existing OpenTelemetry providers and propagator. For spans and metrics, install a matching version of `@apachedubbo/dubbo-observable` and initialize OpenTelemetry first. For access logs alone, omit its import and the call to `createRpcTelemetry()`. With the provider running, the second successful read within 500 ms uses the cached reply. Look for two `call` records and one `attempt`.
+Register observers on the consumer and the provider separately. `accessLog` writes one completion record per logical call, dispatched attempt and provider execution. The fields are service, method, scope, optional attempt number, elapsed milliseconds and status code. A call canceled in the admission queue has no attempt. A stream finishes at completion or cancellation. `createRpcTelemetry()` uses the application's existing OpenTelemetry providers and propagator. For spans and metrics, install a matching version of `@apachedubbo/dubbo-observable` and initialize OpenTelemetry first. For access logs alone, omit its import and the call to `createRpcTelemetry()`. With the provider running, the second successful read within 500 ms uses the cached reply. Look for two `call` records and one `attempt`. Different content types use separate cache entries and share the same method’s `maxEntries` and `maxBytes` limits.
 
 ```ts
 import { accessLog, createDubbo } from "@apachedubbo/dubbo-node";
@@ -1135,6 +1135,89 @@ const greeter = createPromiseClient(Greeter, transport, {
 const response = await greeter.greet({ name: "Ada" }, { timeoutMs: 1000 });
 ```
 
+The default wire format is `application/grpc+proto`. Use that default with
+Dubbo Java 3.3.0 or 3.3.7. To call an IDL provider explicitly configured to
+accept framed ProtoJSON, pass `contentType: "application/grpc+json"` to
+`createTripleTransport`. With a Java runtime that supports this option, the
+IDL service can call `ServiceConfig.setContentTypes("application/grpc+proto",
+"application/grpc+json", "application/json", "application/proto")`.
+A Java consumer selects a format with `ReferenceConfig.setContentType`.
+The `tri.content-types` and `tri.content-type` parameters remain supported.
+
+For a managed IDL reference, choose the format on the
+protocol, consumer, reference, method, or single call. The most specific
+option wins. Explicit formats are reported in `onPolicy`. Both gRPC formats
+and the two bare unary formats can share the same HTTP/2 session. An unexpected successful response format fails the call
+without sending a second request in a different format.
+
+With application-level discovery, the client checks each routed instance
+against the requested format and HTTP version before load balancing. This
+also applies to pinned endpoints and retries. A provider without a capability
+list can still receive default binary IDL, legacy Wrapper and
+`encoding: "http-json"` calls. New explicit formats require a matching declaration.
+If no routed instance matches, the call fails with `Code.FailedPrecondition`
+and `onSelection` reports `incompatible-content-type`. Direct URLs bypass this
+check, so select only formats known to be supported by that endpoint.
+
+```ts
+const client = app.reference(Greeter, {
+  url: "http://127.0.0.1:50051",
+  contentType: "application/grpc+proto",
+});
+await client.greet({ name: "Ada" }, { contentType: "application/grpc+json" });
+await client.greet({ name: "Ada" }, { contentType: "application/proto" });
+```
+
+A managed HTTP/1.1 reference needs `httpVersion: "1.1"` and a unary HTTP
+format such as `application/json`, `application/proto` or a registered codec.
+It reuses the HTTP agent. Streaming methods and gRPC need HTTP/2.
+
+On the provider, restrict the accepted formats with `contentTypes` on
+the protocol, provider, service, or method. The lists intersect. An empty
+intersection rejects publication or reexport. Keep at least one framed
+format enabled for a service that includes streaming RPCs.
+
+```ts
+provider.publish(Greeter, implementation, {
+  contentTypes: ["application/grpc", "application/json", "application/proto"],
+  methods: { greet: { contentTypes: ["application/grpc", "application/json"] } },
+});
+```
+
+Include the gRPC-Web or Connect streaming media types explicitly when
+restricting a route used by those clients. Omitting all lists preserves
+the existing protocol handlers and publishes no new media parameters.
+
+When an allowlist is set, the provider exports `tri.content-types` and the
+`.h2` and `.h1` subsets in the service metadata. A narrower method adds
+keys such as `Greet.tri.content-types`. On a plaintext listener, explicitly
+configure the reachable HTTP/1.1 port, for example
+`httpJson: { port: 8080, advertisedPort: 8080 }` under `protocol.tri`.
+A separate ephemeral port is never implicitly published. A shared TLS
+listener uses the advertised TLS port. Discovery keeps the instance host and
+TLS settings when using `tri.http1.port`.
+
+Discovery applies the requested format before sticky selection and load
+balancing. A deferred failback attempt retains that format, selects from
+the current directory and signs the request again. With `cluster: "mergeable"`
+and a `merger`, each routed group/version needs a compatible replica.
+If a group has none, the call fails with `Code.FailedPrecondition` before
+dispatch, even with `mergeErrors: "skip"`. For zone-aware references this
+check covers the selected registry. Without a merger the first eligible
+group is sufficient.
+
+```ts
+const client = app.reference(Greeter, {
+  group: "demo", version: "1.0.0", contentType: "application/grpc+json",
+});
+await client.greet({ name: "Ada" });
+```
+
+Use `createDubboTransport` with `contentType: "application/json"` or
+`"application/proto"` for bare HTTP unary messages. Use the default transport
+options to retain automatic streaming framing. An explicit `contentType` and
+`useBinaryFormat` must agree.
+
 Client-streaming and bidirectional RPCs ask the request iterator to close when
 the call ends, including when the server finishes with an upload still pending.
 The transport can stop the upload while producer cleanup runs. If an async
@@ -1144,6 +1227,77 @@ can run after the caller cancels.
 Service implementations receive cancellation and deadlines through
 `context.signal`. Pass that signal to downstream calls and other asynchronous
 work so they stop with the RPC.
+
+### Register an HTTP unary codec
+
+Use an extension only when both peers implement the same wire format.
+A `TripleCodec` handles a single Protobuf IDL message per HTTP/1.1 or HTTP/2
+POST. The successful reply uses the same media type. Choose a unique name
+of the form `application/vnd.triple.<name>`, where the suffix matches
+`[a-z][a-z0-9-]{0,47}`. Names are case insensitive and take no parameters.
+This extension point leaves gRPC, gRPC-Web, streaming and Java interface
+calls on their existing encodings. The `application/vnd.triple.` prefix,
+`application/triple+wrapper` and `application/triple+hessian2` are Dubbo
+wire conventions. Configure each exact media type independently. Incompatible
+codec revisions require a new suffix such as `orders-v2`. Do not infer the
+message format from the part after a plus sign or advertise a generic wildcard.
+
+This example uses Base64 of the Protobuf bytes so that the request body is
+easy to inspect. Both peers must agree on the exact encoding.
+
+```ts
+import type { TripleCodec } from "@apachedubbo/dubbo";
+import { createDubbo, createDubboTransport } from "@apachedubbo/dubbo-node";
+
+const codec: TripleCodec = {
+  contentType: "application/vnd.triple.base64",
+  serialize(message) {
+    return Buffer.from(Buffer.from(message.toBinary()).toString("base64"));
+  },
+  parse(type, bytes) {
+    const wire = Buffer.from(bytes).toString("utf8");
+    const binary = Buffer.from(wire, "base64");
+    if (binary.toString("base64") !== wire) throw new Error("invalid Base64");
+    return type.fromBinary(binary);
+  },
+};
+
+const provider = createDubbo({ application: { name: "greeter" }, codecs: [codec] });
+provider.publish(Greeter, implementation, {
+  contentTypes: ["application/grpc+proto", codec.contentType],
+});
+await provider.start();
+
+const transport = createDubboTransport({
+  baseUrl: "http://localhost:50051", codecs: [codec], contentType: codec.contentType,
+});
+```
+
+Use the actual listener URL for direct calls. For discovery, give the consumer
+application the same `codecs` option and set `contentType` on the reference,
+method or call. A provider must also allow the format in `contentTypes`.
+With `dubboNodeAdapter`, set `codecs` on the adapter and `contentTypes` on
+the route. Registration is local to the application or transport. Omit
+`useBinaryFormat` when selecting a custom type. Discovery skips instances
+that lack the requested capability. Changing formats after a failure could
+repeat a business operation, so no implicit retry in another format occurs.
+
+On a Java runtime providing `org.apache.dubbo.rpc.protocol.tri.TripleCodec`,
+implement that SPI and report the matching media type. See the runnable
+[Java codec](../dubbo-node-test/java/src/codec/Base64Codec.java) and
+[JS codec](../dubbo-node-test/java/codec.mjs). Put the following mapping in
+`META-INF/dubbo/org.apache.dubbo.rpc.protocol.tri.TripleCodec` on the classpath.
+
+```properties
+base64=org.apache.dubbo.js.interop.Base64Codec
+```
+
+Use `service.setContentTypes("application/grpc+proto", "application/vnd.triple.base64")`
+on a Java provider, or `reference.setContentType("application/vnd.triple.base64")`
+on a Java consumer with that codec installed. The original Java 3.3.0 and
+3.3.7 releases lack this SPI. Keep the existing media types enabled while
+upgrading providers and switch consumers only after discovery reflects the
+new capabilities.
 
 ### Separate discovery identity and RPC paths
 
@@ -1180,7 +1334,7 @@ To keep a custom route and support these consumers, explicitly set
 the unprefixed interface path. Both routes share the same group, version,
 token and execution limits. Apply ingress controls to both paths.
 
-For discovered Java interfaces, Wrapper uses the Java interface for a
+For discovered Java interfaces, Wrapper and gRPC JSON use the Java interface for a
 single-segment alias and the exported path with a context prefix. HTTP JSON
 uses the exported prefix followed by the interface, unless already present.
 Direct `tri://` paths are literal. Custom Java REST mappings require an
@@ -1204,6 +1358,31 @@ Dubbo Java 3.3 accepts `application/grpc+proto` for both IDL calls and Triple
 Wrapper calls over HTTP/2. The client chooses the message layout from its
 contract and encoding. Triple Wrapper carries the Java types and serializer
 in its envelope. HTTP/1.1 JSON uses `application/json`.
+
+Both `createJavaInterfaceClient` and `app.referenceJava` also accept an
+explicit `contentType`. Use one of the following options on a provider that
+advertises the corresponding format. The original Java 3.3.0 and 3.3.7
+releases do not advertise these capabilities.
+
+| Option | Transport and Java argument mapping |
+| --- | --- |
+| `encoding: "wrapper"` | Legacy HTTP/2 `application/grpc+proto` with a Hessian2 Wrapper |
+| `encoding: "http-json"` | Legacy HTTP/1.1 Java JSON |
+| `contentType: "application/triple+wrapper"` | HTTP/2 with the same Wrapper bytes and `tri.serializations=hessian2` |
+| `contentType: "application/triple+hessian2"` | HTTP/2 with fixed Hessian2, the same Wrapper bytes and a separate capability |
+| `contentType: "application/grpc+json"` | HTTP/2 framed Java JSON for unambiguous unary signatures |
+| `contentType: "application/json"` | HTTP/1.1 Java JSON with an explicit discovery check |
+
+The fixed Hessian2 type takes no parameters. A provider must advertise
+`application/triple+hessian2` explicitly and support `tri.serializations=hessian2`.
+A Wrapper declaration alone is insufficient. Raw `application/hessian2` lacks
+the Java argument and overload information carried by the Wrapper.
+
+For Java JSON, zero arguments use `[]`, a single value occupies the whole
+body, and multiple arguments use an ordered array. A single list stays a
+single argument. Use Wrapper for overloads, cycles and shared object identity.
+The optional Wrapper parameter `serialization=hessian2` accepts the historical
+`hessian4` wire alias. Node publishes Protobuf services only.
 
 ```ts
 import {
