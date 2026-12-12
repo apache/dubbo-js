@@ -737,6 +737,42 @@ describe("HTTP/2 stream admission", function () {
     }
   });
 
+  it("preserves cancellation and zero queue capacity on immediate single-stream reuse", async function () {
+    const manager = new Http2SessionManager(server.getUrl(), { maxPendingRequests: 0 });
+    const controller = new AbortController();
+    try {
+      const observed = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const original = first.session;
+      const [remote] = await observed;
+      const remoteSession = remote.session;
+      const paths: string[] = [];
+      peer.on("stream", (_stream, headers) => paths.push(String(headers[":path"])));
+      const closed = once(first, "close");
+      first.resume();
+      first.end();
+      remote.respond({ ":status": 204 });
+      remote.end();
+      await closed;
+      if (process.versions.node.startsWith("26.")) {
+        // Abort after the peer observes our PING but before its ACK can
+        // admit HEADERS. The canceled request must free its reservation.
+        remoteSession.once("ping", () => controller.abort());
+      } else controller.abort();
+      await expectAsync(manager.request("POST", "/canceled", {}, {}, controller.signal))
+        .toBeRejected();
+      expect(controller.signal.aborted).toBeTrue();
+      const next = once(peer, "stream");
+      const second = await manager.request("POST", "/second", {}, {});
+      expect(second.session === original).toBeTrue();
+      const [peerSecond] = await next;
+      await finishStream(second, peerSecond);
+      expect(paths).toEqual(["/second"]);
+    } finally {
+      manager.abort();
+    }
+  });
+
   it("admits a queued request after resetting the active stream", async function () {
     const manager = new Http2SessionManager(server.getUrl(), {
       maxPendingRequests: 1,

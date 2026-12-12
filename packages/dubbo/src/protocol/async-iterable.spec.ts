@@ -608,6 +608,30 @@ describe("transforming asynchronous iterables", () => {
     });
 
     describe("transformSplitEnvelope()", function () {
+      it("counts wire bytes across frames and fragments, including prefixes", async () => {
+        const size = goldenBytes.length;
+        for (const chunkSize of [1, 5, size]) {
+          for (const limit of [size - 1, size, size + 1]) {
+            const source = createAsyncIterableBytes(goldenBytes, chunkSize, 0);
+            const actual = readAll(transformSplitEnvelope(size, undefined, limit)(source));
+            if (limit < size) {
+              await expectAsync(actual).toBeRejectedWith(jasmine.objectContaining({ code: Code.ResourceExhausted }));
+            } else {
+              expect(await actual).toEqual(goldenEnvelopes);
+            }
+          }
+        }
+      });
+      it("rejects excessive declared lengths before pulling any bytes", async () => {
+        const pulled = jasmine.createSpy("read");
+        async function* source() {
+          pulled();
+          yield goldenBytes;
+        }
+        const actual = readAll(transformSplitEnvelope(1024, 1, 64, "65")(source()));
+        await expectAsync(actual).toBeRejectedWith(jasmine.objectContaining({ code: Code.ResourceExhausted }));
+        expect(pulled).not.toHaveBeenCalled();
+      });
       it("should split envelopes", async function () {
         const it = pipe(
           createAsyncIterableBytes(goldenBytes),
@@ -753,6 +777,22 @@ describe("transforming asynchronous iterables", () => {
         );
         const gotEnvelopes = await readAll(it);
         expect(gotEnvelopes).toEqual(uncompressedEnvelopes);
+      });
+      it("counts the compressed response size and leaves room for protocol error handling", async () => {
+        const codec: Compression = {
+          name: "small",
+          compress: async () => new Uint8Array(2),
+          decompress: async bytes => bytes,
+        };
+        const input = [0, 1].map(() => ({ flags: 0, data: new Uint8Array(100) }));
+        for (const limit of [13, 14, 15]) {
+          const it = transformCompressEnvelope(codec, 0, undefined, limit)(createAsyncIterable(input));
+          if (limit === 13) {
+            await expectAsync(readAll(it)).toBeRejectedWith(jasmine.objectContaining({ code: Code.ResourceExhausted }));
+          } else {
+            expect((await readAll(it)).length).toBe(2);
+          }
+        }
       });
       describe("with null compression", function () {
         it("should not compress", async function () {

@@ -21,12 +21,26 @@ function propertyKey(prefix: string | undefined, property: string): string {
 }
 
 export interface ConfigCenterOptions {
-  registry: string
+  /** Omit only for local property maps without remote rules or files. */
+  registry?: string
+  externalConfig?: Readonly<Record<string, string>>
+  appExternalConfig?: Readonly<Record<string, string>>
   group?: string
   configFile?: string
   appConfigFile?: string
   check?: boolean
   routes?: boolean
+  /** Watch v3.1 service-level affinity rules independently of tag and condition rules. */
+  affinity?: boolean
+  /** Observe Java application and service .configurators for discovered references. */
+  configurators?: boolean
+  /** Apply provider-side overrides to exported services and republish changed metadata. */
+  providerConfigurators?: boolean
+}
+
+export interface PropertySource {
+  key: string
+  source: 'externalConfig' | 'appExternalConfig' | 'application' | 'global'
 }
 
 function unescapeProperty(text: string): string {
@@ -62,6 +76,7 @@ type Parameters = Readonly<Record<string, string>>
 
 interface PropertyDocument {
   values: Record<string, string>
+  remote: Record<string, string>
   parameters: Map<string, Parameters>
 }
 
@@ -83,8 +98,11 @@ function parseInlineParameters(value: string): Parameters {
   return parameters
 }
 
-function readDocument(content: string | undefined): PropertyDocument {
-  const values = parseProperties(content)
+type Scope = 'global' | 'application'
+
+function readDocument(content: string | undefined, defaults?: Parameters): PropertyDocument {
+  const remote = parseProperties(content)
+  const values: Record<string, string> = Object.assign(Object.create(null), defaults, remote)
   const entries = Object.entries(values)
   const maps = new Map<string, Record<string, string>>()
   const marker = '.parameters'
@@ -111,20 +129,35 @@ function readDocument(content: string | undefined): PropertyDocument {
       )
     }
   }
-  return { values, parameters: maps }
+  return { values, remote, parameters: maps }
 }
 
 export class ApplicationProperties {
-  private readonly documents = new Map<string, PropertyDocument>()
+  private readonly documents = new Map<Scope, PropertyDocument>()
+  private readonly defaults = new Map<Scope, Parameters>()
   private readonly stops: StopWatching[] = []
   private readonly listeners = new Set<() => void>()
 
   async start(
-    center: ConfigCenter,
+    center: ConfigCenter | undefined,
     options: ConfigCenterOptions,
     application: string,
     onError: WatchError
   ): Promise<void> {
+    for (const scope of ['global', 'application'] as const) {
+      const supplied = scope === 'global' ? options.externalConfig : options.appExternalConfig
+      if (!supplied) continue
+      if (Object.values(supplied).some(value => typeof value !== 'string'))
+        throw new DubboError('external properties must be strings', Code.InvalidArgument)
+      this.defaults.set(scope, { ...supplied })
+      this.update(scope, undefined)
+    }
+    if (!center) {
+      if (!this.defaults.size || options.routes || options.affinity || options.configurators ||
+          options.providerConfigurators || options.configFile || options.appConfigFile || options.group)
+        throw new DubboError('configCenter.registry is required for remote configuration', Code.InvalidArgument)
+      return
+    }
     const globalFile = options.configFile ?? 'dubbo.properties'
     const keys = [
       { scope: 'global', group: options.group ?? 'dubbo', file: globalFile },
@@ -133,7 +166,7 @@ export class ApplicationProperties {
         group: application,
         file: options.appConfigFile ?? globalFile
       }
-    ]
+    ] as const
     await Promise.all(
       keys.map(async ({ scope, group, file }) => {
         try {
@@ -168,18 +201,31 @@ export class ApplicationProperties {
     )
   }
 
-  private findProperty(
+  /** Resolve a scalar in the same order as get(), without exposing property values. */
+  source(prefixes: readonly string[], property: string): PropertySource | undefined {
+    return this.findProperty<PropertySource>(prefixes, (values, prefix, scope) => {
+      const key = propertyKey(prefix, property)
+      if (values[key] === undefined) return
+      return this.origin(scope, key)
+    })
+  }
+
+  private origin(scope: Scope, key: string): PropertySource {
+    const remote = this.documents.get(scope)!.remote
+    return { key, source: remote[key] !== undefined ? scope :
+      scope === 'application' ? 'appExternalConfig' : 'externalConfig' }
+  }
+
+  private findProperty<T>(
     prefixes: readonly string[],
-    read: (values: Record<string, string>, prefix: string) => string | undefined
-  ): string | undefined {
+    read: (values: Record<string, string>, prefix: string, scope: Scope) => T | undefined
+  ): T | undefined {
     if (!this.documents.size) return undefined
-    for (const document of [
-      this.documents.get('application'),
-      this.documents.get('global')
-    ]) {
+    for (const scope of ['application', 'global'] as const) {
+      const document = this.documents.get(scope)
       if (!document) continue
       for (const prefix of prefixes) {
-        const value = read(document.values, prefix)
+        const value = read(document.values, prefix, scope)
         if (value !== undefined) return value
       }
     }
@@ -212,18 +258,24 @@ export class ApplicationProperties {
 
   retryCount(
     methodPrefixes: readonly string[],
-    referencePrefixes: readonly string[]
+    referencePrefixes: readonly string[],
+    trace?: (source: PropertySource) => void
   ): number | undefined {
     const prefixes = [...methodPrefixes, ...referencePrefixes]
     // Java converts method retry=false to retries=0 before reading the count.
     let retryEnabled: boolean | undefined
-    const value = this.findProperty(prefixes, (values, prefix) => {
+    const value = this.findProperty(prefixes, (values, prefix, scope) => {
       if (methodPrefixes.includes(prefix) && retryEnabled === undefined) {
         const key = `${prefix}.retry`
         retryEnabled = this.parseBoolean(values[key], key)
-        if (retryEnabled === false) return '0'
+        if (retryEnabled === false) {
+          trace?.(this.origin(scope, key))
+          return '0'
+        }
       }
-      return values[`${prefix}.retries`]
+      const key = `${prefix}.retries`
+      if (values[key] !== undefined) trace?.(this.origin(scope, key))
+      return values[key]
     })
     return this.parseInteger(value, `${prefixes[0]}.retries`)
   }
@@ -268,8 +320,8 @@ export class ApplicationProperties {
     this.listeners.clear()
   }
 
-  private update(scope: string, value: string | undefined): void {
-    this.documents.set(scope, readDocument(value))
+  private update(scope: Scope, value: string | undefined): void {
+    this.documents.set(scope, readDocument(value, this.defaults.get(scope)))
     for (const listener of this.listeners) listener()
   }
 }

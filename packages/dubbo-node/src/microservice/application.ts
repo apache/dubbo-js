@@ -13,7 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { serialize, deserialize } from 'node:v8'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
 import type { Server as HttpServer } from 'node:http'
 import { createServer as createHttp2Server } from 'node:http2'
@@ -66,6 +68,8 @@ import {
   unwrapNodeErrorChain
 } from '../node-error.js'
 import { createJavaInterfaceClient } from '../java-interface-client.js'
+import { hessianLimits } from '../hessian-limits.js'
+import type { HessianDecodeLimits } from '../hessian-options.js'
 import type {
   JavaInterface,
   JavaInterfaceClient,
@@ -74,13 +78,33 @@ import type {
 } from '../java-interface-client.js'
 import { adaptiveLoadHeader, adaptiveLoadRequest, reportAdaptiveFeedback } from './adaptive-load.js'
 import { ApplicationProperties } from './config-center.js'
+import {
+  callDefaults, interfacePropertyPrefixes, javaReferenceStartup, referenceStartup,
+  resolveReferenceConfig, resolveServiceConfig, validateProtocolParameters
+} from './configuration.js'
+import { ConfiguratorRules } from './configurators.js'
+import type { ConfiguratorBinding } from './configurators.js'
+import { reportPolicy, reportSelection } from './call-policy.js'
+import type { CallPolicyListener, PolicyOrigin, SelectionEvent, SelectionListener, TracedKey } from './call-policy.js'
+import { FailbackQueue } from './failback.js'
+import { CallBudget } from './call-budget.js'
 import { CallAdmission } from './call-admission.js'
+import { ServiceActivity } from './service-lifecycle.js'
+import { broadcast, distinctTargets, forking, groupTargets, mergeGroups, mergeValues, normalizeMerger } from './cluster.js'
+import type { ClusterStrategy, MergeErrors, ResultMerger } from './cluster.js'
+import { resolveAuth, runAuth, RpcFilterChain, verifyBasic } from './rpc-filters.js'
+import type { RpcAuth, RpcAuthenticator, RpcAuthHook, RpcFilter } from './rpc-filters.js'
+import { observeRpc } from './rpc-observer.js'
+import type { RpcObserver } from './rpc-observer.js'
+import { UnaryCache, validateUnary } from './unary-policy.js'
+import type { UnaryCacheOptions, UnaryFallback, UnaryValidator } from './unary-policy.js'
+import { validateReexport } from './service-lifecycle.js'
+import type { ReexportConfig, ServiceHandle } from './service-lifecycle.js'
 import type { ConfigCenterOptions } from './config-center.js'
 import {
   Connections,
   assertPositive,
-  isConnectionSetupFailure,
-  usesHttp1
+  isConnectionSetupFailure
 } from './connections.js'
 import type {
   ClientTlsOptions,
@@ -88,13 +112,17 @@ import type {
   ConnectionMode,
   ConnectionOptions
 } from './connections.js'
-import { Discovery } from './discovery.js'
+import { Discovery, EndpointDirectory } from './discovery.js'
+import { DiscoveryCache, validateDiscoveryCache } from './discovery-cache.js'
+import type { DiscoveryCacheOptions } from './discovery-cache.js'
+import { reportMetadata, ReportRetriesExhausted, validateMetadataReport } from './metadata-report.js'
+import type { MetadataReportConfig, MetadataReportStatus } from './metadata-report.js'
 import type {
   DiscoveryOptions,
   DiscoverySource,
   ServiceSubscription
 } from './discovery.js'
-import { CallStatistics, isLoadBalance, LoadBalancer } from './load-balance.js'
+import { CallStatistics, consistentHashOptions, isLoadBalance, LoadBalancer } from './load-balance.js'
 import type { LoadBalance, LoadBalanceSelector } from './load-balance.js'
 import {
   createMetadata,
@@ -120,6 +148,7 @@ import type {
   DubboEventDetails,
   DubboReferenceStatus,
   DubboRegistryOperationStatus,
+  DubboServiceStatus,
   DubboStatus
 } from './observability.js'
 import { applications, assertPathSegment, createRegistry } from './registry.js'
@@ -132,14 +161,28 @@ import type {
   WatchError
 } from './registry.js'
 import { filterTags, forceTagKey, tagKey } from './routing.js'
+import { RegistrySelector } from './registry-selector.js'
+import type { RegistryZone } from './registry-selector.js'
 import { RouteRules } from './route-rules.js'
 import type { PendingRouteSelection, RoutingContext } from './route-rules.js'
 import { createTripleSecureServer } from './tls-server.js'
 import type { TlsIdentity } from './tls-server.js'
+import { protocolLimits } from './protocol-limits.js'
+import type { TripleConfig } from './protocol-limits.js'
 import { compareJavaStrings } from './java-interop.js'
+import { isServicePath, javaServicePath, serviceInterface, servicePath } from './service-path.js'
 
 export interface ProtocolConfig {
   name?: 'tri'
+  /** Registration default for this listener. An explicit publish option wins. */
+  register?: boolean
+  /** Public service metadata shared by this listener's exports. */
+  parameters?: Readonly<Record<string, string>>
+  /** Maximum accepted TCP connections per listener. Zero leaves the Node default. */
+  accepts?: number
+  triple?: TripleConfig
+  /** Prefix for exported business services. Metadata keeps its standard path. */
+  contextPath?: string
   host?: string
   port?: number
   advertisedHost?: string
@@ -151,6 +194,13 @@ export interface ProtocolConfig {
 }
 
 export interface ServiceMethodConfig {
+  /** Ordered request filters, with optional reverse-order completion callbacks. */
+  filters?: readonly RpcFilter[]
+  /** Append handler observers after the application and broader provider scopes. */
+  rpcObservers?: readonly RpcObserver[]
+  /** Synchronous validation for unary inputs, after authorization. */
+  validate?: UnaryValidator
+  deprecated?: boolean
   timeoutMs?: number
   maxTimeoutMs?: number
   /** Default retry count advertised to consumers. */
@@ -164,6 +214,24 @@ export interface ServiceMethodConfig {
 }
 
 export interface ServiceConfig extends ServiceMethodConfig {
+  /** Follow group, version and route changes from Dubbo properties after startup. */
+  refreshExport?: boolean
+  /** Basic credentials or a named local authenticator. Use a protected transport. */
+  auth?: RpcAuth
+  /** By default executes caps the entire service. In method mode it supplies each method's default. */
+  executesScope?: 'service' | 'method'
+  /** Select a named provider template from DubboOptions.provider. */
+  provider?: string
+  /** Require a service token, published in Dubbo metadata. True generates a UUID per export. */
+  token?: string | boolean
+  /** Discovery interface, for example the Java name when java_package differs. */
+  interfaceName?: string
+  /** Wire service path, relative to the protocol context. Defaults to the IDL name. */
+  path?: string
+  /** Use interfaceName instead of the IDL name as the default wire path. */
+  useJavaPackageAsPath?: boolean
+  /** Also serve and advertise the unprefixed interface route for Java 3.3 discovery. */
+  javaDiscoveryAlias?: boolean
   group?: string
   version?: string
   registryIds?: readonly string[]
@@ -174,20 +242,48 @@ export interface ServiceConfig extends ServiceMethodConfig {
   register?: boolean
   /** A positive delay in milliseconds. Zero and -1 export during startup after binding. */
   delayMs?: number
-  deprecated?: boolean
   warmupMs?: number
   tag?: string
   methods?: Readonly<Record<string, ServiceMethodConfig>>
 }
 
 export interface ReferenceMethodConfig {
+  /** Report the resolved, redacted policy once per logical call, before dispatch. */
+  onSelection?: SelectionListener
+  onPolicy?: CallPolicyListener
+  /** Ordered request filters, with optional reverse-order completion callbacks. */
+  filters?: readonly RpcFilter[]
+  /** Append call and attempt observers after the application and broader consumer scopes. */
+  rpcObservers?: readonly RpcObserver[]
+  /** Validate a unary invocation once, before admission and dispatch. */
+  validate?: UnaryValidator
+  /** Cache successful, idempotent Protobuf unary responses within this reference. */
+  cache?: UnaryCacheOptions | false
+  /** Synchronous fallback for idempotent unary calls ending in Unavailable. */
+  fallback?: UnaryFallback | false
+  /** Target registry zone and optional strict matching for zone-aware references. */
+  registryZone?: string
+  registryZoneForce?: boolean
   timeoutMs?: number
   retries?: number
   /** Delay before configured retries of dispatched calls, with up to 20% jitter. */
   retryBackoffMs?: number
   idempotent?: boolean
   loadbalance?: LoadBalance | LoadBalanceSelector
-  cluster?: 'failfast' | 'failover' | 'available'
+  /** Extract a stable key from unary arguments once per logical RPC. */
+  hashKeySelector?: (args: readonly unknown[]) => string | undefined
+  /** Without a usable key, emit hashFallback and use weighted random, or reject before dispatch. */
+  missingHashKey?: 'random' | 'reject'
+  /** Result returned when a failback invocation has been queued. */
+  failbackResult?: () => unknown
+  failbackDelayMs?: number
+  merger?: ResultMerger
+  mergeErrors?: MergeErrors
+  cluster?: ClusterStrategy
+  /** Parallel origins for idempotent unary forking. Defaults to two, zero selects all. */
+  forks?: number
+  /** Stop a sequential broadcast after this percentage of failures (0–100). */
+  broadcastFailPercent?: number
   sticky?: boolean
   /** Prefer endpoints that have an open connection with available capacity. */
   preferReady?: boolean
@@ -204,14 +300,39 @@ export interface ReferenceMethodConfig {
   actives?: number
 }
 
-export interface DubboCallOptions extends CallOptions, Omit<ReferenceMethodConfig, 'actives'> {
+export interface DubboCallOptions extends CallOptions, Omit<ReferenceMethodConfig, 'actives' | 'validate' | 'cache' | 'fallback'> {
   /** Pin the call to an origin within the current eligible service directory. */
   endpoint?: string
   /** Routing key for consistent hashing. */
   hashKey?: string
 }
 
+interface DirectoryPolicy {
+  identity: ServiceIdentity
+  selector?: RegistrySelector
+  overrides?: ConfiguratorBinding
+}
+
 export interface ReferenceConfig extends ReferenceMethodConfig {
+  failbackTasks?: number
+  /** Basic credentials or a named local authenticator. Use a protected transport. */
+  auth?: RpcAuth
+  /** Positive values give this reference a private Triple pool per address. Zero shares by default. */
+  connections?: number
+  /** Use a private Triple pool or HTTP JSON agent, even with application defaults. */
+  isolateConnections?: boolean
+  /** Rebind discovered references when configuration center identity or registry settings change. */
+  refreshSubscription?: boolean
+  /** Merge addresses by default, or select a registry before selecting an address. */
+  registryStrategy?: 'merge' | 'zone-aware'
+  /** Override the interface used for discovery without changing the IDL descriptor. */
+  interfaceName?: string
+  /** Explicit wire path without the method. Overrides metadata and direct URL paths. */
+  path?: string
+  /** In endpoint mode actives applies per provider address and method across references in this app. */
+  activesScope?: 'reference' | 'endpoint'
+  /** Select a named consumer template from DubboOptions.consumer. */
+  consumer?: string
   group?: string
   version?: string
   registryIds?: readonly string[]
@@ -240,7 +361,7 @@ export type JavaReferenceConfig = ReferenceConfig & {
   readMaxBytes?: number
   writeMaxBytes?: number
 } & (
-    | { encoding: 'wrapper'; serialization?: 'hessian2' }
+    | { encoding: 'wrapper'; serialization?: 'hessian2'; hessian?: HessianDecodeLimits }
     | {
         encoding: 'http-json'
         httpOptions?: Extract<
@@ -250,19 +371,50 @@ export type JavaReferenceConfig = ReferenceConfig & {
       }
   )
 
+export type ProviderConfig = Omit<ServiceConfig, 'provider'>
+export type ConsumerConfig = Omit<ReferenceConfig, 'consumer'>
+
 export interface DubboOptions {
-  application: { name: string; metadataType?: 'local' | 'remote' }
+  application: {
+    name: string
+    metadataType?: 'local' | 'remote'
+    parameters?: Readonly<Record<string, string>>
+    /** Delay registry publication of delayMs=-1 services until register(). */
+    manualRegister?: boolean
+  }
+  module?: {
+    checkReferenceTimeoutMs?: number
+    /** Bind and publish providers before checking references. Defaults to javaReferenceStartup. */
+    exportBeforeCheck?: boolean
+  }
+  compatibility?: {
+    /** Opt into Java startup, unary defaults and method/endpoint limits. Explicit options still win. */
+    javaDefaults?: boolean
+    /** Default to eager checked references with a separate 30 s check budget. */
+    javaReferenceStartup?: boolean
+    /** Use 3000 ms as the fallback unary RPC timeout. */
+    javaUnaryTimeout?: boolean
+    /** Default to two failover retries for eligible idempotent unary calls. */
+    javaFailoverRetries?: boolean
+  }
+  authenticators?: Readonly<Record<string, RpcAuthenticator>>
+  provider?: Readonly<Record<string, ProviderConfig>>
+  consumer?: Readonly<Record<string, ConsumerConfig>>
   registry?: Readonly<Record<string, RegistryConfig>>
-  metadataReport?: { registry: string }
+  metadataReport?: MetadataReportConfig
   configCenter?: ConfigCenterOptions
   protocol?: Readonly<Record<string, ProtocolConfig>>
   service?: ServiceConfig
   reference?: ReferenceConfig
-  discovery?: Partial<Omit<DiscoveryOptions, 'onError'>>
+  discovery?: Partial<Omit<DiscoveryOptions, 'onError'>> & { cache?: DiscoveryCacheOptions }
   connection?: ConnectionOptions
   shutdownTimeoutMs?: number
   /** Opt in to OpenTelemetry metrics for complete consumer calls. */
   observableOptions?: CommonTransportOptions['observableOptions']
+  /** Completion-aware instrumentation for logical calls, wire attempts and handler execution. */
+  rpcObservers?: readonly RpcObserver[]
+  onSelection?: SelectionListener
+  onPolicy?: CallPolicyListener
   onError?: WatchError
   onEvent?: (event: DubboEvent) => void
 }
@@ -279,11 +431,18 @@ export interface DubboAddress {
 
 type Server = HttpServer | Http2Server | Http2SecureServer
 interface Published {
+  readRoute(): Pick<Published, 'identity' | 'paths'>
+  replacement(patch: ReexportConfig): Published
+  activity: ServiceActivity
   identity: ServiceIdentity
+  /** The first route is advertised. All routes share the same guards and limits. */
+  paths: readonly string[]
   config: ServiceConfig & { protocol: string }
   methods: string
   methodConfigs: ReadonlyMap<string, ServiceMethodConfig>
-  route: (router: DubboRouter) => void
+  methodNames: ReadonlyMap<string, string>
+  overrides?: Readonly<Record<string, string>>
+  route: (router: DubboRouter, overrides?: Readonly<Record<string, string>>) => void
 }
 type PendingPublication = Pick<Published, 'identity' | 'config'> & {
   prepare(): Published
@@ -295,12 +454,16 @@ interface Publication {
   publisher: object
   desired?: {
     metadata: ApplicationMetadata
+    services: Set<Published>
     names: string[]
     revision: RegistryPublicationRevision
   }
   registeredRevision?: string
+  updatingRevision?: string
+  registeredServices?: Set<Published>
   registration?: RegistryRegistration
-  syncing?: boolean
+  scheduled?: boolean
+  publishing?: Promise<void>
 }
 interface Listener {
   server: Server
@@ -308,6 +471,9 @@ interface Listener {
   sockets: Set<Socket>
   closePending?: () => void
 }
+
+const backgroundRetry = Symbol('failback retry')
+type RetryOptions = DubboCallOptions & { [backgroundRetry]?: { lastOrigin?: string; job?: string } }
 
 interface Invocation {
   method: string
@@ -317,12 +483,19 @@ interface Invocation {
   options?: DubboCallOptions
   arguments?: readonly unknown[]
   unary: boolean
+  snapshotReplay?: () => (options: RetryOptions) => Promise<unknown>
+  protobuf?: {
+    request(): Uint8Array
+    reply(value: unknown, binary: boolean): unknown
+    encode(response: unknown): Uint8Array
+  }
   hold?: boolean
   declaredIdempotent?: boolean
 }
 
 interface CallAttempt {
   endpoint: ServiceEndpoint
+  path: string
   connection: Connection
   signal: AbortSignal
   timeoutMs: number
@@ -346,21 +519,30 @@ export class DubboApplication {
     {
       connect: DubboRegistryOperationStatus
       publish: DubboRegistryOperationStatus
+      report?: MetadataReportStatus
     }
   >()
   private readonly registryStarts = new Map<Registry, Promise<void>>()
   private readonly registryTasks = new Set<Promise<void>>()
   private readonly sources = new Map<string, DiscoverySource>()
   private readonly properties = new ApplicationProperties()
+  private readonly endpointAdmission = new CallAdmission(0, 0, listener => this.properties.watch(listener))
   private routeRules?: RouteRules
+  private configurators?: ConfiguratorRules
+  private providerRules?: ConfiguratorRules
+  private readonly providerBindings = new Set<ConfiguratorBinding>()
   private readonly addresses = new Map<string, DubboAddress>()
   private readonly tlsRotations = new Map<string, (identity: TlsIdentity) => void>()
   private readonly listeners: Listener[] = []
   private readonly inbound = new AsyncLocalStorage<{ active: boolean }>()
   private readonly published: PendingPublication[] = []
   private readonly exported = new Map<Published, ExportedService>()
+  private serviceStatus?: () => DubboServiceStatus[]
+  private readonly serviceHandles = new Map<Published, ServiceHandle>()
+  private registerPending?: () => Promise<void>
+  private registering?: Promise<void>
   private readonly refreshRoutes = new Map<string, () => void>()
-  private readonly registrations: Array<() => Promise<void>> = []
+  private readonly registrations = new Set<RegistryRegistration>()
   private readonly subscriptions = new Set<ServiceSubscription>()
   private readonly referenceReleases = new WeakMap<object, () => void>()
   private readonly retryPauses = new Set<AbortController>()
@@ -383,6 +565,8 @@ export class DubboApplication {
 
   constructor(private readonly options: DubboOptions) {
     this.app = assertPathSegment(options.application.name)
+    validateMetadataReport(options.metadataReport)
+    validateDiscoveryCache(options.discovery?.cache)
     for (const id of Object.keys(options.registry ?? {})) {
       this.registryOperations.set(id, {
         connect: { state: 'idle' },
@@ -450,25 +634,31 @@ export class DubboApplication {
   ): this {
     if (this.state !== 'new')
       throw new Error('publish services before starting the Dubbo application')
-    const resolved = {
-      ...this.options.service,
-      ...config,
-      parameters: { ...this.options.service?.parameters, ...config?.parameters }
+    const publication = this.publication(service, implementation, config)
+    if (
+      this.published.some(
+        (entry) => entry.config.protocol === publication.config.protocol && serviceKey(entry.identity) === serviceKey(publication.identity)
+      )
+    ) {
+      throw new Error(`duplicate Triple service ${serviceKey(publication.identity)}`)
     }
+    this.published.push(publication)
+    return this
+  }
+
+  private publication<T extends ServiceType>(
+    service: T, implementation: Partial<ServiceImpl<T>>, config?: ServiceConfig
+  ): PendingPublication {
+    const local = config && { ...config }
+    const definition = resolveServiceConfig(this.options, config, this.defaultProtocol())
+    const resolved = definition.config
     const protocol = resolved.protocol ?? this.defaultProtocol()
     if (!Object.prototype.hasOwnProperty.call(this.protocols, protocol))
       throw new Error(`unknown Triple protocol configuration ${protocol}`)
     const identity = {
-      name: service.typeName,
+      name: serviceInterface(resolved.interfaceName ?? service.typeName),
       group: resolved.group,
       version: resolved.version
-    }
-    if (
-      this.published.some(
-        (entry) => serviceKey(entry.identity) === serviceKey(identity)
-      )
-    ) {
-      throw new Error(`duplicate Triple service ${serviceKey(identity)}`)
     }
     const spec = createServiceImplSpec(service, implementation)
     const entries = Object.entries(spec.methods)
@@ -483,21 +673,7 @@ export class DubboApplication {
         )
     const explicitServiceLimit = executionLimit(resolved.executes)
     const configuredMethods = entries.map(([key, method]) => {
-      const defaults = this.options.service?.methods
-      const overrides = config?.methods
-      const wire = method.method.name
-      const configured = [
-        defaults?.[wire],
-        defaults?.[key],
-        overrides?.[wire],
-        overrides?.[key]
-      ]
-      const options = Object.assign({}, ...configured, {
-        parameters: Object.assign(
-          Object.create(null),
-          ...configured.map((item) => item?.parameters)
-        )
-      }) as ServiceMethodConfig
+      const options = definition.method(key, method.method.name)
       for (const [name, value] of [
         ['timeoutMs', options.timeoutMs ?? resolved.timeoutMs],
         ['maxTimeoutMs', options.maxTimeoutMs ?? resolved.maxTimeoutMs]
@@ -510,28 +686,53 @@ export class DubboApplication {
         explicitLimit: executionLimit(options.executes)
       }
     })
-    this.published.push({
+    const prefixes = interfacePropertyPrefixes('service', identity.name, resolved.provider)
+    const protocolPrefixes = [`dubbo.protocols.${protocol}`, 'dubbo.protocol']
+    const readRoute = () => {
+      const javaPath = resolved.useJavaPackageAsPath ??
+        this.properties.boolean(prefixes, 'use-java-package-as-path')
+      const path = servicePath(
+        resolved.path ?? this.properties.get(prefixes, 'path') ??
+          (javaPath ? identity.name : service.typeName),
+        this.protocols[protocol].contextPath ?? this.properties.get([...protocolPrefixes, 'dubbo.provider'], 'contextpath')
+      )
+      // Java 3.3 indexes instances by advertised path but looks them up by interface.
+      // An extra unprefixed route must be explicitly enabled by the publisher.
+      const paths = resolved.javaDiscoveryAlias && path !== identity.name
+        ? [identity.name, path] : [path]
+      return { paths, identity: {
+        name: identity.name,
+        group: identity.group ?? this.properties.get(prefixes, 'group'),
+        version: identity.version ?? this.properties.get(prefixes, 'version')
+      } }
+    }
+    return {
       identity,
       config: { ...resolved, protocol },
       prepare: () => {
-        const prefixes = interfacePropertyPrefixes('service', identity.name)
-        const publishedIdentity = {
-          name: identity.name,
-          group: identity.group ?? this.properties.get(prefixes, 'group'),
-          version: identity.version ?? this.properties.get(prefixes, 'version')
+        const activity = new ServiceActivity()
+        const { identity: publishedIdentity, paths } = readRoute()
+        const descriptors = paths.map(typeName =>
+          typeName === service.typeName ? service : { ...service, typeName })
+        // Service aliases precede the listener, followed by named and global provider defaults.
+        const publicationPrefixes = [...prefixes.slice(0, 2), ...protocolPrefixes, ...prefixes.slice(2)]
+        validateProtocolParameters(this.properties.parameters(protocolPrefixes))
+        const parameters = {
+          ...this.properties.parameters([...publicationPrefixes, 'dubbo.application']),
+          ...resolved.parameters
         }
+        const token = serviceToken(resolved.token ?? this.properties.get(prefixes, 'token') ?? parameters.token)
+        if (token) parameters.token = token
+        else delete parameters.token
         const config = {
           ...resolved,
           protocol,
           registryIds:
             resolved.registryIds ??
             this.properties.list(prefixes, 'registry-ids'),
-          parameters: {
-            ...this.properties.parameters([...prefixes, 'dubbo.application']),
-            ...resolved.parameters
-          },
+          parameters,
           register:
-            resolved.register ?? this.properties.boolean(prefixes, 'register'),
+            resolved.register ?? this.properties.boolean(publicationPrefixes, 'register'),
           deprecated:
             resolved.deprecated ?? this.properties.boolean(prefixes, 'deprecated'),
           delayMs:
@@ -555,8 +756,15 @@ export class DubboApplication {
         }
         if (config.timeoutMs !== undefined)
           assertPositive(config.timeoutMs, 'timeoutMs')
-        const serviceLimit =
-          explicitServiceLimit ?? executionLimit(config.executes)
+        const { basic, hook } = resolveAuth(config.auth, this.options.authenticators, 'authenticate')
+        const expectedBasic = basic ? Buffer.from(basic) : undefined
+        const scope = config.executesScope ?? this.properties.get(prefixes, 'executes-scope') ??
+          (this.options.compatibility?.javaDefaults ? 'method' : 'service')
+        if (scope !== 'service' && scope !== 'method')
+          throw new DubboError('executesScope must be service or method', Code.InvalidArgument)
+        const serviceLimit = scope === 'service'
+          ? explicitServiceLimit ?? executionLimit(config.executes)
+          : undefined
         const methodConfigs = new Map<string, ServiceMethodConfig>()
         const routes = configuredMethods.map(
           ({ key, method, options, explicitLimit }) => {
@@ -564,11 +772,13 @@ export class DubboApplication {
             const prefixes = interfacePropertyPrefixes(
               'service',
               identity.name,
+              resolved.provider,
               key,
               wire
             )
             const policy = {
               ...options,
+              deprecated: options.deprecated ?? this.properties.boolean(prefixes, 'deprecated'),
               parameters: {
                 ...this.properties.parameters(prefixes),
                 ...options.parameters
@@ -591,39 +801,56 @@ export class DubboApplication {
               assertPositive(policy.timeoutMs, 'timeoutMs')
             if (policy.retries !== undefined) assertRetries(policy.retries)
             methodConfigs.set(wire, policy)
-            const methodLimit = explicitLimit ?? executionLimit(policy.executes)
+            const methodLimit = explicitLimit ?? executionLimit(
+              policy.executes ?? (scope === 'method' ? config.executes : undefined)
+            )
             return {
               method: method.method,
-              impl: guardExecution(method, serviceLimit, methodLimit),
+              impl: guardExecution(method, serviceLimit, methodLimit, activity, token,
+                policy.rpcObservers, publishedIdentity, policy.validate ?? config.validate, expectedBasic, policy.filters, hook),
               maxTimeoutMs: policy.maxTimeoutMs ?? config.maxTimeoutMs,
-              defaultTimeoutMs: policy.timeoutMs ?? config.timeoutMs
+              methodTimeoutMs: policy.timeoutMs
             }
           }
         )
         return {
+          activity,
           identity: publishedIdentity,
+          readRoute,
+          replacement: patch => this.publication(service, implementation, {
+            ...local, ...patch,
+            // Keep generated tokens stable on unrelated changes. An explicit true rotates.
+            token: patch.token ?? (token || resolved.token)
+          }).prepare(),
+          paths,
           config,
           methods: Object.keys(service.methods).sort(compareJavaStrings).join(','),
           methodConfigs,
-          route: (router) => {
+          methodNames: new Map(entries.flatMap(([local, { method }]) =>
+            [[local, method.name], [method.name, method.name]] as const)),
+          route: (router, overrides) => {
             for (const {
               method,
               impl,
               maxTimeoutMs,
-              defaultTimeoutMs
+              methodTimeoutMs
             } of routes) {
-              router.rpc(service, method, impl, {
-                serviceGroup: publishedIdentity.group,
-                serviceVersion: publishedIdentity.version,
-                ...(maxTimeoutMs === undefined ? {} : { maxTimeoutMs }),
-                ...(defaultTimeoutMs === undefined ? {} : { defaultTimeoutMs })
-              })
+              const methodTimeout = overrides?.[method.name + '.timeout']
+              const defaultTimeoutMs = methodTimeout !== undefined ? Number(methodTimeout) :
+                methodTimeoutMs ?? (overrides?.timeout !== undefined ? Number(overrides.timeout) : config.timeoutMs)
+              for (const descriptor of descriptors) {
+                router.rpc(descriptor, method, impl, {
+                  serviceGroup: publishedIdentity.group,
+                  serviceVersion: publishedIdentity.version,
+                  ...(maxTimeoutMs === undefined ? {} : { maxTimeoutMs }),
+                  ...(defaultTimeoutMs === undefined ? {} : { defaultTimeoutMs })
+                })
+              }
             }
           }
         }
       }
-    })
-    return this
+    }
   }
 
   reference<T extends ServiceType>(
@@ -647,15 +874,28 @@ export class DubboApplication {
             signal,
             options: call,
             arguments: [input],
+            snapshotReplay: () => {
+              const bytes = (input instanceof method.I ? input : new method.I(input)).toBinary()
+              return next => transport.unary(descriptor, method, next.signal, next.timeoutMs, next.headers,
+                method.I.fromBinary(bytes) as typeof input, _service, next)
+            },
             unary: true,
+            protobuf: {
+              request: () => (input instanceof method.I ? input : new method.I(input)).toBinary(),
+              reply: (value, binary) => ({
+                service: descriptor, method, stream: false, header: new Headers(), trailer: new Headers(),
+                message: binary ? method.O.fromBinary(value as Uint8Array) : new method.O(value as ConstructorParameters<typeof method.O>[0])
+              }),
+              encode: response => (response as { message: { toBinary(): Uint8Array } }).message.toBinary()
+            },
             declaredIdempotent:
               method.idempotency === MethodIdempotency.NoSideEffects ||
               method.idempotency === MethodIdempotency.Idempotent
           },
-          ({ endpoint, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
             const routed = {
               ...descriptor,
-              typeName: endpoint.service.path || descriptor.typeName
+              typeName: path
             }
             return captureAdaptiveFeedback(connection.transport.unary(
               routed,
@@ -683,10 +923,10 @@ export class DubboApplication {
             unary: false,
             hold: true
           },
-          ({ endpoint, connection, signal, timeoutMs, headers, dispatch, onStreamComplete, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, onStreamComplete, feedback }) => {
             const routed = {
               ...descriptor,
-              typeName: endpoint.service.path || descriptor.typeName
+              typeName: path
             }
             return captureAdaptiveFeedback(connection.transport.stream(
               routed,
@@ -716,11 +956,8 @@ export class DubboApplication {
     service: JavaInterface<M>,
     options: JavaReferenceConfig
   ): JavaInterfaceClient<M, DubboCallOptions> {
-    const reference = this.routing(
-      service.name,
-      options,
-      options.encoding === 'http-json' ? options : undefined
-    )
+    if (options.encoding === 'wrapper' && options.hessian) hessianLimits(options.hessian)
+    const reference = this.routing(service.name, options)
     const client: Record<string, (...args: unknown[]) => Promise<unknown>> =
       Object.create(null)
     for (const [name, method] of Object.entries(service.methods)) {
@@ -741,9 +978,13 @@ export class DubboApplication {
             signal: call?.signal,
             options: call,
             arguments: values,
+            snapshotReplay: () => {
+              const bytes = serialize(values)
+              return next => client[name](...deserialize(bytes), next)
+            },
             unary: true
           },
-          ({ endpoint, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
             const common = {
               baseUrl: endpoint.url,
               group: endpoint.service.group,
@@ -756,7 +997,7 @@ export class DubboApplication {
             }
             const route = {
               ...service,
-              name: endpoint.service.path || service.name
+              name: path
             }
             let clientOptions: JavaInterfaceClientOptions
             if (options.encoding === 'http-json') {
@@ -770,6 +1011,7 @@ export class DubboApplication {
                 ...common,
                 encoding: 'wrapper',
                 serialization: options.serialization,
+                hessian: options.hessian,
                 sessionManager: connection.manager
               }
             }
@@ -814,35 +1056,17 @@ export class DubboApplication {
     options?: ReferenceConfig
   ): ServiceSubscription {
     this.assertRunning()
-    const config = this.referenceConfig(options)
-    const identity = 'typeName' in service ? { name: service.typeName } : service
-    return this.createSubscription(
-      this.referenceIdentity(identity, config),
-      config
-    ).subscription
-  }
-
-  private referenceConfig(options?: ReferenceConfig): ReferenceConfig {
-    const defaults = this.options.reference
-    return {
-      ...defaults,
-      ...options,
-      providedBy:
-        options?.providedBy ?? options?.application ??
-        defaults?.providedBy ?? defaults?.application,
-      excludedEndpoints: [
-        ...(defaults?.excludedEndpoints ?? []),
-        ...(options?.excludedEndpoints ?? [])
-      ],
-      parameters: { ...defaults?.parameters, ...options?.parameters }
-    }
+    const { config } = resolveReferenceConfig(this.options, options)
+    const base = 'typeName' in service ? { name: service.typeName } : service
+    const identity = { ...base, name: serviceInterface(config.interfaceName ?? base.name) }
+    return this.createSubscription(identity, config).subscription
   }
 
   private referenceIdentity(
     identity: ServiceIdentity,
     config: ReferenceConfig
   ): ServiceIdentity {
-    const prefixes = interfacePropertyPrefixes('reference', identity.name)
+    const prefixes = interfacePropertyPrefixes('reference', identity.name, config.consumer)
     return {
       name: identity.name,
       group:
@@ -855,15 +1079,17 @@ export class DubboApplication {
   }
 
   private createSubscription(
-    identity: ServiceIdentity,
+    base: ServiceIdentity,
     config: ReferenceConfig,
     routingContext?: RoutingContext,
     mode?: ConnectionMode,
     onEndpoints?: (endpoints: readonly ServiceEndpoint[]) => void,
-    onRulesChanged?: () => void
-  ): { subscription: ServiceSubscription; direct: boolean } {
+    onRulesChanged?: () => void,
+    onRebind?: (policy: DirectoryPolicy) => void
+  ): DirectoryPolicy & { subscription: ServiceSubscription; direct: boolean } {
+    const identity = this.referenceIdentity(base, config)
     const { name } = identity
-    const prefixes = interfacePropertyPrefixes('reference', name)
+    const prefixes = interfacePropertyPrefixes('reference', name, config.consumer)
     const [prefix, legacyPrefix] = prefixes
     const target =
       config.url ??
@@ -873,6 +1099,16 @@ export class DubboApplication {
       throw new DubboError('subscribe: false requires a direct reference URL', Code.InvalidArgument)
     const excluded = endpointOrigins(identity, config.excludedEndpoints)
     let reference: ServiceSubscription
+    let policy: DirectoryPolicy = { identity }
+    let stopRefreshing: (() => void) | undefined
+    let observeRules: ((endpoints: readonly ServiceEndpoint[]) => void) | undefined
+    const setPolicy = (next: DirectoryPolicy) => {
+      observeRules?.([])
+      policy = next
+      if (routingContext) observeRules = this.routeRules?.observe(
+        { ...routingContext, ...next.identity }, onRulesChanged
+      )
+    }
     if (direct) {
       const addresses = typeof target === 'string' ? splitDirectUrls(target) : target
       if (!addresses.length)
@@ -880,9 +1116,11 @@ export class DubboApplication {
       const endpoints = new Map<string, ServiceEndpoint>()
       for (const address of addresses) {
         const endpoint = directEndpoint(address, identity)
-        const previous = endpoints.get(endpoint.url)
+        const key = identity.group === '*' || identity.group?.includes(',') || identity.version === '*' ?
+          JSON.stringify([endpoint.url, serviceKey(endpoint.service)]) : endpoint.url
+        const previous = endpoints.get(key)
         if (!previous) {
-          endpoints.set(endpoint.url, endpoint)
+          endpoints.set(key, endpoint)
           continue
         }
         const selected = previous.service
@@ -902,26 +1140,87 @@ export class DubboApplication {
         [...endpoints.values()].filter(({ url }) => !excluded?.has(url))
       )
     } else {
-      const providedBy = config.providedBy ?? this.properties.get(prefixes, 'provided-by')
-      const selectedApplications = typeof providedBy === 'string'
-        ? applications(providedBy)
-        : providedBy
-      const registryIds =
-        config.registryIds ?? this.properties.list(prefixes, 'registry-ids')
-      reference = this.discovery.subscribe(
-        this.select(this.sources, registryIds),
-        identity,
-        config.providedBy === undefined && !selectedApplications?.length
-          ? undefined
-          : selectedApplications,
-        excluded
-      )
+      const read = () => {
+        const providedBy = config.providedBy ?? this.properties.get(prefixes, 'provided-by')
+        const apps = typeof providedBy === 'string' ? applications(providedBy) : providedBy
+        return {
+          identity: this.referenceIdentity(base, config),
+          apps: config.providedBy === undefined && !apps?.length ? undefined : apps,
+          registryIds: config.registryIds ?? this.properties.list(prefixes, 'registry-ids'),
+          strategy: config.registryStrategy ?? this.properties.get(prefixes, 'registry-strategy') ?? 'merge',
+          parameters: this.configurators
+            ? { ...this.properties.parameters([...prefixes, 'dubbo.application']), ...config.parameters }
+            : undefined
+        }
+      }
+      const open = (plan: ReturnType<typeof read>) => {
+        const { identity, strategy, parameters } = plan
+        const sources = this.select(this.sources, plan.registryIds)
+        if (strategy !== 'merge' && strategy !== 'zone-aware')
+          throw new DubboError('registryStrategy must be merge or zone-aware', Code.InvalidArgument)
+        const selector = strategy === 'zone-aware'
+          ? new RegistrySelector(sources.map(source => source.id!), this.options.registry ?? {})
+          : undefined
+        const overrides = parameters && this.configurators?.bind({
+          ...identity, application: this.app, parameters,
+          host: parameters.host ?? routingContext?.host ?? advertise('0.0.0.0')
+        })
+        const subscription = this.discovery.subscribe(
+          sources, identity, plan.apps, excluded, overrides, !!selector
+        )
+        return { subscription, policy: { identity, overrides, selector } }
+      }
+      let plan = read()
+      let binding = open(plan)
+      setPolicy(binding.policy)
+      reference = binding.subscription
+      if (config.refreshSubscription) {
+        // Keep the caller's watch and ready handles stable across directory replacements.
+        const view = new EndpointDirectory(name, this.report)
+        reference = view
+        const follow = (current: typeof binding) =>
+          current.subscription.watch(endpoints => {
+            if (binding === current) view.replace(endpoints)
+          })
+        let stop = follow(binding)
+        const unwatch = this.properties.watch(() => {
+          const next = read()
+          if (JSON.stringify(next) === JSON.stringify(plan)) return
+          let replacement: typeof binding
+          let outcome: 'replaced' | 'blocked' | 'retained' = 'replaced'
+          try {
+            replacement = open(next)
+          } catch (error) {
+            this.report(error)
+            if (JSON.stringify([plan.identity, plan.apps]) === JSON.stringify([next.identity, next.apps])) {
+              this.emit({ type: 'subscription', service: name, outcome: 'retained' })
+              return
+            }
+            // Never route a new identity through the old directory on a configuration error.
+            outcome = 'blocked'
+            replacement = {
+              subscription: new EndpointDirectory(name, this.report),
+              policy: { identity: next.identity, overrides: undefined, selector: undefined }
+            }
+          }
+          const previous = binding
+          stop()
+          plan = next
+          binding = replacement
+          setPolicy(binding.policy)
+          onRebind?.(binding.policy)
+          stop = follow(binding)
+          previous.subscription.close()
+          this.emit({ type: 'subscription', service: name, outcome })
+        })
+        stopRefreshing = () => {
+          unwatch()
+          stop()
+          binding.subscription.close()
+        }
+      }
     }
     const observe = this.connections.observe(mode)
-    const observeRules =
-      !direct && routingContext
-        ? this.routeRules?.observe(routingContext, onRulesChanged)
-        : undefined
     const stopObserving = reference.watch((endpoints) => {
       observe(endpoints)
       observeRules?.(endpoints)
@@ -934,10 +1233,11 @@ export class DubboApplication {
     })
     const result: ServiceSubscription = {
       current: () => reference.current(),
-      ready: (timeout) => reference.ready(timeout),
+      ready: (timeout, signal) => reference.ready(timeout, signal),
       watch: (listener) => reference.watch(listener),
       close: () => {
-        this.subscriptions.delete(result)
+        if (!this.subscriptions.delete(result)) return
+        stopRefreshing?.()
         stopObserving()
         observe([])
         observeRules?.([])
@@ -946,7 +1246,7 @@ export class DubboApplication {
       }
     }
     this.subscriptions.add(result)
-    return { subscription: result, direct }
+    return { subscription: result, direct, ...policy }
   }
 
   start(): Promise<void> {
@@ -991,6 +1291,51 @@ export class DubboApplication {
     return this.addresses.get(protocol)
   }
 
+  /** Show the winning scalar properties key and layer. No values or per-call settings are returned. */
+  propertySource(prefixes: readonly string[], property: string) {
+    return this.properties.source(prefixes, property)
+  }
+
+  /** Select an enabled service by its resolved identity after start(). */
+  service(
+    service: ServiceType | ServiceIdentity,
+    options: Pick<ServiceConfig, 'group' | 'version' | 'protocol' | 'interfaceName'> = {}
+  ): ServiceHandle {
+    this.assertRunning()
+    const identity = 'typeName' in service ? { name: service.typeName } : service
+    const key = serviceKey({
+      ...identity, name: options.interfaceName ?? identity.name,
+      group: options.group ?? identity.group, version: options.version ?? identity.version
+    })
+    const matches = [...this.serviceHandles].filter(([entry]) =>
+      serviceKey(entry.identity) === key &&
+      (options.protocol === undefined || entry.config.protocol === options.protocol))
+    if (!matches.length) throw new DubboError(`unknown service ${key}`, Code.NotFound)
+    if (matches.length !== 1)
+      throw new DubboError(`specify the protocol for service ${key}`, Code.InvalidArgument)
+    return matches[0][1]
+  }
+
+  /** Publish manually held services. Repeated calls share any registration in progress. */
+  async register(): Promise<void> {
+    this.assertRunning()
+    if (this.registering) return this.registering
+    if (!this.registerPending) return
+    // Joiners must observe the same cancellation check as the first caller.
+    const registering = this.registerPending().then(() => {
+      if (this.startupSignal.signal.aborted)
+        throw new DubboError('application closed during registration', Code.Canceled)
+      this.registerPending = undefined
+    })
+    this.registering = registering
+    this.trackRegistryTask(registering)
+    try {
+      await registering
+    } finally {
+      this.registering = undefined
+    }
+  }
+
   /** Replace the default TLS credentials for new connections on a running protocol. */
   rotateTlsIdentity(identity: TlsIdentity, protocol = this.defaultProtocol()): void {
     const rotate = this.state === 'running' ? this.tlsRotations.get(protocol) : undefined
@@ -1015,11 +1360,16 @@ export class DubboApplication {
 
   status(): DubboStatus {
     const references = [...this.readinessChecks].map((check) => check())
+    const services = this.serviceStatus?.() ?? []
+    const referencesReady = references.every((reference) => reference.state === 'available')
     return {
       state: this.state,
-      ready:
-        this.state === 'running' &&
-        references.every((reference) => reference.state === 'available'),
+      ready: this.state === 'running' && referencesReady,
+      referencesReady,
+      exportsReady: this.state === 'running' && services.every(service =>
+        service.phase === 'serving' && !service.pendingRegistryIds.length &&
+        (service.registration === 'registered' || service.registration === 'private')),
+      services,
       addresses: Object.fromEntries(this.addresses),
       connections: this.connectionStatus(),
       registries: Object.fromEntries(
@@ -1029,9 +1379,10 @@ export class DubboApplication {
           return [
             id,
             {
-              required: this.options.registry?.[id].check !== false,
+              required: this.registryRequired(id),
               connect: { ...operations.connect },
               publish: { ...operations.publish },
+              ...(operations.report && { report: { ...operations.report } }),
               ...this.discovery.status(registry),
               ...(polls && { polls })
             }
@@ -1040,7 +1391,8 @@ export class DubboApplication {
       ),
       references,
       subscriptions: this.subscriptions.size,
-      routingRules: this.routeRules?.watchedRules ?? 0
+      routingRules: this.routeRules?.watchedRules ?? 0,
+      configuratorRules: (this.configurators?.size ?? 0) + (this.providerRules?.size ?? 0)
     }
   }
 
@@ -1073,35 +1425,56 @@ export class DubboApplication {
   }
 
   private routing(
-    name: string,
-    options?: ReferenceConfig,
-    json?: Extract<JavaReferenceConfig, { encoding: 'http-json' }>
+    descriptorName: string,
+    options?: ReferenceConfig | JavaReferenceConfig
   ) {
-    const config = this.referenceConfig(options)
-    const mode = json
-      ? this.connections.httpJson(json.httpOptions, config.tls)
-      : this.connections.triple(config.tls)
-    const http1 = usesHttp1(mode)
-    const referencePrefixes = interfacePropertyPrefixes('reference', name)
+    const java = options && 'encoding' in options ? options : undefined
+    const definition = resolveReferenceConfig(this.options, options)
+    const { config } = definition
+    const { basic: authorization, hook: sign } = resolveAuth(config.auth, this.options.authenticators, 'sign')
+    const name = serviceInterface(config.interfaceName ?? descriptorName)
+    const overridePath = config.path === undefined ? undefined : servicePath(config.path)
+    const json = java?.encoding === 'http-json' ? java : undefined
+    const http1 = !!json
+    if (config.connections !== undefined && config.connections !== 0)
+      assertPositive(config.connections, 'connections')
+    const referencePrefixes = interfacePropertyPrefixes('reference', name, config.consumer)
     const referenceParameterPrefixes = [...referencePrefixes, 'dubbo.application']
     const metrics = createConsumerCallMetrics(
       this.options.observableOptions,
       http1 ? 'connect' : 'grpc'
     )
     let subscription: ServiceSubscription | undefined
+    let overrides: ConfiguratorBinding | undefined
+    let selector: RegistrySelector | undefined
     let direct = false
     let identity: ServiceIdentity | undefined
     let releaseError: DubboError | undefined
     const pending = new Set<(error: unknown) => void>()
     const selectionListeners = new Set<() => void>()
+    let directoryGeneration = 0
     let selectionRevision = 0
     const updateSelection = () => {
       selectionRevision++
       for (const listener of selectionListeners) listener()
     }
     let stopProbing: (() => void) | undefined
-    const statistics = this.statisticsFor(mode)
-    const balance = new LoadBalancer(statistics)
+    let mode: ConnectionMode
+    let statistics: CallStatistics
+    let balance: LoadBalancer
+    const setupPool = () => {
+      if (mode !== undefined) return
+      const count = config.connections ?? this.properties.integer(referencePrefixes, 'connections') ?? 0
+      const isolated = config.isolateConnections ??
+        this.properties.boolean(referencePrefixes, 'isolate-connections') ?? false
+      if (json && count)
+        throw new DubboError('connections requires Triple, use isolateConnections with HTTP JSON', Code.InvalidArgument)
+      mode = json
+        ? this.connections.httpJson(json.httpOptions, config.tls, isolated)
+        : this.connections.triple(config.tls, count, isolated)
+      statistics = this.statisticsFor(mode)
+      balance = new LoadBalancer(statistics)
+    }
     const activeLimit = config.actives ?? 0
     const pendingLimit = config.maxPendingCalls ?? 64
     if (activeLimit !== 0) assertPositive(activeLimit, 'actives')
@@ -1110,6 +1483,9 @@ export class DubboApplication {
       this.properties.watch(listener)
     )
     const stickyEndpoints = new Map<string, string>()
+    const caches = new Map<string, UnaryCache>()
+    const failbacks = new FailbackQueue()
+    const warned = new Set<string>()
     const context: RoutingContext = {
       application: this.app,
       host: config.parameters?.host ?? advertise('0.0.0.0'),
@@ -1127,6 +1503,20 @@ export class DubboApplication {
         host: config.parameters?.host ?? configured?.host ?? context.host,
         parameters: parameters ?? { ...configured, ...config.parameters }
       }
+    }
+    const registryZone = (
+      method?: ReferenceMethodConfig, call?: DubboCallOptions,
+      prefixes = referencePrefixes,
+      params = { ...this.properties.parameters(referenceParameterPrefixes), ...config.parameters }
+    ): RegistryZone => {
+      if (!selector) return {}
+      const zone = call?.registryZone ?? method?.registryZone ?? config.registryZone ??
+        params?.registry_zone ?? this.properties.get(prefixes, 'registry-zone')
+      const force = call?.registryZoneForce ?? method?.registryZoneForce ?? config.registryZoneForce ??
+        (params?.registry_zone_force === undefined
+          ? this.properties.boolean(prefixes, 'registry-zone-force')
+          : params.registry_zone_force.toLowerCase() === 'true')
+      return { zone, force }
     }
     const select = (
       endpoints: readonly ServiceEndpoint[],
@@ -1161,24 +1551,49 @@ export class DubboApplication {
       promise, signal, timeout, pending, releaseError,
       interruptOnSelectionChange ? selectionListeners : undefined
     )
-    const getSubscription = (
-      selection = identity ?? this.referenceIdentity({ name }, config)
+    const waitForAddresses = async (
+      active: ServiceSubscription, signal: AbortSignal | undefined, timeout: number, remaining = timeout
     ) => {
+      const waiting = new AbortController()
+      try {
+        await wait(active.ready(timeout, waiting.signal), signal, remaining)
+      } finally {
+        waiting.abort()
+      }
+    }
+    const getSubscription = () => {
       if (!subscription) {
+        setupPool()
         const created = this.createSubscription(
-          selection,
+          { name },
           config,
-          { ...context, ...selection },
+          context,
           mode,
           (endpoints) => {
             balance.update(endpoints)
             updateSelection()
           },
-          updateSelection
+          updateSelection,
+          next => {
+            directoryGeneration++
+            failbacks.cancel()
+            identity = next.identity
+            selector = next.selector
+            overrides = next.overrides
+            stickyEndpoints.clear()
+            caches.clear()
+            warned.clear()
+            if (this.state === 'running') {
+              const error = new DubboError('reference directory changed before dispatch', Code.Aborted)
+              for (const cancel of [...pending]) cancel(error)
+            }
+          }
         )
         subscription = created.subscription
+        overrides = created.overrides
+        selector = created.selector
         direct = created.direct
-        identity = selection
+        identity = created.identity
       }
       return subscription
     }
@@ -1231,17 +1646,13 @@ export class DubboApplication {
         releaseSlot()
       }
     }
-    const eligibleEndpoints = (endpoints: readonly ServiceEndpoint[]) =>
-      direct
-        ? endpoints
-        : this.routeRules
-        ? this.routeRules.current(
-            routingContext(),
-            endpoints,
-            config.tag,
-            config.forceTag
-          )
-        : filterTags(endpoints, config.tag, config.forceTag)
+    const eligibleEndpoints = (endpoints: readonly ServiceEndpoint[]) => {
+      if (direct) return endpoints
+      const scoped = selector ? selector.scope(endpoints, registryZone()) : endpoints
+      return this.routeRules
+        ? this.routeRules.current(routingContext(), scoped, config.tag, config.forceTag)
+        : filterTags(scoped, config.tag, config.forceTag)
+    }
     const readiness = (): DubboReferenceStatus => {
       const endpoints = subscription?.current() ?? []
       const candidates = eligibleEndpoints(endpoints)
@@ -1263,18 +1674,13 @@ export class DubboApplication {
         state
       }
     }
-    const checkReference = async () => {
+    const checkReference = async (timeout: number) => {
       if (releaseError) return
-      const timeout =
-        config.checkTimeoutMs ??
-        this.properties.integer(['dubbo.module'], 'check-reference-timeout') ??
-        config.timeoutMs ??
-        5000
       assertPositive(timeout, 'checkTimeoutMs')
       const deadline = performance.now() + timeout
       const { signal } = this.startupSignal
       const active = getSubscription()
-      await wait(active.ready(timeout), signal, timeout)
+      await waitForAddresses(active, signal, timeout)
       const unavailable = (cause?: unknown) =>
         new DubboError(
           `no reachable endpoint for ${name}`,
@@ -1288,7 +1694,8 @@ export class DubboApplication {
         if (releaseError) return
         const revision = selectionRevision
         const endpoints = active.current()
-        const selection = select(endpoints, config.tag, config.forceTag)
+        const scoped = selector ? selector.scope(endpoints, registryZone()) : endpoints
+        const selection = select(scoped, config.tag, config.forceTag)
         const eligible =
           'pending' in selection
             ? await waitForSelection(
@@ -1372,16 +1779,16 @@ export class DubboApplication {
     }
     const initializeReference = async (trackReadiness: boolean) => {
       if (releaseError) return
-      const check =
-        config.check ?? this.properties.boolean(referencePrefixes, 'check')
-      const lazy =
-        config.lazy ?? this.properties.boolean(referencePrefixes, 'lazy')
-      const init =
-        config.init ?? this.properties.boolean(referencePrefixes, 'init')
-      const eager = init ?? lazy === false
-      if (!check && !eager) return
+      setupPool()
+      const { subscribe, check, probe, timeout } = referenceStartup(
+        this.options, config, this.properties, referencePrefixes
+      )
+      if (!subscribe) {
+        this.readinessChecks.delete(readiness)
+        return
+      }
       if (!check) getSubscription()
-      if ((check && trackReadiness) || (!check && lazy !== true)) {
+      if (probe && (!check || trackReadiness)) {
         stopProbing = this.connections.monitor(
           () =>
             this.state === 'running' && subscription
@@ -1392,7 +1799,7 @@ export class DubboApplication {
       }
       if (check) {
         if (trackReadiness) this.readinessChecks.add(readiness)
-        await checkReference().catch((error: unknown) => {
+        await checkReference(timeout!).catch((error: unknown) => {
           if (!releaseError) throw error
         })
       }
@@ -1409,6 +1816,7 @@ export class DubboApplication {
           `reference for ${name} was released`,
           Code.FailedPrecondition
         )
+        failbacks.cancel()
         for (const cancel of pending) cancel(releaseError)
         this.checks.delete(startupCheck)
         this.readinessChecks.delete(readiness)
@@ -1416,6 +1824,8 @@ export class DubboApplication {
         subscription?.close()
         subscription = undefined
         stickyEndpoints.clear()
+        caches.clear()
+        warned.clear()
       },
       invoke: async <T>(
         invocation: Invocation,
@@ -1425,14 +1835,33 @@ export class DubboApplication {
         const inbound = this.inbound.getStore()
         const startedAt = performance.now()
         const selection = identity ?? this.referenceIdentity({ name }, config)
+        const wireMethod = invocation.wireMethod ?? method
+        const methodConfig = definition.method(method, wireMethod)
+        const observers = callOptions?.rpcObservers?.length
+          ? [...methodConfig.rpcObservers ?? [], ...callOptions.rpcObservers] : methodConfig.rpcObservers
+        const listener = callOptions?.onPolicy ?? methodConfig.onPolicy ?? config.onPolicy ?? this.options.onPolicy
+        let diagnose: ((endpoint?: ServiceEndpoint, advertised?: Readonly<Record<string, string>>) => void) | undefined
+        let filterChain: RpcFilterChain | undefined
+        let filterSignal: AbortController | undefined
+        const logical = observers?.length ? observeRpc(observers, {
+          scope: 'call', service: name, method: invocation.wireMethod ?? method
+        }) : undefined
         const record = metrics?.(name, invocation.wireMethod ?? method, {
           serviceGroup: selection.group,
           serviceVersion: selection.version
         })
+        const selections = callOptions?.onSelection ?? methodConfig.onSelection ?? config.onSelection ?? this.options.onSelection
+        const callId = selections ? randomUUID() : undefined
+        let selectionCount = 0
         let attempts = 0
+        const background = (callOptions as RetryOptions | undefined)?.[backgroundRetry]
+        let defer: ((cause: DubboError) => T) | undefined
+        let lastOrigin: string | undefined
+        let fallback: UnaryFallback | false | undefined
         let code: 0 | Code = 0
         let deadlineSignal: ReturnType<typeof createDeadlineSignalAt> | undefined
         let releaseAdmission: (() => void) | undefined
+        let releaseEndpoint: (() => void) | undefined
         let activateStreamCompletion: (() => void) | undefined
         const notify = (phase: 'headers' | 'complete', code: 0 | Code) =>
           this.emit({
@@ -1446,52 +1875,96 @@ export class DubboApplication {
             code
           })
         const complete = (code: 0 | Code) => {
+          diagnose?.()
           deadlineSignal?.cleanup()
+          releaseEndpoint?.()
           releaseAdmission?.()
           record?.(code)
+          filterChain?.end(code)
+          filterSignal?.abort()
+          logical?.end(code)
           notify('complete', code)
         }
         try {
           assertReference()
           this.assertRunning()
-          const active = getSubscription(selection)
-          const wireMethod = invocation.wireMethod ?? method
-          const methodPolicies = [
-            this.options.reference?.methods?.[wireMethod],
-            this.options.reference?.methods?.[method],
-            options?.methods?.[wireMethod],
-            options?.methods?.[method]
-          ]
-          const methodConfig: ReferenceMethodConfig = Object.assign({}, ...methodPolicies)
-          const headers = mergeHeaders(
-            this.options.reference?.headers,
-            options?.headers,
-            ...methodPolicies.map((policy) => policy?.headers),
-            callOptions?.headers
+          const active = getSubscription()
+          const generation = directoryGeneration
+          const headers = definition.headers(methodConfig, callOptions?.headers)
+          if (authorization && !headers.has('authorization')) headers.set('authorization', authorization)
+          const methodPrefixes = interfacePropertyPrefixes(
+            'reference', name, config.consumer, method, wireMethod
           )
-          const methodPrefixes = interfacePropertyPrefixes('reference', name, method, wireMethod)
           const policyPrefixes = [...methodPrefixes, ...referencePrefixes]
           const parameters: ReferenceConfig['parameters'] = Object.assign(
             Object.create(null),
             this.properties.parameters([...policyPrefixes, 'dubbo.application']),
             config.parameters,
-            ...methodPolicies.map((policy) => policy?.parameters),
+            methodConfig.parameters,
             callOptions?.parameters
           )
-          const configuredTimeout =
+          const zone = registryZone(methodConfig, callOptions, policyPrefixes, parameters)
+          const cluster =
+            callOptions?.cluster ?? methodConfig.cluster ?? config.cluster ??
+            this.properties.get(policyPrefixes, 'cluster') ??
+            'failover'
+          const defaults = callDefaults(this.options, invocation.unary)
+          if (cluster === 'failback') defaults.retries = 3
+          const inheritedDeadline = getSignalDeadline(signal) ?? Infinity
+          const localTimeout =
             invocation.timeoutMs ??
             methodConfig.timeoutMs ??
             config.timeoutMs ??
             this.properties.integer(policyPrefixes, 'timeout')
-          const timeout = configuredTimeout ?? 5000
+          const typedSource = (key: TracedKey): PolicyOrigin | undefined =>
+            (key === 'timeoutMs' ? invocation.timeoutMs : key === 'failbackTasks' ? undefined : callOptions?.[key]) !== undefined
+              ? { source: 'call', key } : definition.origin(methodConfig, key)
+          const timeoutSource = listener && (typedSource('timeoutMs') ?? this.properties.source(policyPrefixes, 'timeout'))
+          // Load the initial documents within the caller's budget, then pin
+          // timeouts and retry policy while the directory remains live.
+          if (overrides && !overrides.current()) {
+            const binding = overrides
+            const initial = localTimeout ?? defaults.timeoutMs
+            assertPositive(initial, 'timeoutMs')
+            let stop: (() => void) | undefined
+            try {
+              const ready = new Promise<void>(resolve => { stop = binding.watch(resolve) })
+              await wait(ready, signal, Math.min(startedAt + initial, inheritedDeadline) - performance.now())
+            } finally {
+              stop?.()
+            }
+          }
+          const snapshot = overrides?.current()
+          const policy = snapshot?.policy(method, wireMethod)
+          const configuredTimeout = invocation.timeoutMs ?? policy?.timeoutMs ?? localTimeout
+          const timeout = configuredTimeout ?? defaults.timeoutMs
           assertPositive(timeout, 'timeoutMs')
+          let retriesSource: PolicyOrigin | undefined
           const configuredRetries =
-            callOptions?.retries ??
+            callOptions?.retries ?? policy?.retries ??
             methodConfig.retries ??
             config.retries ??
-            this.properties.retryCount(methodPrefixes, referencePrefixes)
-          let retries = configuredRetries ?? 0
-          assertRetries(retries)
+            this.properties.retryCount(methodPrefixes, referencePrefixes,
+              listener ? source => { retriesSource = source } : undefined)
+          const budget = new CallBudget(
+            startedAt, inheritedDeadline,
+            { timeoutMs: configuredTimeout, retries: configuredRetries }, defaults
+          )
+          assertRetries(budget.retries)
+          const filters = callOptions?.filters?.length
+            ? [...methodConfig.filters ?? [], ...callOptions.filters] : methodConfig.filters
+          if (filters?.length) {
+            filterChain = new RpcFilterChain()
+            filterSignal = createLinkedAbortController(signal)
+            await wait(filterChain.enter(filters, {
+              side: 'consumer', service: name, method: wireMethod, group: selection.group, version: selection.version,
+              headers, signal: filterSignal.signal
+            }), signal, budget.remaining())
+            assertReference()
+            this.assertRunning()
+          }
+          if (invocation.unary)
+            validateUnary(methodConfig.validate ?? config.validate, invocation.arguments ?? [])
           const retryBackoff = callOptions?.retryBackoffMs ?? methodConfig.retryBackoffMs ??
             config.retryBackoffMs ?? this.properties.integer(policyPrefixes, 'retry-backoff') ?? 0
           if (retryBackoff !== 0) assertPositive(retryBackoff, 'retryBackoffMs')
@@ -1507,11 +1980,13 @@ export class DubboApplication {
               Code.InvalidArgument
             )
           }
-          const cluster =
-            callOptions?.cluster ?? methodConfig.cluster ?? config.cluster ??
-            this.properties.get(policyPrefixes, 'cluster') ??
-            'failover'
-          if (cluster !== 'failfast' && cluster !== 'failover' && cluster !== 'available')
+          const multi = cluster === 'forking' || cluster === 'broadcast' || cluster === 'mergeable'
+          const merger = cluster === 'mergeable' ? normalizeMerger(callOptions?.merger ?? methodConfig.merger ??
+            config.merger ?? this.properties.get(policyPrefixes, 'merger')) : undefined
+          const mergeErrors = callOptions?.mergeErrors ?? methodConfig.mergeErrors ?? config.mergeErrors ?? 'fail'
+          if (cluster === 'mergeable' && mergeErrors !== 'fail' && mergeErrors !== 'skip')
+            throw new DubboError('invalid mergeErrors', Code.InvalidArgument)
+          if (!multi && cluster !== 'failfast' && cluster !== 'failover' && cluster !== 'available' && cluster !== 'failback')
             throw new DubboError(`unsupported cluster strategy ${cluster}`, Code.InvalidArgument)
           const preferReady = cluster === 'available' || (callOptions?.preferReady ??
             methodConfig.preferReady ?? config.preferReady ??
@@ -1521,24 +1996,140 @@ export class DubboApplication {
             : directEndpoint(callOptions.endpoint, { name }).url
           const excluded = endpointOrigins(
             { name },
-            ...methodPolicies.map((policy) => policy?.excludedEndpoints),
+            methodConfig.excludedEndpoints,
             callOptions?.excludedEndpoints
           )
-          if (pinned !== undefined && excluded?.has(pinned))
+          if (pinned !== undefined && excluded?.has(pinned)) {
+            if (selections) reportSelection(selections, {
+              callId: callId!, job: background?.job, service: name, method: wireMethod, selection: ++selectionCount,
+              phase: 'empty', strategy: cluster, reason: 'pinned-excluded', directorySize: active.current().length,
+              routed: 0, eligible: 0, background: !!background, code: Code.Unavailable
+            })
             throw new DubboError(`no ready endpoint for ${name}`, Code.Unavailable)
+          }
           const stickyConfigured = callOptions?.sticky ?? methodConfig.sticky ?? config.sticky ??
             this.properties.boolean(policyPrefixes, 'sticky')
-          const configuredHash = cluster !== 'available' && configuredLoadbalance === 'consistenthash'
-            ? consistentHashOptions(parameters, invocation)
-            : undefined
-          const inheritedDeadline = getSignalDeadline(signal) ?? Infinity
-          let deadline = Math.min(startedAt + timeout, inheritedDeadline)
-          let providerPolicyResolved = false
+          // Keep affinity stable through re-selection and retries, even if the directory changes.
+          let hash: ReturnType<typeof consistentHashOptions> | undefined
           const idempotent =
             callOptions?.idempotent ??
             methodConfig.idempotent ??
             config.idempotent ??
             invocation.declaredIdempotent
+          if ((multi || cluster === 'failback') && (!invocation.unary || !idempotent))
+            throw new DubboError('this cluster strategy requires an idempotent unary RPC', Code.InvalidArgument)
+          const forks = cluster === 'forking' ? callOptions?.forks ?? methodConfig.forks ?? config.forks ??
+            this.properties.integer(policyPrefixes, 'forks') ?? 2 : 0
+          const failPercent = cluster === 'broadcast' ? callOptions?.broadcastFailPercent ??
+            methodConfig.broadcastFailPercent ?? config.broadcastFailPercent ??
+            this.properties.integer(policyPrefixes, 'broadcast.fail.percent') ?? 100 : 100
+          if (!Number.isSafeInteger(forks) || forks < 0 || !Number.isInteger(failPercent) ||
+              failPercent < 0 || failPercent > 100)
+            throw new DubboError('invalid forks or broadcast failure percentage', Code.InvalidArgument)
+          const failbackTasks = cluster === 'failback'
+            ? config.failbackTasks ?? this.properties.integer(referencePrefixes, 'failbacktasks') ?? 100 : 0
+          const failbackDelay = callOptions?.failbackDelayMs ?? methodConfig.failbackDelayMs ?? config.failbackDelayMs ?? 5000
+          if (listener) {
+            const source = (key: TracedKey, property: string = key) =>
+              typedSource(key) ?? this.properties.source(policyPrefixes, property)
+            const clusterOrigin = source('cluster')
+            const balanceOrigin = source('loadbalance')
+            const backoffOrigin = source('retryBackoffMs', 'retry-backoff')
+            const forksOrigin = cluster === 'forking' ? source('forks') : undefined
+            const percentOrigin = cluster === 'broadcast' ? source('broadcastFailPercent', 'broadcast.fail.percent') : undefined
+            const idempotentOrigin = typedSource('idempotent')
+            retriesSource ??= typedSource('retries')
+            const sdk = { source: 'sdkDefault' as const }
+            const metadata = (key: string): PolicyOrigin => ({ source: direct ? 'direct' : 'provider', key })
+            diagnose = (endpoint, advertised) => {
+              diagnose = undefined
+              const rule = (key: string) => snapshot?.origin(method, wireMethod, key, endpoint)
+              const timeoutOrigin: PolicyOrigin = budget.deadline === inheritedDeadline ? { source: 'deadline' } :
+                invocation.timeoutMs !== undefined ? { source: 'call', key: 'timeoutMs' } :
+                rule('timeout') ?? timeoutSource ?? (budget.providerTimeoutKey ? metadata(budget.providerTimeoutKey) :
+                  defaults.timeoutMs === 3000 ? { source: 'javaDefault' } : sdk)
+              const retryOrigin: PolicyOrigin = callOptions?.retries !== undefined ? { source: 'call', key: 'retries' } :
+                rule('retries') ?? retriesSource ?? (budget.providerRetriesKey ? metadata(budget.providerRetriesKey) :
+                  defaults.retries > 0 ? { source: 'javaDefault' } : sdk)
+              const balanceKey = [wireMethod + '.loadbalance', method + '.loadbalance', 'loadbalance']
+                .find(key => advertised?.[key] != null)
+              const advertisedBalance = balanceKey && advertised?.[balanceKey]
+              const fromMetadata = !!advertisedBalance && isLoadBalance(advertisedBalance)
+              const balance = configuredLoadbalance ?? (fromMetadata ? advertisedBalance : 'random')
+              const ordered = cluster === 'available' || cluster === 'broadcast'
+              reportPolicy(listener, {
+                service: name, method: wireMethod, selected: !!endpoint,
+                timeoutMs: { ...timeoutOrigin, value: Math.max(0, Math.round(budget.deadline - startedAt)) },
+                retries: { ...retryOrigin, value: budget.retries },
+                ordinaryRetriesEnabled: !!idempotent && invocation.unary && cluster === 'failover' && budget.retries > 0,
+                retryBackoffMs: { ...backoffOrigin ?? sdk, value: retryBackoff },
+                idempotent: { ...idempotentOrigin ?? (invocation.declaredIdempotent ? { source: 'idl' } : sdk), value: !!idempotent },
+                cluster: { ...clusterOrigin ?? sdk, value: cluster },
+                loadbalance: ordered ? { source: 'cluster', value: 'directoryOrder' } :
+                  { ...balanceOrigin ?? (balanceKey && fromMetadata ? metadata(balanceKey) : sdk),
+                    value: typeof balance === 'function' ? 'custom' : balance },
+                ...(cluster === 'mergeable' && {
+                  merger: { ...source('merger') ?? sdk, value: typeof merger === 'function' ? 'custom' :
+                    merger === true ? 'auto' : merger ?? 'none' },
+                  mergeErrors: { ...typedSource('mergeErrors') ?? sdk, value: mergeErrors }
+                }),
+                ...(cluster === 'failback' && {
+                  failbackTasks: { ...typedSource('failbackTasks') ?? this.properties.source(referencePrefixes, 'failbacktasks') ?? sdk,
+                    value: failbackTasks },
+                  failbackDelayMs: { ...typedSource('failbackDelayMs') ?? sdk, value: failbackDelay }
+                }),
+                ...(cluster === 'forking' && { forks: { ...forksOrigin ?? sdk, value: forks } }),
+                ...(cluster === 'broadcast' && { broadcastFailPercent: { ...percentOrigin ?? sdk, value: failPercent } })
+              })
+            }
+          }
+          if (!background && cluster !== 'failback' && !multi && idempotent && invocation.unary) fallback = methodConfig.fallback ?? config.fallback
+          const cacheConfig = methodConfig.cache ?? config.cache
+          let cache: UnaryCache | undefined
+          if (!background && cluster !== 'failback' && !sign && !multi && idempotent && invocation.protobuf && cacheConfig) {
+            cache = caches.get(wireMethod)
+            if (!cache) {
+              cache = new UnaryCache(cacheConfig)
+              caches.set(wireMethod, cache)
+            }
+          }
+          if (cluster === 'failback') {
+            assertPositive(failbackTasks, 'failbackTasks')
+            assertPositive(failbackDelay, 'failbackDelayMs')
+            const result = callOptions?.failbackResult ?? methodConfig.failbackResult ?? config.failbackResult
+            if (result !== undefined && typeof result !== 'function')
+              throw new DubboError('failbackResult must be a synchronous function', Code.InvalidArgument)
+            if (!invocation.protobuf && !result)
+              throw new DubboError('Java failback needs a typed failbackResult', Code.InvalidArgument)
+            let replay: ReturnType<NonNullable<Invocation['snapshotReplay']>>
+            try { replay = invocation.snapshotReplay!() }
+            catch { throw new DubboError('failback cannot snapshot these RPC arguments', Code.InvalidArgument) }
+            const cursor: NonNullable<RetryOptions[typeof backgroundRetry]> = {}
+            const next: RetryOptions = { ...callOptions, headers: new Headers(callOptions?.headers),
+              parameters: { ...callOptions?.parameters }, excludedEndpoints: [...callOptions?.excludedEndpoints ?? []],
+              filters: [...callOptions?.filters ?? []], rpcObservers: [...callOptions?.rpcObservers ?? []],
+              onHeader: undefined, onTrailer: undefined, cluster: 'failfast', retries: 0, waitForReady: false,
+              [backgroundRetry]: cursor }
+            defer = cause => {
+              if (!budget.retries || releaseError || generation !== directoryGeneration || budget.remaining() <= 0)
+                throw cause
+              failbacks.assertCapacity(failbackTasks)
+              const ack = result?.()
+              if (ack instanceof Promise) {
+                void ack.catch(() => undefined)
+                throw new DubboError('failbackResult must be synchronous', Code.InvalidArgument)
+              }
+              const reply = invocation.protobuf ? invocation.protobuf.reply(ack ?? {}, false) : ack
+              assertReference()
+              this.assertRunning()
+              cursor.lastOrigin = lastOrigin
+              const job = cursor.job = randomUUID()
+              failbacks.enqueue({ retries: budget.retries, delayMs: failbackDelay, limit: failbackTasks, caller: signal, shutdown: this.startupSignal.signal,
+                run: jobSignal => this.inbound.exit(() => replay({ ...next, signal: jobSignal })),
+                notify: (phase, attempt) => this.emit({ type: 'failback', job, callId, phase, attempt, service: name, method: wireMethod }) })
+              return reply as T
+            }
+          }
           const tag = headers.get(tagKey) ||
             (callOptions?.tag ?? methodConfig.tag ?? config.tag)
           const forceHeader = headers.get(forceTagKey)
@@ -1557,28 +2148,41 @@ export class DubboApplication {
           let retryDelay = 0
           if (signal?.aborted)
             throw DubboError.from(getAbortSignalReason(signal), Code.Canceled)
-          const reservation = admission.reserve(method, () => {
-            const limit =
-              methodConfig.actives ??
-              this.properties.integer(policyPrefixes, 'actives') ??
-              0
+          const scope = config.activesScope ?? this.properties.get(referencePrefixes, 'actives-scope') ??
+            (this.options.compatibility?.javaDefaults ? 'endpoint' : 'reference')
+          if (scope !== 'reference' && scope !== 'endpoint')
+            throw new DubboError('activesScope must be reference or endpoint', Code.InvalidArgument)
+          const readLimit = () => {
+            const limit = methodConfig.actives ??
+              (scope === 'endpoint' ? config.actives : undefined) ??
+              this.properties.integer(policyPrefixes, 'actives') ?? 0
             if (limit !== 0) assertPositive(limit, 'method actives')
             return limit
-          })
-          if (typeof reservation === 'function') releaseAdmission = reservation
-          else {
-            try {
-              releaseAdmission = await wait(
-                reservation.ready, signal, deadline - performance.now()
-              )
-            } catch (error) {
-              reservation.cancel()
-              throw error
+          }
+          if (scope === 'reference') {
+            const reservation = admission.reserve(method, readLimit)
+            if (typeof reservation === 'function') releaseAdmission = reservation
+            else {
+              try {
+                releaseAdmission = await wait(
+                  reservation.ready, signal, budget.remaining()
+                )
+              } catch (error) {
+                reservation.cancel()
+                throw error
+              }
             }
           }
-          if (!active.current().length && waitForReady === undefined)
-            await wait(active.ready(timeout), signal, deadline - performance.now())
-          while (performance.now() < deadline) {
+          if (!active.current().length && waitForReady === undefined && cluster !== 'failback') {
+            if (selections) reportSelection(selections, {
+              service: name, method: wireMethod, callId: callId!, job: background?.job, selection: ++selectionCount, phase: 'empty', strategy: cluster,
+              reason: 'no-address', directorySize: 0, routed: 0, eligible: 0, background: !!background
+            })
+            await waitForAddresses(active, signal, timeout, budget.remaining())
+          }
+          while (budget.remaining() > 0) {
+            if (directoryGeneration !== generation)
+              throw new DubboError('reference directory changed before dispatch', Code.Aborted)
             assertReference()
             this.assertRunning()
             if (signal?.aborted)
@@ -1590,7 +2194,7 @@ export class DubboApplication {
                 await wait(
                   delay(retryDelay, undefined, { signal: pause.signal, ref: false }),
                   pause.signal,
-                  deadline - performance.now()
+                  budget.remaining()
                 )
               } finally {
                 this.retryPauses.delete(pause)
@@ -1603,9 +2207,10 @@ export class DubboApplication {
             const mayWait = waitForReady === true && attempts === 0
             const revision = selectionRevision
             const current = active.current()
-            const result = current.length
-              ? select(current, tag, forceTag, invocation, headers, parameters)
-              : current
+            const scoped = selector ? selector.scope(current, zone) : current
+            const result = scoped.length
+              ? select(scoped, tag, forceTag, invocation, headers, parameters)
+              : scoped
             const selected =
               'pending' in result
                 ? await waitForSelection(
@@ -1613,7 +2218,7 @@ export class DubboApplication {
                     current,
                     result,
                     signal,
-                    deadline,
+                    budget.deadline,
                     mayWait
                   )
                 : result
@@ -1622,7 +2227,23 @@ export class DubboApplication {
             const candidates = pinned !== undefined || excluded
               ? selected.filter(({ url }) => !excluded?.has(url) && (pinned === undefined || url === pinned))
               : selected
-            const advertised = candidates[0]?.service.params
+            const available = candidates.filter(
+              (endpoint) =>
+                !tried.has(endpoint.url) &&
+                this.connections.canAttempt(endpoint, mode)
+            )
+            const untried = failedAttempts.size
+              ? available.filter(({ url }) => !failedAttempts.has(url))
+              : available
+            const pool = untried.length ? untried : available
+            const center = selector?.choose(pool, zone)
+            const eligible = selector ? center?.endpoints ?? [] : pool
+            if (center)
+              this.emit({
+                type: 'registrySelection', id: center.id, reason: center.reason,
+                service: name, method: wireMethod, candidates: eligible.length
+              })
+            const advertised = (selector ? eligible : candidates)[0]?.service.params
             const advertisedLoadbalance =
               advertised?.[`${wireMethod}.loadbalance`] ??
               advertised?.[`${method}.loadbalance`] ??
@@ -1634,311 +2255,454 @@ export class DubboApplication {
               if (period !== undefined) assertPositive(period, 'shortestResponseSlidePeriod')
               statistics.setWindowSize(period)
             }
-            const hash = loadbalance === 'consistenthash'
-              ? configuredHash ?? consistentHashOptions(parameters, invocation)
-              : undefined
-            const sticky = cluster !== 'available' && loadbalance !== 'consistenthash' && stickyConfigured
-            const available = candidates.filter(
-              (endpoint) =>
-                !tried.has(endpoint.url) &&
-                this.connections.canAttempt(endpoint, mode)
-            )
-            const untried = failedAttempts.size
-              ? available.filter(({ url }) => !failedAttempts.has(url))
-              : available
-            const eligible = untried.length ? untried : available
+            if (cluster !== 'broadcast' && loadbalance === 'consistenthash' && (selector ? eligible : candidates).length && !hash) {
+              hash = consistentHashOptions({
+                parameters, advertised, method, wireMethod,
+                args: invocation.arguments,
+                key: callOptions?.hashKey,
+                selector: callOptions?.hashKeySelector ?? methodConfig.hashKeySelector ?? config.hashKeySelector,
+                missing: callOptions?.missingHashKey ?? methodConfig.missingHashKey ?? config.missingHashKey
+              })
+              if (hash.key === undefined)
+                this.emit({ type: 'hashFallback', service: name, method: wireMethod })
+            }
+            const sticky = !multi && cluster !== 'available' && loadbalance !== 'consistenthash' && stickyConfigured
             const ready = preferReady
               ? eligible.filter((endpoint) => this.connections.hasReadyConnection(endpoint, mode))
               : undefined
-            const choices = ready?.length ? ready : eligible
+            const preferredPool = ready?.length ? ready : eligible
+            const alternatives = background?.lastOrigin && preferredPool.filter(e => e.url !== background.lastOrigin)
+            const choices = alternatives && alternatives.length ? alternatives : preferredPool
             const preferred = sticky ? stickyEndpoints.get(method) : undefined
-            let candidate: ServiceEndpoint | undefined
-            if (cluster === 'available') candidate = choices[0]
-            else if (choices.length) {
-              candidate = choices.find(({ url }) => url === preferred)
-              if (!candidate) {
-                if (typeof loadbalance === 'function') {
-                  const origin = loadbalance({
-                    service: name,
-                    method: wireMethod,
-                    attempt: attempts + 1,
-                    candidates: choices.map((endpoint) => ({
-                      url: endpoint.url,
-                      application: endpoint.instance.application,
-                      parameters: { ...endpoint.service.params },
-                      activeCalls: statistics.get(endpoint, wireMethod)?.active ?? 0,
-                      ready: this.connections.hasReadyConnection(endpoint, mode)
-                    }))
-                  })
-                  candidate = choices.find(({ url }) => url === origin)
-                  if (!candidate)
-                    throw new DubboError('custom loadbalance must select an eligible origin', Code.InvalidArgument)
-                } else {
-                  candidate = balance.select(
-                    method,
-                    choices,
-                    loadbalance,
-                    invocation.wireMethod,
-                    hash?.key,
-                    hash?.nodes,
-                    deadline - startedAt
-                  )
-                }
-              }
-            } else candidate = candidates.find(({ url }) => url === unprocessedEndpoint)
-            const endpoint = candidate
+            const pick = (options: readonly ServiceEndpoint[], attempt: number) => {
+              if (typeof loadbalance !== 'function')
+                return balance.select(method, options, loadbalance, invocation.wireMethod,
+                  hash?.key, hash?.nodes, budget.deadline - startedAt)
+              const origin = loadbalance({
+                service: name,
+                method: wireMethod,
+                attempt,
+                candidates: options.map((endpoint) => ({
+                  url: endpoint.url,
+                  application: endpoint.instance.application,
+                  parameters: { ...endpoint.service.params },
+                  activeCalls: statistics.get(endpoint, wireMethod)?.active ?? 0,
+                  ready: this.connections.hasReadyConnection(endpoint, mode)
+                }))
+              })
+              const target = options.find(({ url }) => url === origin)
+              if (!target)
+                throw new DubboError('custom loadbalance must select an eligible origin', Code.InvalidArgument)
+              return target
+            }
+            const mergedTargets = cluster === 'mergeable' ? groupTargets(eligible, (group, attempt) => {
+              const ready = preferReady && group.filter(t => this.connections.hasReadyConnection(t, mode))
+              return pick(ready && ready.length ? ready : group, attempt)
+            }, !!merger) : undefined
+            let endpoint: ServiceEndpoint | undefined
+            if (mergedTargets) endpoint = mergedTargets[0]
+            else if (cluster === 'broadcast') endpoint = eligible[0]
+            else if (cluster === 'available') endpoint = choices[0]
+            else if (choices.length)
+              endpoint = choices.find(({ url }) => url === preferred) ?? pick(choices, attempts + 1)
+            else endpoint = candidates.find(({ url }) => url === unprocessedEndpoint)
+            const observe = selections && ((phase: SelectionEvent['phase'], target: ServiceEndpoint | undefined,
+              selection: number, reason: string, code?: number) => reportSelection(selections, {
+                service: name, method: wireMethod, callId: callId!, job: background?.job, selection, phase, strategy: cluster,
+                origin: target?.url, group: target?.service.group, version: target?.service.version,
+                registryId: target?.registryId ?? center?.id, reason, directorySize: current.length,
+                routed: selected.length, eligible: eligible.length, code, background: !!background
+              }))
             if (!endpoint) {
+              observe?.('empty', undefined, ++selectionCount, !current.length ? 'no-address' : !scoped.length ? 'zone' :
+                !selected.length ? 'routing' : !candidates.length ? 'endpoint-constraint' : 'unavailable')
               if (!mayWait || (direct && !candidates.length)) break
               await waitForEndpoint(
-                candidates, waitingForPoolSlot, signal, deadline
+                candidates, waitingForPoolSlot, signal, budget.deadline
               )
               waitingForPoolSlot = false
               tried.clear()
               continue
             }
-            if (endpoint.url === unprocessedEndpoint)
-              unprocessedEndpoint = undefined
-            tried.add(endpoint.url)
-            const connection = this.connections.prepare(endpoint, mode)
-            if (!connection) {
-              waitingForPoolSlot = true
-              continue
-            }
-            if (!providerPolicyResolved) {
-              providerPolicyResolved = true
-              const parameters = endpoint.service.params
-              if (configuredTimeout === undefined) {
-                const advertisedTimeout = Number(
-                  parameters[`${wireMethod}.timeout`] ?? parameters[`${method}.timeout`] ?? parameters.timeout
-                )
-                if (Number.isSafeInteger(advertisedTimeout) && advertisedTimeout > 0 &&
-                    advertisedTimeout <= 2_147_483_647)
-                  deadline = Math.min(startedAt + advertisedTimeout, inheritedDeadline)
+            const targetPolicy = snapshot?.policy(method, wireMethod, endpoint)
+            budget.select(endpoint.service.params, method, wireMethod, targetPolicy && {
+              timeoutMs: invocation.timeoutMs ?? targetPolicy.timeoutMs,
+              retries: callOptions?.retries ?? targetPolicy.retries
+            })
+            diagnose?.(endpoint, advertised)
+            if (budget.remaining() <= 0) break
+            const retrySelection = Symbol('restart selection')
+            const send = async (endpoint: ServiceEndpoint, signal?: AbortSignal): Promise<T | typeof retrySelection> => {
+              lastOrigin = endpoint.url
+              if (background) background.lastOrigin = lastOrigin
+              const choice = ++selectionCount
+              const reason = pinned ? 'pinned' : cluster === 'broadcast' ? 'directory-order' :
+                cluster === 'mergeable' ? 'group' : preferred === endpoint.url ? 'sticky' :
+                ready?.some(e => e.url === endpoint.url) ? 'ready' : cluster === 'available' ? 'directory-order' :
+                typeof loadbalance === 'function' ? 'custom' : loadbalance
+              observe?.('selected', endpoint, choice, reason)
+              const reselect = (why: string, error?: unknown): typeof retrySelection => {
+                observe?.('reselect', endpoint, choice, why, error === undefined ? undefined : DubboError.from(error, Code.Unavailable).code)
+                return retrySelection
               }
-              if (configuredRetries === undefined) {
-                const advertisedRetries = parameters[`${wireMethod}.retries`] ??
-                  parameters[`${method}.retries`] ?? parameters.retries
-                if (advertisedRetries !== undefined && /^\d+$/.test(advertisedRetries) &&
-                    Number(advertisedRetries) <= 10)
-                  retries = Number(advertisedRetries)
-              }
-            }
-            connection.active++
-            const finishReservation = statistics.begin(endpoint, wireMethod)
-            const previousAttempts = attempts
-            let transferred = false
-            let cleanAttempt: (() => void) | undefined
-            try {
-              if (!http1) {
-                const handshake = new AbortController()
-                try {
-                  await this.connections.open(connection, (opening) =>
-                    wait(
-                      waitForConnection(opening, handshake.signal),
-                      signal,
-                      deadline - performance.now(),
-                      !direct
-                    )
-                  )
-                } catch (error) {
-                  if (error === selectionChanged) {
-                    tried.delete(endpoint.url)
-                    continue
-                  }
-                  const converted = DubboError.from(error)
-                  if (!this.connections.isCurrent(connection) && !signal?.aborted &&
-                      converted.code !== Code.DeadlineExceeded) {
-                    tried.delete(endpoint.url)
-                    continue
-                  }
-                  if (
-                    (cluster === 'failfast' && !mayWait) ||
-                    signal?.aborted ||
-                    converted.code === Code.DeadlineExceeded
-                  )
-                    throw error
-                  lastFailure = error
-                  continue
-                } finally {
-                  handshake.abort()
-                }
-              }
-              if (selectionRevision !== revision || !this.connections.isCurrent(connection)) {
-                tried.delete(endpoint.url)
-                continue
-              }
-              const remaining = Math.ceil(deadline - performance.now())
-              assertReference()
-              this.assertRunning()
-              if (remaining <= 0)
-                throw new DubboError('deadline exceeded', Code.DeadlineExceeded)
-              if (signal?.aborted)
-                throw DubboError.from(getAbortSignalReason(signal), Code.Canceled)
-              // Keep one timer across the transport attempts once the provider timeout is known.
-              if (deadline < inheritedDeadline)
-                deadlineSignal ??= createDeadlineSignalAt(deadline)
-              const controller = createLinkedAbortController(signal, deadlineSignal?.signal)
-              const cancelAttempt = (error: unknown) => abortWithReason(controller, error)
-              const onSelectionChange = () => cancelAttempt(new SelectedEndpointChangedError())
-              const stopWatchingConnection = connection.watchRetirement(onSelectionChange)
-              const stopWatchingAttempt = () => {
-                pending.delete(cancelAttempt)
-                selectionListeners.delete(onSelectionChange)
-                stopWatchingConnection()
-              }
-              pending.add(cancelAttempt)
-              if (!direct) selectionListeners.add(onSelectionChange)
-              cleanAttempt = () => {
-                stopWatchingAttempt()
-                controller.abort()
-              }
-
-              let dispatchedAt: number | undefined
-              const finishAttempt = (success: boolean) =>
-                finishReservation(success && dispatchedAt !== undefined
-                  ? performance.now() - dispatchedAt
-                  : undefined)
-              const feedback: AdaptiveResponse | undefined = loadbalance === 'adaptive' ? {} : undefined
-              let finishAdaptive: ReturnType<LoadBalancer['beginAdaptive']> | undefined
-              const dispatch: ClientRequestDispatch = {
-                beforeDispatch: () => {
-                  assertReference()
-                  this.assertRunning(inbound?.active === true)
-                  checkCallSignal(controller.signal)
-                  if (selectionRevision !== revision || !this.connections.isCurrent(connection))
-                    throw new SelectedEndpointChangedError()
-                },
-                onDispatch: () => {
-                  stopWatchingAttempt()
-                  attempts++
-                  dispatchedAt = performance.now()
-                  if (feedback) finishAdaptive = balance.beginAdaptive(endpoint.url, deadline - startedAt)
-                }
-              }
-              let finishPending = true
+              let releaseSlot: (() => void) | undefined
               try {
-                let finishStream: CallCompletion | undefined
-                let ended: Parameters<CallCompletion> | undefined
-                const onStreamComplete: CallCompletion | undefined =
-                  invocation.hold
-                    ? (...outcome) => {
-                        if (finishStream) finishStream(...outcome)
-                        else ended = outcome
-                      }
-                    : undefined
-                const requestHeaders = feedback ? new Headers(headers) : headers
-                if (feedback) requestHeaders.set(adaptiveLoadHeader, adaptiveLoadRequest)
-                checkCallSignal(controller.signal)
-                const response = await call({
-                  endpoint,
-                  connection,
-                  signal: controller.signal,
-                  timeoutMs: remaining,
-                  headers: requestHeaders,
-                  dispatch,
-                  onStreamComplete,
-                  feedback
-                })
-                checkCallSignal(controller.signal)
-                this.connections.succeeded(connection)
-                if (sticky) stickyEndpoints.set(method, endpoint.url)
-                if (onStreamComplete) {
-                  // Use time to headers for adaptive scoring, but keep the stream in flight until EOF.
-                  const headersAt = finishAdaptive ? performance.now() : undefined
-                  transferred = true
-                  finishPending = false
-                  // A failed attempt stays owned by the loop. Hand off only
-                  // the accepted response, after publishing its headers event.
-                  activateStreamCompletion = () => {
-                    finishStream = (status, error) => {
-                      finishAttempt(status === 0)
-                      finishAdaptive?.(status === 0, !signal?.aborted, feedback?.read?.(), headersAt)
-                      if (error) this.connections.failed(connection, error)
-                      cleanAttempt?.()
-                      this.connections.release(connection)
-                      complete(status)
+                const advertisedPath = endpoint.service.path || name
+                const path = overridePath ?? (java && !direct
+                  ? javaServicePath(name, advertisedPath, java.encoding)
+                  : advertisedPath)
+                if (scope === 'endpoint') {
+                  const key = JSON.stringify([endpoint.url, serviceKey(endpoint.service), path, wireMethod])
+                  const slot = this.endpointAdmission.reserve(key, readLimit, admission)
+                  if (typeof slot === 'function') releaseSlot = slot
+                  else {
+                    try {
+                      releaseSlot = await wait(slot.ready, signal, budget.remaining(), !direct)
+                    } catch (error) {
+                      slot.cancel()
+                      if (error === selectionChanged) return reselect('directory-changed')
+                      throw error
                     }
-                    if (ended) finishStream(...ended)
+                    if (revision !== selectionRevision) return reselect('directory-changed')
+                    assertReference()
+                    this.assertRunning()
                   }
-                } else {
-                  finishPending = false
-                  finishAttempt(true)
-                  finishAdaptive?.(true, true, feedback?.read?.())
                 }
-                return response
+                if (endpoint.url === unprocessedEndpoint)
+                  unprocessedEndpoint = undefined
+                const cacheKey = cache?.key(invocation.arguments ?? [], invocation.protobuf!.request(), headers, endpoint)
+                const cached = cacheKey && cache?.read(cacheKey)
+                if (cached) {
+                  if (signal) checkCallSignal(signal)
+                  if (budget.remaining() <= 0) throw new DubboError('deadline exceeded', Code.DeadlineExceeded)
+                  observe?.('cached', endpoint, choice, 'cache')
+                  this.emit({ type: 'cacheHit', service: name, method: wireMethod })
+                  return invocation.protobuf!.reply(cached, true) as T
+                }
+                tried.add(endpoint.url)
+                const connection = this.connections.prepare(endpoint, mode)
+                if (!connection) {
+                  waitingForPoolSlot = true
+                  return reselect('connection-capacity')
+                }
+                connection.active++
+                const finishReservation = statistics.begin(endpoint, wireMethod)
+                let dispatched = false
+                let transferred = false
+                let cleanAttempt: (() => void) | undefined
+                try {
+                  if (!http1) {
+                    const handshake = new AbortController()
+                    try {
+                      await this.connections.open(connection, (opening) =>
+                        wait(
+                          waitForConnection(opening, handshake.signal),
+                          signal,
+                          budget.remaining(),
+                          !direct
+                        )
+                      )
+                    } catch (error) {
+                      if (error === selectionChanged) {
+                        tried.delete(endpoint.url)
+                        return reselect('directory-changed')
+                      }
+                      if (multi) throw error
+                      const converted = DubboError.from(error)
+                      if (!this.connections.isCurrent(connection) && !signal?.aborted &&
+                          converted.code !== Code.DeadlineExceeded) {
+                        tried.delete(endpoint.url)
+                        return reselect('connection-replaced')
+                      }
+                      if (
+                        ((cluster === 'failfast' || cluster === 'failback') && !mayWait) ||
+                        signal?.aborted ||
+                        converted.code === Code.DeadlineExceeded
+                      )
+                        throw error
+                      lastFailure = error
+                      return reselect('connection-failed', error)
+                    } finally {
+                      handshake.abort()
+                    }
+                  }
+                  if (selectionRevision !== revision || !this.connections.isCurrent(connection)) {
+                    tried.delete(endpoint.url)
+                    return reselect('selection-stale')
+                  }
+                  const remaining = Math.ceil(budget.remaining())
+                  assertReference()
+                  this.assertRunning()
+                  if (remaining <= 0)
+                    throw new DubboError('deadline exceeded', Code.DeadlineExceeded)
+                  if (signal?.aborted)
+                    throw DubboError.from(getAbortSignalReason(signal), Code.Canceled)
+                  // Keep one timer across the transport attempts once the provider timeout is known.
+                  if (budget.deadline < inheritedDeadline)
+                    deadlineSignal ??= createDeadlineSignalAt(budget.deadline)
+                  const controller = createLinkedAbortController(signal, deadlineSignal?.signal)
+                  const cancelAttempt = (error: unknown) => abortWithReason(controller, error)
+                  const onSelectionChange = () => cancelAttempt(new SelectedEndpointChangedError())
+                  const stopWatchingConnection = connection.watchRetirement(onSelectionChange)
+                  const stopWatchingAttempt = () => {
+                    pending.delete(cancelAttempt)
+                    selectionListeners.delete(onSelectionChange)
+                    stopWatchingConnection()
+                  }
+                  pending.add(cancelAttempt)
+                  if (!direct) selectionListeners.add(onSelectionChange)
+                  cleanAttempt = () => {
+                    stopWatchingAttempt()
+                    controller.abort()
+                  }
+
+                  let dispatchedAt: number | undefined
+                  let attempt: ReturnType<typeof observeRpc>
+                  const finishAttempt = (success: boolean) =>
+                    finishReservation(success && dispatchedAt !== undefined
+                      ? performance.now() - dispatchedAt
+                      : undefined)
+                  const feedback: AdaptiveResponse | undefined = loadbalance === 'adaptive' ? {} : undefined
+                  let finishAdaptive: ReturnType<LoadBalancer['beginAdaptive']> | undefined
+                  const dispatch: ClientRequestDispatch = {
+                    beforeDispatch: () => {
+                      assertReference()
+                      this.assertRunning(inbound?.active === true)
+                      checkCallSignal(controller.signal)
+                      if (selectionRevision !== revision || !this.connections.isCurrent(connection))
+                        throw new SelectedEndpointChangedError()
+                    },
+                    onDispatch: () => {
+                      stopWatchingAttempt()
+                      observe?.('dispatch', endpoint, choice, reason)
+                      dispatched = true
+                      attempts++
+                      dispatchedAt = performance.now()
+                      if (!warned.has(wireMethod) &&
+                          (endpoint.service.params[wireMethod + '.deprecated'] ?? endpoint.service.params.deprecated) === 'true') {
+                        warned.add(wireMethod)
+                        this.emit({ type: 'deprecated', service: name, method: wireMethod })
+                      }
+                      attempt = logical?.run(() => observeRpc(observers, {
+                        scope: 'attempt', service: name, method: wireMethod, attempt: attempts
+                      }))
+                      if (feedback) finishAdaptive = balance.beginAdaptive(endpoint.url, budget.deadline - startedAt)
+                    }
+                  }
+                  let finishPending = true
+                  try {
+                    let finishStream: CallCompletion | undefined
+                    let ended: Parameters<CallCompletion> | undefined
+                    const onStreamComplete: CallCompletion | undefined =
+                      invocation.hold
+                        ? (...outcome) => {
+                            if (finishStream) finishStream(...outcome)
+                            else ended = outcome
+                          }
+                        : undefined
+                    // Never mutate logical-call headers. A retry can target a different provider.
+                    const token = endpoint.service.params?.token
+                    const requestHeaders = sign || feedback || token || logical ? new Headers(headers) : headers
+                    logical?.inject(requestHeaders)
+                    if (token && !requestHeaders.has('token')) {
+                      validateToken(token)
+                      requestHeaders.set('token', token)
+                    }
+                    if (feedback) requestHeaders.set(adaptiveLoadHeader, adaptiveLoadRequest)
+                    if (sign) await runAuth(sign, {
+                      side: 'consumer', service: name, method: wireMethod, group: endpoint.service.group,
+                      version: endpoint.service.version, origin: endpoint.url, headers: requestHeaders, signal: controller.signal
+                    })
+                    checkCallSignal(controller.signal)
+                    const response = await call({
+                      endpoint,
+                      path,
+                      connection,
+                      signal: controller.signal,
+                      timeoutMs: sign ? Math.max(1, Math.ceil(budget.remaining())) : remaining,
+                      headers: requestHeaders,
+                      dispatch,
+                      onStreamComplete,
+                      feedback
+                    })
+                    checkCallSignal(controller.signal)
+                    this.connections.succeeded(connection)
+                    if (sticky && generation === directoryGeneration) stickyEndpoints.set(method, endpoint.url)
+                    if (onStreamComplete) {
+                      // Use time to headers for adaptive scoring, but keep the stream in flight until EOF.
+                      const headersAt = finishAdaptive ? performance.now() : undefined
+                      transferred = true
+                      releaseEndpoint = releaseSlot
+                      releaseSlot = undefined
+                      finishPending = false
+                      // A failed attempt stays owned by the loop. Hand off only
+                      // the accepted response, after publishing its headers event.
+                      activateStreamCompletion = () => {
+                        finishStream = (status, error) => {
+                          attempt?.end(status)
+                          finishAttempt(status === 0)
+                          finishAdaptive?.(status === 0, !signal?.aborted, feedback?.read?.(), headersAt)
+                          if (error) this.connections.failed(connection, error)
+                          cleanAttempt?.()
+                          this.connections.release(connection)
+                          complete(status)
+                        }
+                        if (ended) finishStream(...ended)
+                      }
+                    } else {
+                      finishPending = false
+                      attempt?.end(0)
+                      finishAttempt(true)
+                      finishAdaptive?.(true, true, feedback?.read?.())
+                      if (cache && cacheKey && !releaseError && generation === directoryGeneration) {
+                        try {
+                          cache.write(cacheKey, invocation.protobuf!.encode(response))
+                        } catch (error) {
+                          this.report(error)
+                        }
+                      }
+                    }
+                    observe?.('response', endpoint, choice, reason)
+                    return response
+                  } catch (error) {
+                    attempt?.end(DubboError.from(error, Code.Unavailable).code)
+                    if (error instanceof SelectedEndpointChangedError) {
+                      tried.delete(endpoint.url)
+                      return reselect('selection-stale')
+                    }
+                    if (error instanceof Http2StreamLimitError) {
+                      // No stream was created, so even a non-idempotent call can try another endpoint.
+                      lastFailure = error
+                      return reselect('stream-capacity', error)
+                    }
+                    if (multi && signal?.aborted) throw error
+                    const transportFailure = this.connections.failed(
+                      connection,
+                      error
+                    )
+                    if (multi) throw error
+                    const unprocessed = error instanceof Http2RequestUnprocessedError
+                    if (
+                      cluster === 'failover' && unprocessed && invocation.unary && !transparentRetry &&
+                      !signal?.aborted
+                    ) {
+                      transparentRetry = true
+                      unprocessedEndpoint = endpoint.url
+                      failedAttempts.add(endpoint.url)
+                      lastFailure = error
+                      return reselect('request-unprocessed', error)
+                    }
+                    if (
+                      !dispatched &&
+                      ((cluster !== 'failfast' && cluster !== 'failback') || mayWait) &&
+                      !signal?.aborted &&
+                      (http1 ? isConnectionSetupFailure(error) : transportFailure)
+                    ) {
+                      lastFailure = error
+                      return reselect('connection-failed', error)
+                    }
+                    if (
+                      cluster !== 'failover' ||
+                      error instanceof Http2ResponseStartedError ||
+                      (!transportFailure && !unprocessed) ||
+                      !invocation.unary ||
+                      !idempotent ||
+                      attempts - Number(transparentRetry) > budget.retries ||
+                      signal?.aborted
+                    )
+                      throw error
+                    failedAttempts.add(endpoint.url)
+                    tried.clear()
+                    lastFailure = error
+                    if (dispatched && !unprocessed && retryBackoff > 0)
+                      retryDelay = Math.min(Math.round(retryBackoff * (0.8 + Math.random() * 0.4)), 2_147_483_647)
+                    return reselect('transport-retry', error)
+                  } finally {
+                    if (finishPending) {
+                      finishAttempt(false)
+                      finishAdaptive?.(false, dispatched && !signal?.aborted)
+                    }
+                  }
+                } finally {
+                  if (!transferred) {
+                    cleanAttempt?.()
+                    finishReservation()
+                    this.connections.release(connection, dispatched)
+                  }
+                }
               } catch (error) {
-                if (error instanceof SelectedEndpointChangedError) {
-                  tried.delete(endpoint.url)
-                  continue
-                }
-                if (error instanceof Http2StreamLimitError) {
-                  // No stream was created, so even a non-idempotent call can try another endpoint.
-                  lastFailure = error
-                  continue
-                }
-                const transportFailure = this.connections.failed(
-                  connection,
-                  error
-                )
-                const unprocessed = error instanceof Http2RequestUnprocessedError
-                if (
-                  cluster === 'failover' && unprocessed && invocation.unary && !transparentRetry &&
-                  !signal?.aborted
-                ) {
-                  transparentRetry = true
-                  unprocessedEndpoint = endpoint.url
-                  failedAttempts.add(endpoint.url)
-                  lastFailure = error
-                  continue
-                }
-                if (
-                  attempts === previousAttempts &&
-                  (cluster !== 'failfast' || mayWait) &&
-                  !signal?.aborted &&
-                  (http1 ? isConnectionSetupFailure(error) : transportFailure)
-                ) {
-                  lastFailure = error
-                  continue
-                }
-                if (
-                  cluster !== 'failover' ||
-                  error instanceof Http2ResponseStartedError ||
-                  (!transportFailure && !unprocessed) ||
-                  !invocation.unary ||
-                  !idempotent ||
-                  attempts - Number(transparentRetry) > retries ||
-                  signal?.aborted
-                )
-                  throw error
-                failedAttempts.add(endpoint.url)
-                tried.clear()
-                lastFailure = error
-                if (attempts > previousAttempts && !unprocessed && retryBackoff > 0)
-                  retryDelay = Math.min(Math.round(retryBackoff * (0.8 + Math.random() * 0.4)), 2_147_483_647)
+                observe?.('failed', endpoint, choice, reason, DubboError.from(error).code)
+                throw error
               } finally {
-                if (finishPending) {
-                  finishAttempt(false)
-                  finishAdaptive?.(false, attempts > previousAttempts && !signal?.aborted)
-                }
-              }
-            } finally {
-              if (!transferred) {
-                cleanAttempt?.()
-                finishReservation()
-                this.connections.release(connection, attempts > previousAttempts)
+                releaseSlot?.()
               }
             }
+            if (multi) {
+              const targets = mergedTargets ?? distinctTargets(endpoint, eligible, forks, (remaining, attempt) => {
+                const warm = preferReady && remaining.filter(t => this.connections.hasReadyConnection(t, mode))
+                return pick(warm && warm.length ? warm : remaining, attempt)
+              })
+              const checkActive = () => {
+                assertReference()
+                this.assertRunning()
+                if (signal) checkCallSignal(signal)
+                if (budget.remaining() <= 0) throw new DubboError('deadline exceeded', Code.DeadlineExceeded)
+                if (revision !== selectionRevision || generation !== directoryGeneration)
+                  throw new DubboError('directory changed during cluster call', Code.Aborted)
+              }
+              const sendOnce = async (target: ServiceEndpoint, legSignal?: AbortSignal) => {
+                if (legSignal) checkCallSignal(legSignal)
+                const result = await send(target, legSignal)
+                if (result === retrySelection)
+                  throw new DubboError('selected endpoint is no longer available', Code.Unavailable)
+                return result
+              }
+              if (cluster === 'broadcast')
+                return await broadcast(targets, failPercent, signal, sendOnce, checkActive)
+              checkActive()
+              if (cluster === 'mergeable') {
+                const replies = await mergeGroups(targets, signal, sendOnce, mergeErrors)
+                if (!merger || replies.length === 1) return replies[0]
+                const values = invocation.protobuf ? replies.map(r => (r as { message: unknown }).message) : replies
+                const value = mergeValues(merger, values)
+                return (invocation.protobuf ? invocation.protobuf.reply(value, false) : value) as T
+              }
+              return await forking(targets, signal, sendOnce)
+            }
+            const resultFromTarget = await send(endpoint, signal)
+            if (resultFromTarget !== retrySelection) return resultFromTarget
           }
           if (signal?.aborted)
             throw DubboError.from(getAbortSignalReason(signal), Code.Canceled)
-          if (performance.now() >= deadline)
+          if (budget.remaining() <= 0)
             throw new DubboError('deadline exceeded', Code.DeadlineExceeded)
           throw (
             lastFailure ??
             new DubboError(`no ready endpoint for ${name}`, Code.Unavailable)
           )
         } catch (error) {
-          code = DubboError.from(error).code
+          const cause = DubboError.from(error)
+          code = cause.code
+          if (defer && code === Code.Unavailable && !signal?.aborted && !releaseError && this.state === 'running') {
+            try { const accepted = defer(cause); code = 0; return accepted }
+            catch (failure) { code = DubboError.from(failure).code; throw failure }
+          }
+          if (fallback && code === Code.Unavailable && !signal?.aborted && !releaseError && this.state === 'running') {
+            try {
+              const value = fallback(cause, invocation.arguments ?? [])
+              if (value instanceof Promise) {
+                void value.catch(() => undefined)
+                throw new DubboError('fallback must be synchronous', Code.InvalidArgument)
+              }
+              const response = invocation.protobuf ? invocation.protobuf.reply(value, false) : value
+              this.emit({ type: 'fallback', service: name, method: invocation.wireMethod ?? method, code })
+              code = 0
+              return response as T
+            } catch (failure) {
+              code = DubboError.from(failure).code
+              throw failure
+            }
+          }
           throw error
         } finally {
           if (activateStreamCompletion) {
@@ -1976,6 +2740,15 @@ export class DubboApplication {
       if (!value) throw new Error(`unknown Dubbo registry ${id}`)
       return value
     })
+  }
+
+  private registryRequired(id: string): boolean {
+    const config = this.options.registry?.[id]
+    const report = this.options.metadataReport
+    if (report?.check !== undefined && config?.register === false && config.subscribe === false &&
+        (report.registry === id || (!report.registry && config.useAsMetadataCenter)))
+      return report.check
+    return config?.check !== false
   }
 
   private async initialize(): Promise<void> {
@@ -2029,7 +2802,17 @@ export class DubboApplication {
         throw new Error(`registry ${id} requires a metadata report registry`)
       }
       if (registryConfig.subscribe !== false)
-        this.sources.set(id, { registry, metadata: center ?? registry })
+        this.sources.set(id, { id, registry, metadata: center ?? registry })
+    }
+    const cache = this.options.discovery?.cache
+    if (cache) {
+      await Promise.all([...this.sources].map(async ([id, source]) => {
+        source.cache = new DiscoveryCache(cache, [
+          this.app, id, this.options.registry?.[id], metadataId,
+          metadataId && this.options.registry?.[metadataId], this.options.discovery?.requireTls
+        ], this.report)
+        await source.cache.restore()
+      }))
     }
     const configId = registryConfigs.find(
       ([, config]) => config.useAsConfigCenter
@@ -2038,26 +2821,50 @@ export class DubboApplication {
       this.options.configCenter ??
       (configId ? { registry: configId } : undefined)
     if (config) {
-      const registry = this.select(this.registries, [config.registry])[0]
-      if (config.check !== false) await this.startRegistry(registry)
+      const registry = config.registry === undefined ? undefined : this.select(this.registries, [config.registry])[0]
+      if (registry && config.check !== false) await this.startRegistry(registry)
       await this.properties.start(registry, config, this.app, this.report)
-      if (config.routes)
+      if (registry && config.providerConfigurators)
+        this.providerRules = new ConfiguratorRules(
+          registry, config.group ?? 'dubbo', this.report, undefined, 'provider'
+        )
+      if (registry && config.configurators)
+        this.configurators = new ConfiguratorRules(
+          registry, config.group ?? 'dubbo', this.report,
+          (service, sources, disabled, eligible) =>
+            this.emit({ type: 'configurator', service, sources, disabled, eligible })
+        )
+      if (registry && (config.routes || config.affinity))
         this.routeRules = new RouteRules(
-          registry,
-          config.group ?? 'dubbo',
-          this.report
+          registry, config.group ?? 'dubbo', this.report, {
+            routes: config.routes === true,
+            affinity: config.affinity,
+            onAffinity: (service, method, key, ratio, candidates, matched, fallback) =>
+              this.emit({ type: 'affinity', service, method, key, ratio, candidates, matched, fallback })
+          }
         )
     }
     if (this.closing) return
     const checks = [...this.checks]
     this.checks.clear()
-    await Promise.all(checks.map((check) => check()))
+    const exportFirst = this.options.module?.exportBeforeCheck ?? javaReferenceStartup(this.options)
+    const checkReferences = () => Promise.all(checks.map(check => check()))
+    if (!exportFirst) await checkReferences()
+    if (this.closing) return
+    await this.exportServices(registryConfigs, center)
+    if (exportFirst && !this.closing) await checkReferences()
+  }
+
+  private async exportServices(
+    registryConfigs: [string, RegistryConfig][],
+    center?: Registry
+  ): Promise<void> {
     const enabled = this.published
       .filter(
         (entry) =>
           entry.config.export ??
           this.properties.boolean(
-            interfacePropertyPrefixes('service', entry.identity.name),
+            interfacePropertyPrefixes('service', entry.identity.name, entry.config.provider),
             'export'
           ) ??
           true
@@ -2066,11 +2873,22 @@ export class DubboApplication {
     if (this.closing || !enabled.length) return
     const waves = new Map<number, Published[]>()
     const serviceKeys = new Set<string>()
+    const routeKeys = new Set<string>()
     for (const entry of enabled) {
-      const key = serviceKey(entry.identity)
+      const key = JSON.stringify([serviceKey(entry.identity), entry.config.protocol])
       if (serviceKeys.has(key))
         throw new Error(`duplicate Triple service ${key}`)
       serviceKeys.add(key)
+      for (const path of entry.paths) {
+        const routeKey = JSON.stringify([
+          entry.config.protocol, path, entry.identity.group ?? '', entry.identity.version ?? ''
+        ])
+        if (path === metadataService.typeName || entry.identity.name === metadataService.typeName)
+          throw new DubboError('reserved Triple metadata service', Code.InvalidArgument)
+        if (routeKeys.has(routeKey))
+          throw new DubboError(`duplicate Triple path ${path}`, Code.InvalidArgument)
+        routeKeys.add(routeKey)
+      }
       const waitMs = entry.config.delayMs === -1 ? 0 : entry.config.delayMs ?? 0
       if (waitMs !== 0) assertPositive(waitMs, 'delayMs')
       const list = waves.get(waitMs) ?? []
@@ -2102,6 +2920,11 @@ export class DubboApplication {
         publications,
         entry.config.registryIds
       )) {
+        if ([...registration.services].some(other => serviceKey(other.identity) === serviceKey(entry.identity)))
+          throw new DubboError(
+            `duplicate Triple service ${serviceKey(entry.identity)} in registry ${registration.id}`,
+            Code.InvalidArgument
+          )
         registration.services.add(entry)
       }
     }
@@ -2109,21 +2932,24 @@ export class DubboApplication {
     for (const publication of publications.values()) {
       // Aliases can share changes only if their complete export plans match.
       const key = JSON.stringify(
-        [...publication.services].map(({ identity }) => serviceKey(identity)).sort(compareJavaStrings)
+        [...publication.services].map(({ identity, config }) =>
+          JSON.stringify([serviceKey(identity), config.protocol])).sort(compareJavaStrings)
       )
       const publisher = publishers.get(key) ?? publication.publisher
       publishers.set(key, publisher)
       publication.publisher = publisher
     }
+    // A listener with only direct routes must not become the published metadata endpoint.
+    const registeredProtocols = new Set([...publications.values()].flatMap(publication =>
+      [...publication.services].map(entry => entry.config.protocol)))
+    const advertised = [...this.addresses].filter(([id]) => registeredProtocols.has(id))
     const primary =
-      this.addresses.get(this.defaultProtocol()) ??
-      Object.keys(this.protocols)
-        .map((id) => this.addresses.get(id))
-        .find((address) => address)
+      (registeredProtocols.has(this.defaultProtocol()) ? this.addresses.get(this.defaultProtocol()) : undefined) ??
+      advertised[0]?.[1] ?? this.addresses.values().next().value
     if (!primary) throw new Error('failed to start a Triple listener')
     if (
-      [...this.addresses.values()].some(
-        (address) => address.advertisedHost !== primary.advertisedHost
+      advertised.some(
+        ([, address]) => address.advertisedHost !== primary.advertisedHost
       )
     ) {
       throw new Error(
@@ -2131,7 +2957,7 @@ export class DubboApplication {
       )
     }
     const mode = this.options.application.metadataType ?? 'local'
-    const endpoints = [...this.addresses.values()].map((address) => ({
+    const endpoints = advertised.map(([, address]) => ({
       protocol: 'tri',
       port: address.advertisedPort
     }))
@@ -2158,62 +2984,402 @@ export class DubboApplication {
     }
     // Validate and snapshot every service before making the first revision visible.
     const descriptors = new Map(enabled.map((entry) => [entry, this.exportedService(entry)]))
+    const manual = this.options.application.manualRegister ??
+      this.properties.boolean(['dubbo.application'], 'manual-register') ?? false
+    const held = new Set(enabled.filter(entry =>
+      manual && entry.config.delayMs === -1 && entry.config.register !== false))
+    const withdrawn = new Set<Published>()
+    this.serviceStatus = () => enabled.map(entry => {
+      const targets = [...publications.values()].filter(p => p.services.has(entry))
+      const registered = targets.filter(p => p.registeredServices?.has(entry))
+      return {
+        service: entry.identity.name,
+        group: entry.identity.group,
+        version: entry.identity.version,
+        protocol: entry.config.protocol,
+        path: entry.paths[0],
+        listening: this.addresses.has(entry.config.protocol),
+        exported: this.exported.has(entry),
+        phase: entry.activity.phase,
+        activeCalls: entry.activity.active,
+        registration: !targets.length ? 'private' : withdrawn.has(entry) ? 'withdrawn' : held.has(entry) ? 'manual' :
+          registered.length === targets.length ? 'registered' :
+          registered.length ? 'partial' : 'pending',
+        registeredRegistryIds: registered.map(p => p.id),
+        pendingRegistryIds: targets.filter(p => p.desired?.services.has(entry) &&
+          p.desired.metadata.revision !== p.registeredRevision).map(p => p.id),
+        providerOverrides: { ...entry.overrides }
+      }
+    })
     const { signal } = this.startupSignal
     let generation = 0
-    const exportWave = async (entries: readonly Published[], background: boolean) => {
-      if (signal.aborted || !entries.length) return
+    const report = this.options.metadataReport
+    const syncRegistries = async (
+      background: boolean, requested?: ReadonlySet<Published>, reconcile = false, explicit = false
+    ) => {
+      if (signal.aborted) return
       generation++
-      for (const entry of entries) this.exported.set(entry, descriptors.get(entry)!)
-      for (const protocol of new Set(entries.map((entry) => entry.config.protocol)))
-        this.refreshRoutes.get(protocol)?.()
-      this.metadata = this.cacheMetadata([...this.exported.values()])
       await all([...publications.values()].map((publication) => {
-        const services = [...this.exported].filter(([entry]) => publication.services.has(entry))
-        if (!services.length) return Promise.resolve()
+        if (reconcile && (publication.publishing || publication.scheduled)) return Promise.resolve()
+        if (requested && ![...requested].some(entry => publication.services.has(entry)))
+          return Promise.resolve()
+        const services = [...this.exported].filter(([entry]) =>
+          publication.services.has(entry) && !held.has(entry) && !withdrawn.has(entry))
+        if (!services.length && !publication.registration && !publication.publishing && !publication.scheduled) {
+          publication.desired = undefined
+          return Promise.resolve()
+        }
         const metadata = this.cacheMetadata(services.map(([, service]) => service))
         publication.desired = {
           metadata,
+          services: new Set(services.map(([entry]) => entry)),
           names: [...new Set(services.map(([, service]) => service.name))],
           revision: { publisher: publication.publisher, generation }
         }
-        if (publication.syncing || metadata.revision === publication.registeredRevision)
+        if (!reconcile && !publication.publishing && metadata.revision === publication.registeredRevision)
           return Promise.resolve()
-        publication.syncing = true
-        return this.runRegistry(publication.id, 'publish', async () => {
-          const { registry } = publication
-          await this.startRegistry(registry)
-          if (center) await this.startRegistry(center)
-          const metadataCenter = center ?? registry
-          while (!signal.aborted) {
-            const target = publication.desired
-            if (!target || target.metadata.revision === publication.registeredRevision) break
-            const { metadata, names, revision } = target
-            if (mode === 'remote')
-              await metadataCenter.putMetadata(this.app, metadata.revision, JSON.stringify(metadata))
-            await all(names.map((name) => metadataCenter.addApplication(name, this.app)))
-            if (signal.aborted) break
-            const updated = {
-              ...instance,
-              metadata: { ...registryMetadata, [metadataRevisionKey]: metadata.revision }
-            }
-            if (publication.registration) {
-              await publication.registration.update(updated, revision)
-            } else {
-              const registration = await registry.register(updated, revision)
-              if (signal.aborted) await registration()
-              else {
-                publication.registration = registration
-                this.registrations.push(registration)
+        const deferred = !explicit && (background || report?.check === false || !this.registryRequired(publication.id))
+        // A delayed export schedules recovery without blocking later waves. A
+        // manual registration on a required center must join the actual write.
+        if (deferred && publication.scheduled) return Promise.resolve()
+        if (deferred) publication.scheduled = true
+        const publish = async () => {
+          try {
+            const { registry } = publication
+            await this.startRegistry(registry)
+            const metadataCenter = center ?? registry
+            let refresh = reconcile
+            while (!signal.aborted) {
+              const target = publication.desired
+              if (!target || (!refresh && target.metadata.revision === publication.registeredRevision)) break
+              if (!target.services.size) {
+                const previous = publication.registration
+                if (!previous) break
+                this.registrations.delete(previous)
+                publication.registration = undefined
+                publication.registeredRevision = undefined
+                publication.registeredServices = undefined
+                await previous()
+                continue
               }
+              const { metadata, names, revision } = target
+              await reportMetadata(
+                metadataCenter, () => this.startRegistry(metadataCenter),
+                metadata, names, mode === 'remote', report, signal,
+                () => target === publication.desired,
+                status => { this.registryOperations.get(publication.id)!.report = status }
+              )
+              refresh = false
+              if (signal.aborted) break
+              if (target !== publication.desired) continue
+              if (metadata.revision === publication.registeredRevision) break
+              const updated = {
+                ...instance,
+                metadata: { ...registryMetadata, [metadataRevisionKey]: metadata.revision }
+              }
+              publication.updatingRevision = metadata.revision
+              if (publication.registration) {
+                try {
+                  await publication.registration.update(updated, revision)
+                } catch (error) {
+                  // A failed acknowledgement does not establish what the registry retained.
+                  publication.registeredRevision = undefined
+                  throw error
+                }
+              } else {
+                const registration = await registry.register(updated, revision)
+                if (signal.aborted) await registration()
+                else {
+                  publication.registration = registration
+                  this.registrations.add(registration)
+                }
+              }
+              publication.registeredRevision = metadata.revision
+              publication.updatingRevision = undefined
+              publication.registeredServices = target.services
             }
-            publication.registeredRevision = metadata.revision
+            publication.scheduled = false
+          } catch (error) {
+            if (error instanceof ReportRetriesExhausted) publication.scheduled = false
+            throw error
+          } finally {
+            publication.publishing = undefined
+            if (this.providerRules) pruneRevisions()
           }
-          publication.syncing = false
-        }, background)
+        }
+        return this.runRegistry(publication.id, 'publish', () =>
+          publication.publishing ??= publish(), deferred, explicit)
       }))
+    }
+    const refreshMetadata = () => {
+      // The revision-less request cannot select a registry. Omit ambiguous ports.
+      const defaults = new Map<string, ExportedService | undefined>()
+      for (const [entry, descriptor] of this.exported) {
+        if (withdrawn.has(entry) || held.has(entry) || entry.config.register === false) continue
+        const key = serviceKey(entry.identity)
+        defaults.set(key, defaults.has(key) ? undefined : descriptor)
+      }
+      this.metadata = this.cacheMetadata([...defaults.values()].filter(
+        (value): value is ExportedService => !!value
+      ))
+    }
+    const pruneRevisions = () => {
+      const keep = new Set([this.metadata?.revision])
+      for (const publication of publications.values()) {
+        keep.add(publication.registeredRevision)
+        keep.add(publication.updatingRevision)
+        keep.add(publication.desired?.metadata.revision)
+      }
+      for (const key of this.metadataRevisions.keys())
+        if (!keep.has(key)) this.metadataRevisions.delete(key)
+    }
+    const changed = new Set<Published>()
+    const flush = () => {
+      if (signal.aborted) return
+      const requested = new Set(changed)
+      changed.clear()
+      for (const protocol of new Set([...requested].map(entry => entry.config.protocol)))
+        this.refreshRoutes.get(protocol)?.()
+      refreshMetadata()
+      this.trackRegistryTask(syncRegistries(true, requested).then(pruneRevisions).catch(this.report))
+    }
+    const ruleContext = (entry: Published, base: ExportedService) => ({
+      ...entry.identity, application: this.app, host: this.addresses.get(entry.config.protocol)!.advertisedHost,
+      parameters: base.params
+    })
+    const bind = (entry: Published, base: ExportedService) => entry.config.register !== false ?
+      this.providerRules?.bind(ruleContext(entry, base)) : undefined
+    const policies = new Map<Published, { base: ExportedService; binding?: ConfiguratorBinding; stop?: () => void }>()
+    const install = (entry: Published, base: ExportedService, binding?: ConfiguratorBinding) => {
+      policies.get(entry)?.stop?.()
+      const apply = (notify: boolean) => {
+        const url = endpointUrl(this.addresses.get(entry.config.protocol)!.advertisedHost, base.port,
+          this.addresses.get(entry.config.protocol)!.advertisedSecure)
+        const next = binding?.current()?.providerParameters(url, entry.methodNames) ?? {}
+        const keys = Object.keys(next)
+        if (notify && keys.length === Object.keys(entry.overrides ?? {}).length &&
+          keys.every(k => entry.overrides?.[k] === next[k])) return
+        entry.overrides = next
+        const descriptor = keys.length ? { ...base, params: { ...base.params, ...next } } : base
+        descriptors.set(entry, descriptor)
+        if (!this.exported.has(entry)) return
+        this.exported.set(entry, descriptor)
+        if (notify) {
+          if (!changed.size) queueMicrotask(flush)
+          changed.add(entry)
+        }
+      }
+      apply(false)
+      policies.set(entry, { base, binding, stop: binding?.watch(() => apply(true)) })
+      if (binding) this.providerBindings.add(binding)
+    }
+    const retire = (binding?: ConfiguratorBinding) => {
+      if (binding) { binding.close(); this.providerBindings.delete(binding) }
+    }
+    if (this.providerRules) {
+      await this.providerRules.preload(enabled.filter(e => e.config.register !== false)
+        .map(e => ruleContext(e, descriptors.get(e)!)), this.options.configCenter?.check !== false)
+      if (signal.aborted) return
+    }
+    for (const entry of enabled) {
+      const base = descriptors.get(entry)!
+      install(entry, base, bind(entry, base))
+    }
+    if (held.size) {
+      const requested = new Set(held)
+      this.registerPending = () => {
+        held.clear()
+        refreshMetadata()
+        return syncRegistries(false, requested)
+      }
+    }
+    // Serialize identity and path reservations across services on a shared listener.
+    const replacements = new ServiceActivity()
+    const refreshers = new Map<Published, () => void>()
+    const sameRoute = (entry: Published) => {
+      const { identity, paths } = entry.readRoute()
+      return serviceKey(identity) === serviceKey(entry.identity) && paths.length === entry.paths.length &&
+        paths.every((path, index) => path === entry.paths[index])
+    }
+    for (const entry of enabled) {
+      const lifecycle = entry.activity
+      const requested = new Set([entry])
+      const route = (enabled: boolean) => {
+        if (enabled === this.exported.has(entry)) return
+        if (enabled) this.exported.set(entry, descriptors.get(entry)!)
+        else this.exported.delete(entry)
+        this.refreshRoutes.get(entry.config.protocol)?.()
+      }
+      const sync = async () => {
+        refreshMetadata()
+        await syncRegistries(false, requested, false, true)
+        if (signal.aborted) throw new DubboError('application closed during service change', Code.Canceled)
+        pruneRevisions()
+      }
+      const change = (action: keyof ServiceHandle, timeoutMs = this.shutdownTimeoutMs) => {
+        const task = lifecycle.serialize(async () => {
+          const activity = entry.activity
+          this.assertRunning(false)
+          assertPositive(timeoutMs, 'drain timeout')
+          const previous = activity.phase
+          const wasHeld = held.has(entry)
+          const wasWithdrawn = withdrawn.has(entry)
+          const wasExported = this.exported.has(entry)
+          const stopping = action === 'drain' || action === 'unexport'
+          if (stopping && previous === 'unexported') return
+          if (action === 'register' && (previous !== 'serving' || entry.config.register === false))
+            throw new DubboError('service cannot be registered in its current state', Code.FailedPrecondition)
+          try {
+            held.delete(entry)
+            if (stopping || action === 'unregister') withdrawn.add(entry)
+            else withdrawn.delete(entry)
+            if (stopping) activity.phase = 'draining'
+            if (action === 'restore') {
+              route(true)
+              activity.phase = 'serving'
+            }
+            await sync()
+            if (stopping) {
+              await activity.wait(timeoutMs, signal)
+              if (action === 'unexport' || !wasExported) {
+                route(false)
+                activity.phase = 'unexported'
+              } else activity.phase = 'drained'
+            }
+          } catch (error) {
+            if (!signal.aborted) {
+              if (wasHeld) held.add(entry)
+              if (wasWithdrawn) withdrawn.add(entry)
+              else withdrawn.delete(entry)
+              activity.phase = previous
+              route(wasExported)
+              // Restore any centers that already acknowledged the failed transition.
+              await sync().catch(this.report)
+            }
+            throw error
+          }
+        })
+        this.trackRegistryTask(task)
+        return task
+      }
+      const reexport = (patch: ReexportConfig, timeoutMs = this.shutdownTimeoutMs, fromProperties = false) => {
+        const task = lifecycle.serialize(() => replacements.serialize(async () => {
+          this.assertRunning(false)
+          if (fromProperties && sameRoute(entry)) return
+          validateReexport(patch)
+          assertPositive(timeoutMs, 'drain timeout')
+          const previous = { ...entry }
+          const phase = previous.activity.phase
+          if (phase === 'pending') throw new DubboError('service export is pending', Code.FailedPrecondition)
+          const next = entry.replacement(patch)
+          // Membership belongs to the original registration and cannot move in a route update.
+          next.config.registryIds = entry.config.registryIds
+          next.config.register = entry.config.register
+          const base = this.exportedService(next)
+          for (const peer of enabled) {
+            if (peer === entry) continue
+            const same = serviceKey(peer.identity) === serviceKey(next.identity)
+            const sameListener = peer.config.protocol === next.config.protocol
+            const collision = sameListener && (same || (peer.identity.group ?? '') === (next.identity.group ?? '') &&
+              (peer.identity.version ?? '') === (next.identity.version ?? '') && peer.paths.some(p => next.paths.includes(p)))
+            if (collision || same && [...publications.values()].some(p => p.services.has(entry) && p.services.has(peer)))
+              throw new DubboError('re-export conflicts with an existing service', Code.AlreadyExists)
+          }
+          if (next.paths.includes(metadataService.typeName))
+            throw new DubboError('reserved Triple metadata route', Code.InvalidArgument)
+          if (this.providerRules && next.config.register !== false)
+            await this.providerRules.preload([ruleContext(next, base)], this.options.configCenter?.check !== false)
+          this.assertRunning(false)
+          const binding = bind(next, base)
+          const old = policies.get(entry)!
+          const wasWithdrawn = withdrawn.has(entry)
+          const wasExported = this.exported.has(entry)
+          const restoreVisibility = () => { if (wasWithdrawn) withdrawn.add(entry); else withdrawn.delete(entry) }
+          try {
+            previous.activity.phase = 'draining'
+            withdrawn.add(entry)
+            await sync()
+            await previous.activity.wait(timeoutMs, signal)
+            this.assertRunning(false)
+            route(false)
+            Object.assign(entry, next)
+            entry.activity.phase = 'draining'
+            install(entry, base, binding)
+            route(wasExported)
+            restoreVisibility()
+            await sync()
+            entry.activity.phase = phase
+            retire(old.binding)
+          } catch (error) {
+            if (!signal.aborted) {
+              route(false)
+              Object.assign(entry, previous)
+              restoreVisibility()
+              install(entry, old.base, old.binding)
+              route(wasExported)
+              previous.activity.phase = phase
+              await sync().catch(this.report)
+            }
+            retire(binding)
+            throw error
+          }
+        }))
+        this.trackRegistryTask(task)
+        return task
+      }
+      if (entry.config.refreshExport) {
+        let busy = false, dirty = false
+        const refresh = () => {
+          if (signal.aborted || this.state !== 'running' || entry.activity.phase === 'pending') return
+          if (busy) { dirty = true; return }
+          try { if (sameRoute(entry)) return }
+          catch (error) { this.report(error); return }
+          busy = true
+          void reexport({}, this.shutdownTimeoutMs, true).catch(error => {
+            if (!signal.aborted) this.report(error)
+          }).finally(() => {
+            busy = false
+            if (dirty) { dirty = false; refresh() }
+          })
+        }
+        refreshers.set(entry, refresh)
+        this.properties.watch(refresh)
+        // Properties may change after prepare() while initial registration is still running.
+        void this.starting?.then(refresh, () => undefined)
+      }
+      this.serviceHandles.set(entry, {
+        reexport,
+        register: () => change('register'),
+        unregister: () => change('unregister'),
+        drain: timeout => change('drain', timeout),
+        unexport: timeout => change('unexport', timeout),
+        restore: () => change('restore')
+      })
+    }
+    const exportWave = async (entries: readonly Published[], background: boolean) => {
+      if (signal.aborted || !entries.length) return
+      for (const entry of entries) {
+        if (entry.activity.phase !== 'pending') continue
+        this.exported.set(entry, descriptors.get(entry)!)
+        entry.activity.phase = 'serving'
+      }
+      for (const protocol of new Set(entries.map((entry) => entry.config.protocol)))
+        this.refreshRoutes.get(protocol)?.()
+      refreshMetadata()
+      await syncRegistries(background)
+      for (const entry of entries) refreshers.get(entry)?.()
     }
     const exportStarted = performance.now()
     await exportWave(waves.get(0) ?? [], false)
+    const interval = report?.cycleReportMs
+    if (interval && publications.size) {
+      this.trackRegistryTask((async () => {
+        while (!signal.aborted) {
+          await delay(interval, undefined, { signal, ref: false })
+          await syncRegistries(true, undefined, true)
+        }
+      })().catch((error: unknown) => { if (!signal.aborted) this.report(error) }))
+    }
     const delayed = [...waves].filter(([ms]) => ms > 0).sort(([a], [b]) => a - b)
     if (!delayed.length) return
     this.trackRegistryTask((async () => {
@@ -2254,7 +3420,8 @@ export class DubboApplication {
     id: string,
     operation: 'connect' | 'publish',
     run: () => Promise<void>,
-    background = false
+    background = false,
+    explicit = false
   ): Promise<void> {
     const { signal } = this.startupSignal
     const registryStatus = this.registryOperations.get(id)
@@ -2274,7 +3441,7 @@ export class DubboApplication {
           this.emit({ type: 'registry', id, operation, success })
       }
     }
-    if (!background && this.options.registry?.[id].check !== false) return attempt()
+    if (explicit || (!background && this.registryRequired(id))) return attempt()
     const task = (async () => {
       let retryMs = 250
       while (!signal.aborted) {
@@ -2288,6 +3455,7 @@ export class DubboApplication {
               cause: error
             })
           )
+          if (error instanceof ReportRetriesExhausted) return
         }
         await delay(retryMs + Math.random() * 0.2 * retryMs, undefined, {
           signal,
@@ -2326,6 +3494,8 @@ export class DubboApplication {
         methodParameters[`${method}.loadbalance`] = config.loadbalance
       if (config.retries !== undefined)
         methodParameters[`${method}.retries`] = String(config.retries)
+      if (config.deprecated !== undefined)
+        methodParameters[`${method}.deprecated`] = String(config.deprecated)
       for (const [key, value] of [
         ['timeout', config.timeoutMs],
         ['executes', config.executes],
@@ -2339,7 +3509,7 @@ export class DubboApplication {
     return {
       ...entry.identity,
       protocol: 'tri',
-      path: name,
+      path: entry.paths[0],
       port: address.advertisedPort,
       params: {
         ...entry.config.parameters,
@@ -2373,6 +3543,7 @@ export class DubboApplication {
 
   private async listen(protocol: string): Promise<void> {
     const config = this.protocols[protocol]
+    const limits = protocolLimits(protocol, config, this.properties)
     const host = config.host ?? '0.0.0.0'
     const port =
       config.port ??
@@ -2382,13 +3553,11 @@ export class DubboApplication {
       ) ??
       50051
     const makeAdapter = () => dubboNodeAdapter({
-      readMaxBytes: 4 * 1024 * 1024,
-      writeMaxBytes: 4 * 1024 * 1024,
-      ...config.router,
+      ...limits.router,
       triple: true,
       routes: (router) => {
         for (const service of this.exported.keys())
-          if (service.config.protocol === protocol) service.route(router)
+          if (service.config.protocol === protocol) service.route(router, service.overrides)
         router.service(
           metadataService,
           {
@@ -2419,6 +3588,19 @@ export class DubboApplication {
         response.end()
         return
       }
+      const maxList = limits.settings.maxHeaderListSize
+      if (request.httpVersionMajor === 2 && maxList !== undefined) {
+        // RFC 9113 counts uncompressed names and values plus 32 bytes per field.
+        let bytes = 0
+        for (let i = 0; i < request.rawHeaders.length; i += 2) {
+          bytes += 32 + Buffer.byteLength(request.rawHeaders[i]) + Buffer.byteLength(request.rawHeaders[i + 1])
+          if (bytes > maxList) {
+            response.writeHead(431)
+            response.end()
+            return
+          }
+        }
+      }
       const admission = { active: true }
       const finished = () => {
         admission.active = false
@@ -2427,18 +3609,29 @@ export class DubboApplication {
       response.once('close', finished)
       this.inbound.run(admission, () => adapter(request, response))
     }
+    const headerOptions = limits.maxHeaderSize === undefined ? {} : { maxHeaderSize: limits.maxHeaderSize }
     const tls = config.tls && createTripleSecureServer(
-      { ...config.tls, allowHTTP1: config.httpJson !== false }, handler
+      { ...config.tls, settings: limits.settings, allowHTTP1: config.httpJson !== false }, handler
     )
-    const server = tls?.server ?? createHttp2Server({}, handler)
+    // Node's HTTP/2 constructor omits HTTP/1 parser options. Its negotiated
+    // HTTP/1 connection listener reads maxHeaderSize from the server itself.
+    if (tls) Object.assign(tls.server, headerOptions)
+    const server = tls?.server ?? createHttp2Server({ settings: limits.settings }, handler)
+    if (limits.accepts) server.maxConnections = limits.accepts
+    const window = limits.connectionWindow
+    if (window !== undefined) server.on('session', (session: ServerHttp2Session) => {
+      session.setLocalWindowSize(window)
+    })
     const actualPort = await this.bind(server, host, port, tls?.closePending)
     if (tls) this.tlsRotations.set(protocol, tls.rotateIdentity)
     let httpJsonPort: number | undefined
     if (config.httpJson !== false) {
       httpJsonPort = actualPort
       if (!config.tls) {
+        const http = createHttpServer(headerOptions, handler)
+        if (limits.accepts) http.maxConnections = limits.accepts
         httpJsonPort = await this.bind(
-          createHttpServer(handler),
+          http,
           host,
           config.httpJson?.port ?? 0
         )
@@ -2492,8 +3685,9 @@ export class DubboApplication {
 
   private async dispose(): Promise<void> {
     const unregistered = this.cleanup(
-      this.registrations.splice(0).map((unregister) => unregister())
+      [...this.registrations].map((unregister) => unregister())
     )
+    this.registrations.clear()
     await this.cleanup(
       this.listeners.splice(0).map(
         ({ server, sockets, sessions, closePending }) =>
@@ -2524,13 +3718,21 @@ export class DubboApplication {
     this.checks.clear()
     this.readinessChecks.clear()
     this.properties.close()
+    for (const binding of this.providerBindings) binding.close()
+    this.providerBindings.clear()
     this.routeRules?.close()
     this.discovery.close()
+    await Promise.all([...this.sources.values()].map(source => source.cache?.close()))
     this.connections.close()
     this.addresses.clear()
     this.tlsRotations.clear()
     this.refreshRoutes.clear()
     this.exported.clear()
+    this.serviceHandles.clear()
+    this.metadataRevisions.clear()
+    this.metadata = undefined
+    this.registerPending = undefined
+    this.serviceStatus = undefined
     await unregistered
     await this.cleanup([...this.registryTasks])
     await this.cleanup(
@@ -2546,27 +3748,6 @@ export class DubboApplication {
       if (result.status === 'rejected') this.report(result.reason)
     }
   }
-}
-
-function interfacePropertyPrefixes(
-  kind: 'service' | 'reference',
-  name: string,
-  method?: string,
-  wireMethod = method
-): string[] {
-  const prefix = `dubbo.${kind}.${name}`
-  const legacy = `dubbo.${kind}s.${name}`
-  if (method === undefined)
-    return [
-      prefix,
-      legacy,
-      kind === 'service' ? 'dubbo.provider' : 'dubbo.consumer'
-    ]
-  const names = wireMethod !== method ? [method, wireMethod] : [method]
-  return [
-    ...names.map((method) => `${prefix}.${method}`),
-    ...names.map((method) => `${legacy}.methods.${method}`)
-  ]
 }
 
 async function all(actions: Promise<unknown>[]): Promise<void> {
@@ -2614,49 +3795,133 @@ function captureAdaptiveFeedback<T extends { header: Pick<Headers, 'get'>; trail
   })
 }
 
+function validateToken(token: string): void {
+  if (!/^[!-~]+$/.test(token) || token.includes(','))
+    throw new DubboError('invalid service token format', Code.InvalidArgument)
+}
+
+function serviceToken(value: string | boolean | undefined): string | undefined {
+  if (value === undefined || value === false || value === 'false') return
+  if (value === true || /^(true|default)$/i.test(value)) return randomUUID()
+  if (typeof value !== 'string' || /^(false|0|null|N\/A)$/i.test(value))
+    throw new DubboError('invalid service token setting', Code.InvalidArgument)
+  validateToken(value)
+  return value
+}
+
 function guardExecution(
   spec: MethodImplSpec,
   service: ReturnType<typeof executionLimit>,
-  method: ReturnType<typeof executionLimit>
+  method: ReturnType<typeof executionLimit>,
+  activity: ServiceActivity,
+  token: string | undefined,
+  observers: readonly RpcObserver[] | undefined,
+  identity: ServiceIdentity,
+  validate?: UnaryValidator,
+  basic?: Buffer,
+  filters?: readonly RpcFilter[],
+  authenticate?: RpcAuthHook
 ): MethodImpl<typeof spec.method> {
+  const name = identity.name
+  const enterFilters = (chain: RpcFilterChain, ctx: HandlerContext) => chain.enter(filters!, {
+    side: 'provider', service: name, method: spec.method.name, group: identity.group, version: identity.version,
+    headers: ctx.requestHeader, signal: ctx.signal
+  })
+  const begin = (ctx: HandlerContext) => observers?.length ? observeRpc(observers, {
+    scope: 'execution', service: name, method: spec.method.name
+  }, ctx.requestHeader) : undefined
+  const expected = token && Buffer.from(token)
+  function authorize(ctx: HandlerContext) {
+    if (basic) verifyBasic(basic, ctx.requestHeader)
+    if (!expected) return
+    const actual = Buffer.from(ctx.requestHeader.get('token') ?? '')
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
+      throw new DubboError('invalid service token', Code.PermissionDenied)
+  }
   const limits = [service, method].filter((limit): limit is NonNullable<typeof limit> => limit !== undefined)
   function acquire() {
-    if (!limits.length) return
     for (const limit of limits)
       if (limit.active >= limit.max)
         throw new DubboError('provider execution limit exhausted', Code.ResourceExhausted)
+    activity.enter()
     for (const limit of limits) limit.active++
-    return () => { for (const limit of limits) limit.active-- }
+    return () => {
+      for (const limit of limits) limit.active--
+      activity.leave()
+    }
   }
   function unary<I, O>(impl: (input: I, ctx: HandlerContext) => O) {
-    const managed = async (input: I, ctx: HandlerContext, feedback: boolean, release?: () => void) => {
+    const managed = async (input: I, ctx: HandlerContext, feedback: boolean, release: () => void) => {
+      const operation = begin(ctx)
+      const chain = filters?.length ? new RpcFilterChain() : undefined
+      let code: 0 | Code = 0
       try {
-        const result = await impl(input, ctx)
+        if (authenticate) await runAuth(authenticate, {
+          side: 'provider', service: name, method: spec.method.name, group: identity.group, version: identity.version,
+          headers: ctx.requestHeader, signal: ctx.signal
+        })
+        if (chain) await enterFilters(chain, ctx)
+        if (spec.kind === MethodKind.Unary) validateUnary(validate, [input])
+        const result = await (operation ? operation.run(() => impl(input, ctx)) : impl(input, ctx))
         if (feedback) reportAdaptiveFeedback(ctx)
         return result
+      } catch (error) {
+        code = DubboError.from(error).code
+        throw error
       } finally {
-        release?.()
+        release()
+        const result = code || (ctx.signal.aborted ? Code.Canceled : 0)
+        chain?.end(result)
+        operation?.end(result)
       }
     }
     return (input: I, ctx: HandlerContext) => {
+      authorize(ctx)
       const feedback = !!ctx.requestHeader.get(adaptiveLoadHeader)
       const release = acquire()
-      return release || feedback ? managed(input, ctx, feedback, release) : impl(input, ctx)
+      return managed(input, ctx, feedback, release)
     }
   }
   function stream<I, O>(impl: (input: I, ctx: HandlerContext) => AsyncIterable<O>) {
     const managed = async function* (input: I, ctx: HandlerContext, feedback: boolean) {
       const release = acquire()
+      const operation = begin(ctx)
+      const chain = filters?.length ? new RpcFilterChain() : undefined
+      let code: 0 | Code = Code.Canceled
       try {
-        yield* impl(input, ctx)
+        if (authenticate) await runAuth(authenticate, {
+          side: 'provider', service: name, method: spec.method.name, group: identity.group, version: identity.version,
+          headers: ctx.requestHeader, signal: ctx.signal
+        })
+        if (chain) await enterFilters(chain, ctx)
+        if (operation) {
+          const iterator = operation.run(() => impl(input, ctx)[Symbol.asyncIterator]())
+          try {
+            for (;;) {
+              const item = await operation.run(() => iterator.next())
+              if (item.done) { code = 0; break }
+              yield item.value
+            }
+          } finally {
+            if (code && iterator.return) await operation.run(() => iterator.return!())
+          }
+        } else yield* impl(input, ctx)
+        code = 0
         if (feedback) reportAdaptiveFeedback(ctx)
+      } catch (error) {
+        code = DubboError.from(error).code
+        throw error
       } finally {
-        release?.()
+        release()
+        const result = code || (ctx.signal.aborted ? Code.Canceled : 0)
+        chain?.end(result)
+        operation?.end(result)
       }
     }
     return (input: I, ctx: HandlerContext) => {
+      authorize(ctx)
       const feedback = !!ctx.requestHeader.get(adaptiveLoadHeader)
-      return limits.length || feedback ? managed(input, ctx, feedback) : impl(input, ctx)
+      return managed(input, ctx, feedback)
     }
   }
   switch (spec.kind) {
@@ -2700,8 +3965,11 @@ function directEndpoint(
   }
   const triple = url.protocol === 'tri:'
   const path = triple ? url.pathname.slice(1) : ''
+  // Check the original path too. URL normalizes dot segments before validation.
+  const raw = address.split(/[?#]/, 1)[0]
+  const rawTarget = triple ? /^tri:\/\/[^/\\\s]+(\/.*)?$/i.exec(raw) : undefined
   const validTarget = triple
-    ? path !== '.' && path !== '..' && /^[\w.$-]*$/.test(path)
+    ? rawTarget && (rawTarget[1] ?? '') === url.pathname && (!path || isServicePath(path))
     : ['http:', 'https:'].includes(url.protocol) &&
       !url.search &&
       url.pathname === '/'
@@ -2749,40 +4017,13 @@ function directEndpoint(
   }
 }
 
-function mergeHeaders(...sources: Array<HeadersInit | undefined>): Headers {
-  const headers = new Headers()
-  for (const source of sources)
-    if (source !== undefined)
-      new Headers(source).forEach((value, name) => headers.set(name, value))
-  return headers
-}
-
-function consistentHashOptions(
-  parameters: ReferenceConfig['parameters'],
-  invocation: Invocation
-): { key?: string; nodes: number } {
-  const nodes = Number(parameters?.['hash.nodes'] ?? 160)
-  if (!Number.isInteger(nodes) || nodes < 4 || nodes > 1024)
-    throw new DubboError('hash.nodes must be an integer from 4 to 1024', Code.InvalidArgument)
-  if (invocation.options?.hashKey !== undefined)
-    return { key: invocation.options.hashKey, nodes }
-  const indices = (parameters?.['hash.arguments'] ?? '0').split(',')
-  if (indices.some((index) => !/^\d+$/.test(index.trim())))
-    throw new DubboError('hash.arguments must contain argument indices', Code.InvalidArgument)
-  const args = invocation.arguments
-  if (!args) return { nodes }
-  const values = indices.map((index) => args[Number(index)])
-  if (values.some((value) => typeof value === 'object' && value !== null))
-    return { nodes }
-  return { key: values.map(String).join(''), nodes }
-}
-
 function fixedSubscription(initial: readonly ServiceEndpoint[]): ServiceSubscription {
   let endpoints = initial
   let closed = false
   return {
     current: () => endpoints,
-    ready: async () => {
+    ready: async (_timeout, signal) => {
+      if (signal?.aborted) throw DubboError.from(getAbortSignalReason(signal), Code.Canceled)
       if (closed)
         throw new DubboError('service subscription closed', Code.Canceled)
       if (!endpoints.length)

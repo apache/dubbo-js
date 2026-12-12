@@ -18,6 +18,7 @@ import { Code, DubboError } from '@apachedubbo/dubbo'
 type Release = () => void
 interface Queued {
   method: string
+  releaseSlot(): void
   methodLimit: number
   readLimit(): number
   admit(release: Release): void
@@ -28,7 +29,7 @@ export class CallAdmission {
   private total = 0
   private readonly active = new Map<string, number>()
   private readonly queue = new Set<Queued>()
-  private waitingForEndpoint = 0
+  private waiting = 0
   private stopWatching?: Release
 
   constructor(
@@ -38,26 +39,25 @@ export class CallAdmission {
   ) {}
 
   waitForEndpoint(): Release {
-    this.assertQueueSpace('consumer waiting queue is full')
-    this.waitingForEndpoint++
-    return () => {
-      this.waitingForEndpoint--
-    }
+    return this.queueSlot('consumer waiting queue is full')
   }
 
   reserve(
     method: string,
-    readLimit: () => number
+    readLimit: () => number,
+    queueBudget: CallAdmission = this
   ): Release | { ready: Promise<Release>; cancel(): void } {
     const methodLimit = readLimit()
     if (this.available(method, methodLimit)) return this.start(method)
-    this.assertQueueSpace('consumer execution limit exhausted')
+    // Endpoint counters can be shared while each reference owns its queue budget.
+    const releaseSlot = queueBudget.queueSlot('consumer execution limit exhausted')
     let release: Release | undefined
     let entry: Queued | undefined
     const ready = new Promise<Release>((resolve, reject) => {
       entry = {
         method,
         methodLimit,
+        releaseSlot,
         readLimit,
         admit: (finish) => {
           release = finish
@@ -98,14 +98,18 @@ export class CallAdmission {
   }
 
   private remove(entry: Queued): void {
-    if (!this.queue.delete(entry) || this.queue.size) return
+    if (!this.queue.delete(entry)) return
+    entry.releaseSlot()
+    if (this.queue.size) return
     this.stopWatching?.()
     this.stopWatching = undefined
   }
 
-  private assertQueueSpace(message: string): void {
-    if (this.queue.size + this.waitingForEndpoint >= this.queueLimit)
+  private queueSlot(message: string): Release {
+    if (this.waiting >= this.queueLimit)
       throw new DubboError(message, Code.ResourceExhausted)
+    this.waiting++
+    return () => { this.waiting-- }
   }
 
   private available(method: string, methodLimit: number): boolean {

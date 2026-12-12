@@ -967,11 +967,16 @@ export function transformParseEnvelope<T, E>(
 export function transformCompressEnvelope(
   compression: Compression | null,
   compressMinBytes: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxResponseBodySize?: number
 ): AsyncIterableTransform<EnvelopedMessage, EnvelopedMessage> {
   return async function* (iterable) {
+    let sent = 0;
     for await (const env of iterable) {
-      yield await envelopeCompress(env, compression, compressMinBytes, signal);
+      const message = await envelopeCompress(env, compression, compressMinBytes, signal);
+      if (maxResponseBodySize !== undefined && (sent += message.data.byteLength + 5) > maxResponseBodySize)
+        throw new DubboError("response exceeds maxResponseBodySize", Code.ResourceExhausted);
+      yield message;
     }
   };
 }
@@ -1028,11 +1033,18 @@ export function transformJoinEnvelopes(): AsyncIterableTransform<
  */
 export function transformSplitEnvelope(
   readMaxBytes: number,
-  allowedFlags?: number
+  allowedFlags?: number,
+  maxBodySize?: number,
+  contentLength?: string | null
 ): AsyncIterableTransform<Uint8Array, EnvelopedMessage> {
   return async function* (iterable): AsyncIterable<EnvelopedMessage> {
     const decoder = new EnvelopeDecoder(readMaxBytes, allowedFlags);
+    let received = 0;
+    if (maxBodySize !== undefined && Number(contentLength) > maxBodySize)
+      throw new DubboError("request exceeds maxBodySize", Code.ResourceExhausted);
     for await (const chunk of iterable) {
+      if (maxBodySize !== undefined && (received += chunk.byteLength) > maxBodySize)
+        throw new DubboError("request exceeds maxBodySize", Code.ResourceExhausted);
       decoder.addChunk(chunk);
       for (let message = decoder.read(); message; message = decoder.read()) {
         yield message;

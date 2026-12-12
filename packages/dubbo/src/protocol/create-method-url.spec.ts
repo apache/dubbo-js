@@ -15,6 +15,10 @@
 import { createMethodUrl } from "./create-method-url.js";
 
 describe("createMethodUrl()", function () {
+  it("preserves literal dollar signs in nested Java service names", function () {
+    expect(createMethodUrl("/", "edge/example.Outer$$Inner", "Say"))
+      .toBe("/edge/example.Outer$$Inner/Say");
+  });
   it("should create the expected URL", function () {
     const url = createMethodUrl(
       "https://example.com",

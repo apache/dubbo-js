@@ -36,6 +36,7 @@ import {
   isInstanceAddress,
   isInstanceMetadata
 } from './registry.js'
+import { metadataRevisionKey } from './metadata.js'
 import { acquireNacosRegistration } from './nacos-registration.js'
 import type { RegistrationClient } from './nacos-registration.js'
 import { NacosPollScheduler, NacosWatches } from './nacos-watches.js'
@@ -48,6 +49,11 @@ interface NacosInstance {
   healthy?: boolean
   weight?: number
   metadata?: Record<string, string>
+}
+
+interface NamingSnapshot {
+  instances: RegistryInstance[]
+  emptyProtectionMs?: number
 }
 
 interface NacosRequestOptions {
@@ -101,7 +107,7 @@ export class NacosRegistry implements Registry {
   private readonly request: typeof http.request
   private readonly registrations = new Set<() => Promise<void>>()
   private readonly polls: NacosPollScheduler
-  private readonly instanceWatches: NacosWatches<RegistryInstance[]>
+  private readonly instanceWatches: NacosWatches<NamingSnapshot>
   private readonly configWatches: NacosWatches<string | undefined>
   private readonly runtimeSession?: NacosSession
   private readonly writerSession?: NacosSession
@@ -207,10 +213,12 @@ export class NacosRegistry implements Registry {
 
   watchInstances(
     app: string,
-    update: (instances: RegistryInstance[]) => void,
+    update: (instances: RegistryInstance[], emptyProtectionMs?: number) => void,
     error: WatchError,
     onChecked?: () => void
   ): StopWatching {
+    // The shared poll owns the transition, including when its first listener leaves.
+    let hadInstances = false
     return this.instanceWatches.subscribe(
       app,
       async (signal) => {
@@ -228,11 +236,13 @@ export class NacosRegistry implements Registry {
           params[this.version === 'v1' ? 'clusters' : 'clusterName'] = clusters
         }
         let instances: NacosInstance[] | undefined
+        let missing: boolean
         if (this.version === 'v1') {
           const body = await this.send('GET', path, params, {
             missingCode: 404,
             signal
           })
+          missing = body === undefined
           instances =
             body === undefined
               ? []
@@ -241,12 +251,13 @@ export class NacosRegistry implements Registry {
           const result = await this.readResult<
             { hosts: NacosInstance[] } | NacosInstance[]
           >('GET', path, params, { missingCode: 21002, signal })
+          missing = !result
           const data = result ? result.data : []
           instances = Array.isArray(data) ? data : data?.hosts
         }
         if (!Array.isArray(instances))
           throw new Error('Nacos returned an invalid instance list')
-        return instances
+        const rows = instances
           .flatMap((host) => {
             if (!host || !isInstanceAddress(host.ip, host.port)) return []
             const enabled = host.enabled ?? true
@@ -274,17 +285,26 @@ export class NacosRegistry implements Registry {
             ]
           })
           .sort((a, b) => a.host.localeCompare(b.host) || a.port - b.port)
+        // Missing services, invalid rows and explicit health changes are authoritative.
+        // The second empty list has a different fingerprint, confirming withdrawal.
+        const grace = this.config.emptyProtectionMs
+        const hold = grace && hadInstances && !missing && instances.length === 0
+        hadInstances = rows.some(row => row.enabled && row.healthy)
+        return { instances: rows, ...(hold && { emptyProtectionMs: grace }) }
       },
       {
-        update: (instances) =>
+        update: ({ instances, emptyProtectionMs }) =>
           update(
             instances.map((instance) => ({
               ...instance,
               metadata: { ...instance.metadata }
-            }))
+            })),
+            emptyProtectionMs
           ),
         error,
-        onChecked
+        onChecked: snapshot => {
+          if (!snapshot.emptyProtectionMs) onChecked?.()
+        }
       }
     )
   }
@@ -395,9 +415,31 @@ export class NacosRegistry implements Registry {
         latest = published
       ) => this.changeInstance('POST', params(latest), { operation, onAmbiguousWrite }),
       renew: (signal, latest = published) => this.renew(key, latest, signal),
+      stillPublished: this.version === 'v3' && published.metadata[metadataRevisionKey]
+        ? (previous, signal) => this.stillPublished(previous, signal)
+        : undefined,
       withdraw: () => this.changeInstance('DELETE', key)
     }
     return { identity, name, client }
+  }
+
+  private async stillPublished(previous: RegistryInstance, signal: AbortSignal): Promise<boolean> {
+    const revision = previous.metadata[metadataRevisionKey]
+    if (!revision) return false
+    const result = await this.readResult<{ hosts: NacosInstance[] } | NacosInstance[]>(
+      'GET', this.namingPath + '/list', {
+        namespaceId: this.namespace, serviceName: previous.application,
+        groupName: this.namingGroup, clusterName: this.cluster
+      }, { missingCode: 21002, signal })
+    const data = result?.data
+    const rows = Array.isArray(data) ? data : data?.hosts
+    if (!Array.isArray(rows)) return false
+    const matches = rows.filter(row => row?.ip === previous.host && row.port === previous.port)
+    if (matches.length !== 1) return false
+    const [row] = matches
+    return row.enabled !== false && row.healthy !== false && row.metadata?.[metadataRevisionKey] === revision &&
+      (row.weight === undefined || row.weight === previous.weight) &&
+      Object.entries(previous.metadata).every(([key, value]) => row.metadata?.[key] === value)
   }
 
   private async changeInstance(

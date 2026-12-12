@@ -71,6 +71,13 @@ export interface UniversalHandlerOptions {
    */
   readMaxBytes: number;
 
+  /** Total wire bytes of a request body across all messages, including envelope prefixes. */
+  maxBodySize?: number;
+  /** Total wire bytes of response messages, excluding terminal status and trailers. */
+  maxResponseBodySize?: number;
+  /** Additional per-message limit applied while decompressing compressed requests. */
+  maxDecompressedMessageSize?: number;
+
   /**
    * Prevents sending messages too large for the client to handle.
    *
@@ -181,6 +188,14 @@ export function validateUniversalHandlerOptions(
   opt: Partial<UniversalHandlerOptions> | undefined
 ): UniversalHandlerOptions {
   opt ??= {};
+  const limits: Partial<UniversalHandlerOptions> = {};
+  for (const key of ["maxBodySize", "maxResponseBodySize", "maxDecompressedMessageSize"] as const) {
+    const value = opt[key];
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value <= 0 || value > 0xffffffff)
+      throw new DubboError(`invalid ${key}`, Code.InvalidArgument);
+    limits[key] = value;
+  }
   const acceptCompression = opt.acceptCompression
     ? [...opt.acceptCompression]
     : [];
@@ -189,6 +204,7 @@ export function validateUniversalHandlerOptions(
   const maxTimeoutMs = opt.maxTimeoutMs ?? Number.MAX_SAFE_INTEGER;
   return {
     acceptCompression,
+    ...limits,
     ...validateReadWriteMaxBytes(
       opt.readMaxBytes,
       opt.writeMaxBytes,

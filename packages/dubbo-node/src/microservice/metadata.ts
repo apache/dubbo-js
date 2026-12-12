@@ -25,6 +25,7 @@ import {
 import { Connection } from './connections.js'
 import type { ConnectionOptions } from './connections.js'
 import { compareJavaStrings, javaInteropDigest } from './java-interop.js'
+import { isServicePath } from './service-path.js'
 
 export const metadataRevisionKey = 'dubbo.metadata.revision'
 export const metadataStorageKey = 'dubbo.metadata.storage-type'
@@ -147,6 +148,8 @@ export function createMetadata(
   const services = Object.fromEntries(
     sorted.map(({ key, service }) => [key, service])
   )
+  if (Object.keys(services).length !== sorted.length)
+    throw new Error('duplicate service and protocol in a Dubbo metadata revision')
   // Java MetadataInfo uses TreeMap order and Java Map.toString for each service's parameters.
   const description = sorted.map(({ key, service }) => {
     const params = Object.keys(service.params)
@@ -237,6 +240,9 @@ export function endpointUrl(host: string, port: number, tls: boolean): string {
 }
 
 export interface ServiceEndpoint {
+  /** Preserved separately for each source with registryStrategy: 'zone-aware'. */
+  registryId?: string
+  registryStale?: boolean
   instance: RegistryInstance
   service: ExportedService
   url: string
@@ -265,8 +271,9 @@ export function resolveEndpoints(
       (service) =>
         service.protocol === 'tri' &&
         service.name === identity.name &&
+        isServicePath(service.path || service.name) &&
         (identity.group === '*' ||
-          (service.group ?? '') === (identity.group ?? '')) &&
+          (identity.group ?? '').split(',').some(group => group.trim() === (service.group ?? ''))) &&
         (identity.version === '*' ||
           (service.version ?? '') === (identity.version ?? ''))
     )

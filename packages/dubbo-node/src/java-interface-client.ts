@@ -40,6 +40,8 @@ import { createTripleTransport } from "./grpc-transport.js";
 import type { TripleTransportOptions } from "./grpc-transport.js";
 import { decodeHessian, encodeHessian, toLong } from "./java-hessian.js";
 import type { JavaTypeSchema } from "./java-hessian.js";
+import { hessianLimits } from "./hessian-limits.js";
+import type { HessianDecodeLimits } from "./hessian-options.js";
 import type { NodeTransportOptions } from "./node-transport-options.js";
 import { createNodeHttpClient } from "./node-universal-client.js";
 
@@ -98,6 +100,7 @@ export type JavaInterfaceClientOptions = {
   | (TripleTransportOptions & {
       encoding: "wrapper";
       serialization?: "hessian2";
+      hessian?: HessianDecodeLimits;
     })
 );
 
@@ -173,6 +176,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
       Code.Unimplemented
     );
   }
+  if (options.encoding === "wrapper" && options.hessian) hessianLimits(options.hessian);
   const serviceType = { typeName: service.name, methods: {} };
   const metrics = createConsumerCallMetrics(
     options.observableOptions,
@@ -301,9 +305,12 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
         try {
           value = decodeHessian(
             response.message.data,
-            isJavaException ? undefined : descriptor.returnSchema
+            isJavaException ? undefined : descriptor.returnSchema,
+            options.encoding === "wrapper" ? options.hessian : undefined
           );
         } catch (reason) {
+          if (reason instanceof DubboError)
+            throw new DubboError(reason.rawMessage, reason.code, metadata, undefined, reason);
           throw new DubboError(
             "invalid Hessian2 reply",
             Code.DataLoss,

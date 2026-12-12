@@ -539,6 +539,60 @@ it('renews through another owner when the first Nacos route is unavailable', asy
   }
 }, 10_000)
 
+it('repairs only a confirmed previous v3 revision after an acknowledged update', async () => {
+  const key = 'dubbo.metadata.revision'
+  const rows = ['old', 'current', 'third-party', 'disabled', 'changed', 'unknown', 'retired', 'handoff']
+  const writes = rows.map(() => [] as string[])
+  const checked = new Set<number>()
+  const index = (name: string | null) => rows.indexOf(name!)
+  let delayed: ServerResponse | undefined
+  const fixture = await serveNaming((method, body, response) => {
+    const i = index(body.get('serviceName'))
+    const variant = rows[i]
+    if (method === 'GET') {
+      checked.add(i)
+      if (variant === 'handoff') {
+        delayed = response
+        return
+      }
+      if (variant === 'unknown') {
+        response.writeHead(403).end()
+        return
+      }
+      const revision = variant === 'current' ? 'two' : variant === 'third-party' ? 'three' : 'one'
+      const row = { ip: instance.host, port: instance.port, enabled: variant !== 'disabled',
+        weight: variant === 'changed' ? 2 : 1, metadata: { [key]: revision } }
+      response.end(JSON.stringify({ code: 0, data: [row] }))
+      return
+    }
+    if (method === 'POST' && !body.has('heartBeat'))
+      writes[i].push(JSON.parse(body.get('metadata')!)[key])
+    respond(response)
+  })
+  try {
+    const publications = rows.map(() => ({}))
+    const payload = (application: string, revision: string) =>
+      ({ ...instance, application, metadata: { [key]: revision } })
+    const leases = await Promise.all(rows.map(async (name, i) => {
+      const publisher = publications[i]
+      const lease = await fixture.registry.register(payload(name, 'one'), { publisher, generation: 1 })
+      await lease.update(payload(name, 'two'), { publisher, generation: 2 })
+      if (name === 'retired') await lease()
+      return lease
+    }))
+    await waitFor(() => checked.size === rows.length - 1 && writes[0].length === 3, 4200)
+    const last = index('handoff')
+    await leases[last].update(payload('handoff', 'three'), { publisher: publications[last], generation: 3 })
+    await waitFor(() => !!delayed?.destroyed)
+    expect(checked.has(index('retired'))).toBeFalse()
+    expect(writes[0]).toEqual(['one', 'two', 'two'])
+    for (const sent of writes.slice(1, -1)) expect(sent).toEqual(['one', 'two'])
+    expect(writes[last]).toEqual(['one', 'two', 'three'])
+  } finally {
+    await fixture.close()
+  }
+}, 8000)
+
 it('cancels a stalled v3 renewal before withdrawing the registration', async () => {
   let renewal: ServerResponse | undefined
   let announcements = 0
@@ -664,7 +718,8 @@ async function serveNaming(
     for await (const chunk of request) chunks.push(chunk)
     respond(
       request.method,
-      new URLSearchParams(Buffer.concat(chunks).toString()),
+      request.method === 'GET' ? new URL(request.url!, 'http://localhost').searchParams :
+        new URLSearchParams(Buffer.concat(chunks).toString()),
       response
     )
   })

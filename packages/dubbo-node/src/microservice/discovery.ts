@@ -35,10 +35,14 @@ import type {
   ServiceEndpoint,
   ServiceIdentity
 } from './metadata.js'
+import type { ConfiguratorBinding } from './configurators.js'
+import type { DiscoveryCache } from './discovery-cache.js'
 import type { ConnectionOptions } from './connections.js'
 import type { DubboSnapshotStatus } from './observability.js'
 
 export interface DiscoverySource {
+  id?: string
+  cache?: DiscoveryCache
   registry: InstanceRegistry
   metadata: MetadataCenter
 }
@@ -54,7 +58,7 @@ export interface DiscoveryOptions {
 
 export interface ServiceSubscription {
   current(): readonly ServiceEndpoint[]
-  ready(timeoutMs?: number): Promise<readonly ServiceEndpoint[]>
+  ready(timeoutMs?: number, signal?: AbortSignal): Promise<readonly ServiceEndpoint[]>
   watch(listener: (endpoints: readonly ServiceEndpoint[]) => void): StopWatching
   close(): void
 }
@@ -64,6 +68,7 @@ interface SnapshotWatch<T> {
   subscribers: Set<SnapshotListener<T>>
   stop: StopWatching
   staleTimer?: NodeJS.Timeout
+  expiresAt?: number
   state: 'current' | 'pending' | 'unavailable' | 'stale' | 'expired'
   checkedAt?: number
 }
@@ -72,7 +77,7 @@ type SnapshotListener<T> = (value: T[], stale: boolean) => void
 
 type SnapshotReader<T> = (
   key: string,
-  update: (value: T[]) => void,
+  update: (value: T[], emptyProtectionMs?: number) => void,
   error: WatchError,
   onChecked: () => void
 ) => StopWatching
@@ -175,7 +180,9 @@ export class Discovery {
     sources: DiscoverySource[],
     service: ServiceIdentity,
     applications?: readonly string[],
-    excludedEndpoints?: ReadonlySet<string>
+    excludedEndpoints?: ReadonlySet<string>,
+    overrides?: ConfiguratorBinding,
+    preserveSources = false
   ): ServiceSubscription {
     return new Subscription(
       sources.map(
@@ -201,12 +208,15 @@ export class Discovery {
                 update
               ),
             (targets, app, revision, listener) =>
-              this.loadMetadata(source, targets, app, revision, listener)
+              this.loadMetadata(source, targets, app, revision, listener),
+            preserveSources ? source.id : undefined,
+            source.cache
           )
       ),
       service.name,
       this.options.onError,
-      excludedEndpoints
+      excludedEndpoints,
+      overrides
     )
   }
 
@@ -242,37 +252,60 @@ export class Discovery {
         if (watches.get(key) !== watch) return
         clearTimeout(watch.staleTimer)
         watch.staleTimer = undefined
+        watch.expiresAt = undefined
         watch.checkedAt = Date.now()
         watch.state = 'current'
       }
-      watch.stop = read(
-        key,
-        (value) => {
-          checked()
-          deliver(value)
-        },
-        (error) => {
-          if (watches.get(key) !== watch) return
-          if (watch.checkedAt === undefined) {
-            watch.state = 'unavailable'
-          } else if (watch.state === 'current') {
-            watch.state = 'stale'
-            const expire = () => {
-              watch.staleTimer = undefined
-              watch.state = 'expired'
-              if (watch.value?.length) deliver([])
+      const retain = (limitMs: number) => {
+        if (watch.checkedAt === undefined) {
+          watch.state = 'unavailable'
+          return
+        }
+        if (watch.state !== 'current' && watch.state !== 'stale') return
+        const wasCurrent = watch.state === 'current'
+        watch.state = 'stale'
+        const expire = () => {
+          watch.staleTimer = undefined
+          watch.state = 'expired'
+          if (watch.value?.length) deliver([])
+        }
+        const now = Date.now()
+        const expiresAt = Math.min(now + limitMs, watch.checkedAt + this.options.maxStaleMs)
+        // Neither a failed confirmation nor another error may extend the hold.
+        if (watch.expiresAt !== undefined && watch.expiresAt <= expiresAt) return
+        watch.expiresAt = expiresAt
+        clearTimeout(watch.staleTimer)
+        if (expiresAt <= now) expire()
+        else {
+          watch.staleTimer = setTimeout(expire, expiresAt - now).unref()
+          if (wasCurrent && watch.value?.length) deliver(watch.value, true)
+        }
+      }
+      try {
+        watch.stop = read(
+          key,
+          (value, emptyProtectionMs) => {
+            if (watches.get(key) !== watch) return
+            if (emptyProtectionMs && !value.length && watch.value?.length) {
+              retain(emptyProtectionMs)
+              return
             }
-            const remaining =
-              this.options.maxStaleMs - (Date.now() - watch.checkedAt)
-            if (remaining > 0) {
-              watch.staleTimer = setTimeout(expire, remaining).unref()
-              if (watch.value?.length) deliver(watch.value, true)
-            } else expire()
-          }
-          this.options.onError(error)
-        },
-        checked
-      )
+            checked()
+            deliver(value)
+          },
+          (error) => {
+            if (watches.get(key) !== watch) return
+            retain(this.options.maxStaleMs)
+            this.options.onError(error)
+          },
+          checked
+        )
+      } catch (error) {
+        clearTimeout(watch.staleTimer)
+        watches.delete(key)
+        if (!watches.size) sources.delete(source)
+        throw error
+      }
       existing = watch
     }
     const watch = existing
@@ -299,7 +332,10 @@ export class Discovery {
       this.metadata.get(source) ?? new Map<string, ApplicationMetadata>()
     this.metadata.set(source, cache)
     const key = JSON.stringify([app, revision])
-    const hit = cache.get(key)
+    // Only reuse an immutable remote revision advertised by live discovery.
+    // Local metadata still requires a direct read against the current provider.
+    const hit = cache.get(key) ?? (targets.size === 1 && targets.has('remote')
+      ? source.cache?.metadata(app, revision) : undefined)
     if (hit) {
       cache.delete(key)
       cache.set(key, hit)
@@ -474,7 +510,10 @@ export class Discovery {
                 this.options.requireTls
               )
         const metadata = await Promise.race([interrupted, request])
-        if (!attempt.aborted) return metadata
+        if (!attempt.aborted) {
+          if (key === 'remote') source.cache?.saveMetadata(metadata)
+          return metadata
+        }
       } catch (error) {
         if (!attempt.aborted) failure = error
       } finally {
@@ -575,7 +614,7 @@ function snapshotStatus<T>(
   return status
 }
 
-class Subscription implements ServiceSubscription {
+export class EndpointDirectory implements ServiceSubscription {
   private readonly listeners = new Set<
     (endpoints: readonly ServiceEndpoint[]) => void
   >()
@@ -583,34 +622,34 @@ class Subscription implements ServiceSubscription {
   private endpoints: readonly ServiceEndpoint[] = []
   private closed = false
 
-  constructor(
-    private readonly sources: SourceSubscription[],
-    private readonly service: string,
-    private readonly onError: WatchError,
-    private readonly excludedEndpoints?: ReadonlySet<string>
-  ) {
-    for (const source of sources) source.start(() => this.update())
-  }
+  constructor(private readonly service: string, private readonly onError: WatchError) {}
 
   current(): readonly ServiceEndpoint[] {
     return this.endpoints
   }
 
-  ready(timeoutMs = 5000): Promise<readonly ServiceEndpoint[]> {
+  ready(timeoutMs = 5000, signal?: AbortSignal): Promise<readonly ServiceEndpoint[]> {
     if (this.closed)
       return Promise.reject(
         new DubboError('subscription is closed', Code.Canceled)
       )
+    if (signal?.aborted)
+      return Promise.reject(DubboError.from(getAbortSignalReason(signal), Code.Canceled))
     if (this.endpoints.length) return Promise.resolve(this.endpoints)
     return new Promise((resolve, reject) => {
       const finish = () => {
         clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
         this.waiting.delete(cancel)
         this.listeners.delete(listener)
       }
       const cancel = () => {
         finish()
         reject(new DubboError('subscription is closed', Code.Canceled))
+      }
+      const abort = () => {
+        finish()
+        reject(DubboError.from(signal && getAbortSignalReason(signal), Code.Canceled))
       }
       const listener = (endpoints: readonly ServiceEndpoint[]) => {
         if (endpoints.length) {
@@ -629,6 +668,7 @@ class Subscription implements ServiceSubscription {
       }, timeoutMs)
       this.waiting.add(cancel)
       this.listeners.add(listener)
+      signal?.addEventListener('abort', abort, { once: true })
     })
   }
 
@@ -646,10 +686,46 @@ class Subscription implements ServiceSubscription {
   close(): void {
     if (this.closed) return
     this.closed = true
-    for (const source of this.sources) source.close()
     for (const cancel of this.waiting) cancel()
     this.endpoints = []
     this.listeners.clear()
+  }
+
+  replace(endpoints: readonly ServiceEndpoint[]): void {
+    if (this.closed) return
+    this.endpoints = endpoints
+    for (const listener of this.listeners) {
+      try {
+        listener(this.endpoints)
+      } catch (error) {
+        this.onError(error)
+      }
+    }
+  }
+}
+
+class Subscription extends EndpointDirectory {
+  constructor(
+    private readonly sources: SourceSubscription[],
+    service: string,
+    onError: WatchError,
+    private readonly excludedEndpoints?: ReadonlySet<string>,
+    private readonly overrides?: ConfiguratorBinding
+  ) {
+    super(service, onError)
+    try {
+      overrides?.watch(() => this.update())
+      for (const source of sources) source.start(() => this.update())
+    } catch (error) {
+      this.close()
+      throw error
+    }
+  }
+
+  override close(): void {
+    super.close()
+    this.overrides?.close()
+    for (const source of this.sources) source.close()
   }
 
   private update(): void {
@@ -662,7 +738,7 @@ class Subscription implements ServiceSubscription {
         const { service, url } = endpoint
         if (this.excludedEndpoints?.has(url)) continue
         const key = JSON.stringify([
-          url,
+          source.registryId, url,
           service.name,
           service.group,
           service.version,
@@ -670,17 +746,17 @@ class Subscription implements ServiceSubscription {
         ])
         const stale = source.isStale(endpoint)
         if (stale && endpoints.get(key)?.stale === false) continue
-        endpoints.set(key, { endpoint, stale })
+        endpoints.set(key, {
+          endpoint: source.registryId === undefined
+            ? endpoint
+            : { ...endpoint, registryId: source.registryId, registryStale: stale },
+          stale
+        })
       }
     }
-    this.endpoints = Array.from(endpoints.values(), ({ endpoint }) => endpoint)
-    for (const listener of this.listeners) {
-      try {
-        listener(this.endpoints)
-      } catch (error) {
-        this.onError(error)
-      }
-    }
+    const candidates = Array.from(endpoints.values(), ({ endpoint }) => endpoint)
+    // Apply governance after deduplication, before connections, routing and pinning.
+    this.replace(this.overrides ? this.overrides.project(candidates) : candidates)
   }
 }
 
@@ -708,6 +784,7 @@ class SourceSubscription {
   private readonly staleApps = new Set<string>()
   private mappingStale = false
   private stopMapping?: StopWatching
+  private stopPrefetch?: StopWatching
   private update?: () => void
   private closed = false
 
@@ -727,7 +804,9 @@ class SourceSubscription {
       app: string,
       revision: string,
       listener: MetadataListener
-    ) => MetadataWatch
+    ) => MetadataWatch,
+    readonly registryId?: string,
+    private readonly cache?: DiscoveryCache
   ) {}
 
   start(update: () => void): void {
@@ -735,9 +814,30 @@ class SourceSubscription {
     if (this.apps) {
       this.setApps(this.apps)
     } else {
-      this.stopMapping = this.watchMapping((value, stale) =>
+      // A cached mapping may warm a shared watch, never authorize a provider.
+      const apps = this.cache?.mapping(this.service.name)
+      if (apps?.length) {
+        const stops: StopWatching[] = []
+        const timer = setTimeout(() => this.stopPrefetch?.(), this.options.metadataTimeoutMs).unref()
+        this.stopPrefetch = () => {
+          clearTimeout(timer)
+          for (const stop of stops) stop()
+          this.stopPrefetch = undefined
+        }
+        for (const app of apps) {
+          try {
+            stops.push(this.watchInstances(app, () => undefined))
+          } catch (error) {
+            this.options.onError(error)
+          }
+        }
+      }
+      this.stopMapping = this.watchMapping((value, stale) => {
+        if (this.closed) return
+        if (!stale) this.cache?.saveMapping(this.service.name, value)
         this.setApps(value, stale)
-      )
+        this.stopPrefetch?.()
+      })
     }
   }
 
@@ -750,6 +850,7 @@ class SourceSubscription {
   close(): void {
     this.closed = true
     this.stopMapping?.()
+    this.stopPrefetch?.()
     for (const stop of this.watches.values()) stop()
     this.watches.clear()
     this.staleApps.clear()

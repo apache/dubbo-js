@@ -39,9 +39,18 @@ declare module "hessian.js" {
       skip(bytes: number): void;
     };
     protected _addRef(value: object): void;
+    protected readonly classes: Array<{ name: string; fields: string[] }>;
+    protected readonly types: string[];
+    protected readonly refId: number;
+    protected readRefId(): number;
+    protected _readFixedLengthItems(length: number, list: unknown[], withType?: boolean): void;
+    protected _readUTF8String(length?: number): string;
     protected _readMap(view: Record<string, unknown>): Record<string, unknown>;
     protected readType(): string;
     read(withType?: boolean): unknown;
+    readString(): string;
+    readBytes(): Buffer;
+    readInt(): number;
     readLong(): number | string | bigint;
   }
 }
