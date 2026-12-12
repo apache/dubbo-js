@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { Code, DubboError } from "@apachedubbo/dubbo";
 import type { Interceptor, Transport } from "@apachedubbo/dubbo";
-import type { Compression } from "@apachedubbo/dubbo/protocol";
+import {
+  type Compression,
+  type GrpcContentType,
+  resolveTransportFormat,
+} from "@apachedubbo/dubbo/protocol";
 import { createTransport } from "@apachedubbo/dubbo/protocol-grpc";
 import type {
   BinaryReadOptions,
@@ -28,7 +33,7 @@ import {
 } from "./node-transport-options.js";
 
 /**
- * Options used to configure the gRPC-web transport.
+ * Options used to configure the gRPC transport.
  *
  * See createGrpcTransport().
  */
@@ -47,10 +52,12 @@ type GrpcTransportOptions = NodeTransportOptions &
     baseUrl: string;
 
     /**
-     * By default, clients use the binary format for gRPC-web, because
-     * not all gRPC-web implementations support JSON.
+     * Defaults to binary Protobuf.
      */
     useBinaryFormat?: boolean;
+
+    /** Select the message format and validate successful response headers. */
+    contentType?: GrpcContentType;
 
     /**
      * Interceptors that should be applied to all calls running through
@@ -124,7 +131,11 @@ type GrpcTransportOptions = NodeTransportOptions &
  * or `http2` module.
  */
 export function createGrpcTransport(options: GrpcTransportOptions): Transport {
-  return createTransport(validateNodeTransportOptions(options));
+  const format = resolveTransportFormat("grpc", options, true);
+  if (format.explicitContentType && options.httpVersion !== "2") {
+    throw new DubboError("gRPC contentType requires HTTP/2", Code.InvalidArgument);
+  }
+  return createTransport({ ...validateNodeTransportOptions(options), ...format });
 }
 
 export type TripleTransportOptions = Omit<
@@ -132,11 +143,11 @@ export type TripleTransportOptions = Omit<
   "httpVersion" | "useBinaryFormat"
 >;
 
-/** Create the HTTP/2 Protobuf transport used by Apache Dubbo Java Triple. */
+/** Create the HTTP/2 Triple transport. The default is binary Protobuf. */
 export function createTripleTransport(options: TripleTransportOptions): Transport {
   return createGrpcTransport({
     ...options,
     httpVersion: "2",
-    useBinaryFormat: true,
+    ...(options.contentType === undefined ? { useBinaryFormat: true } : {}),
   });
 }

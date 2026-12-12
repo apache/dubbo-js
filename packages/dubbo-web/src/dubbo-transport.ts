@@ -33,6 +33,14 @@ import type {
 } from "@apachedubbo/dubbo";
 import { appendHeaders, Code, DubboError } from "@apachedubbo/dubbo";
 import {
+  checkContentType,
+  checkUserContentType,
+  resolveTransportFormat,
+  type UnaryContentType,
+  type TripleCodec,
+  registerTripleCodecs,
+  requireTripleCodec,
+  codecSerializers,
   createClientMethodSerializers,
   createConsumerCallMetrics,
   type CommonTransportOptions,
@@ -60,6 +68,7 @@ import {
   openFetchEnvelopeReader,
   validateFetchResponse,
 } from "./fetch-body.js";
+import type { CallOptions } from "@apachedubbo/dubbo";
 import type { TripleClientServiceOptions } from '@apachedubbo/dubbo/protocol-triple';
 
 /**
@@ -90,6 +99,10 @@ export interface DubboTransportOptions {
    * By default, dubbo-web clients use the JSON format.
    */
   useBinaryFormat?: boolean;
+
+  /** Explicit bare HTTP format for unary methods only. */
+  contentType?: UnaryContentType;
+  codecs?: readonly TripleCodec[];
 
   /**
    * Controls what the fetch client will do with credentials, such as
@@ -150,7 +163,11 @@ export function createDubboTransport(
 ): Transport {
   assertFetchApi();
   const metrics = createConsumerCallMetrics(options.observableOptions, "connect");
-  const useBinaryFormat = options.useBinaryFormat ?? false;
+  const defaults = resolveTransportFormat(
+    "http", options, false
+  );
+  const codecs = registerTripleCodecs(options.codecs);
+  if (defaults.customContentType) requireTripleCodec(codecs, defaults.customContentType);
   const fetch = options.fetch ?? globalThis.fetch;
   const boundUnaryResponse = options.readMaxBytes !== undefined;
   const limits = validateReadWriteMaxBytes(
@@ -190,17 +207,28 @@ export function createDubboTransport(
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
       message: PartialMessage<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<UnaryResponse<I, O>> {
+      const { useBinaryFormat, explicitContentType, customContentType: custom } = call?.contentType === undefined
+        ? defaults : resolveTransportFormat("http", call, defaults.useBinaryFormat);
       // Native Fetch connects a pending body read to the request signal.
       // With a custom implementation, manage the reader when the call can end early.
       const useBodyReader =
-        boundUnaryResponse ||
+        !!custom || boundUnaryResponse ||
         (options.fetch !== undefined &&
           (signal !== undefined ||
             timeoutMs !== undefined ||
             Boolean(options.interceptors?.length)));
-      const { normalize, serialize, parse } = createClientMethodSerializers(
+      if (explicitContentType) checkUserContentType("http", header, useBinaryFormat, custom);
+      const customSerializers = custom && codecSerializers(method, requireTripleCodec(codecs, custom), limits);
+      const headers = requestHeader(method.kind, useBinaryFormat, timeoutMs, header, serviceOptions);
+      if (custom) headers.set("content-type", custom);
+      const { normalize, serialize, parse } = customSerializers ? {
+        normalize: (input: PartialMessage<I>) => input instanceof method.I ? input : new method.I(input),
+        serialize: customSerializers.getI(true).serialize,
+        parse: customSerializers.getO(true).parse,
+      } : createClientMethodSerializers(
         method,
         useBinaryFormat,
         options.jsonOptions,
@@ -222,19 +250,16 @@ export function createDubboTransport(
             redirect: "error",
             mode: "cors",
           },
-          header: requestHeader(
-            method.kind,
-            useBinaryFormat,
-            timeoutMs,
-            header,
-            serviceOptions
-          ),
+          header: headers,
           message: normalize(message),
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
+          if (explicitContentType) {
+            checkContentType("http", req.header, useBinaryFormat, "request", custom);
+          }
           const useGet =
-            options.useHttpGet === true &&
+            !custom && options.useHttpGet === true &&
             method.idempotency === MethodIdempotency.NoSideEffects;
           let body: BodyInit | null = null;
           if (useGet) {
@@ -255,7 +280,13 @@ export function createDubboTransport(
           const { isUnaryError, unaryError } = validateFetchResponse(
             response,
             req.signal,
-            (status, headers) => validateResponse(method.kind, status, headers)
+            (status, headers) => {
+              const result = validateResponse(method.kind, status, headers);
+              if (explicitContentType && !result.isUnaryError) {
+                checkContentType("http", headers, useBinaryFormat, "response", custom);
+              }
+              return result;
+            }
           );
           if (isUnaryError) {
             throw errorFromJson(
@@ -299,8 +330,14 @@ export function createDubboTransport(
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
       input: AsyncIterable<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<StreamResponse<I, O>> {
+      const { useBinaryFormat, explicitContentType } = call?.contentType === undefined
+        ? defaults : resolveTransportFormat("http", call, defaults.useBinaryFormat);
+      if (explicitContentType) {
+        throw new DubboError("bare HTTP contentType requires a unary method", Code.InvalidArgument);
+      }
       const codec = createServerStreamingCodec(method, useBinaryFormat, options, limits);
 
       async function* parseResponseBody(

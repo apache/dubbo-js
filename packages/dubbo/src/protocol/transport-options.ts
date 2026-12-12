@@ -18,6 +18,8 @@ import type {
   JsonReadOptions,
   JsonWriteOptions,
 } from "@bufbuild/protobuf";
+import type { TripleCodec } from "./triple-codec.js";
+import type { CustomContentType } from "./content-type.js";
 import type { UniversalClientFn } from "./universal.js";
 import type { Interceptor } from "../interceptor.js";
 import type { Compression } from "./compression.js";
@@ -49,6 +51,10 @@ export interface CommonTransportOptions {
    * not all gRPC-web implementations support JSON.
    */
   useBinaryFormat: boolean;
+  /** Explicit media selection enables strict request and response checks. */
+  explicitContentType?: boolean;
+  customContentType?: CustomContentType;
+  codecs?: readonly TripleCodec[];
 
   /**
    * Interceptors that should be applied to all calls running through

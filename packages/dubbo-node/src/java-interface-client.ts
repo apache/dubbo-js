@@ -13,11 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { MethodKind, proto3, ScalarType } from "@bufbuild/protobuf";
+import { MethodKind, proto3, ScalarType, StringValue } from "@bufbuild/protobuf";
 import { appendHeaders, Code, DubboError } from "@apachedubbo/dubbo";
 import type { CallOptions } from "@apachedubbo/dubbo";
 import {
   checkCallSignal,
+  isWrapperType,
+  wrapperMedia,
+  type WrapperContentType,
   createAsyncIterable,
   createCallDeadlineSignal,
   createConsumerCallMetrics,
@@ -90,15 +93,20 @@ export type JavaInterfaceClientOptions = {
   /** @private Observe native transport dispatch for a managed reference. */
   dispatch?: ClientRequestDispatch;
 } & (
-  | {
-      encoding: "http-json";
+  | (({ encoding: "http-json"; contentType?: "application/json" }
+    | { encoding?: never; contentType: "application/json" }) & {
       nodeOptions?: Extract<
         NodeTransportOptions,
         { httpVersion: "1.1" }
       >["nodeOptions"];
-    }
-  | (TripleTransportOptions & {
-      encoding: "wrapper";
+    })
+  | (Omit<TripleTransportOptions, "contentType"> & ({
+      encoding: "wrapper"; contentType?: WrapperContentType | "application/grpc" | "application/grpc+proto";
+    } | {
+      encoding?: "wrapper"; contentType: WrapperContentType | "application/grpc" | "application/grpc+proto";
+    } | {
+      encoding?: "grpc-json"; contentType: "application/grpc+json";
+    }) & {
       serialization?: "hessian2";
       hessian?: HessianDecodeLimits;
     })
@@ -155,19 +163,40 @@ const ResponseWrapper = proto3.makeMessageType(
 const HESSIAN_WIRE_NAME = "hessian4";
 const JAVA_EXCEPTION_HEADER = "tri-exception-code";
 
+/** The gRPC transport frames these strings as JSON values without ProtoJSON quoting. */
+class JavaJson extends StringValue {
+  override toJsonString() { return this.value; }
+  static override fromJsonString(value: string) { return new JavaJson({ value }); }
+}
+
+function javaJson(values: unknown[]) {
+  return JSON.stringify(values.length === 1 ? values[0] : values,
+    (_key: string, value: unknown) => typeof value === "bigint" ? toLong(value).toString() : value);
+}
+
+export function javaEncoding(options: { encoding?: string; contentType?: string }) {
+  const type = options.contentType;
+  const inferred = type === "application/json" ? "http-json"
+    : type === "application/grpc+json" ? "grpc-json"
+    : isWrapperType(type ?? null) || type === "application/grpc" || type === "application/grpc+proto"
+      ? "wrapper" : undefined;
+  if (type !== undefined && (!inferred || (options.encoding && options.encoding !== inferred)))
+    throw new DubboError("Java encoding conflicts with contentType", Code.InvalidArgument);
+  if (inferred) return inferred;
+  if (options.encoding === "wrapper" || options.encoding === "http-json") return options.encoding;
+  throw new DubboError("unsupported Java interface encoding", Code.InvalidArgument);
+}
+
 /** Create a direct Node.js client for a Dubbo Java interface. */
 export function createJavaInterfaceClient<Methods extends JavaMethods>(
   service: JavaInterface<Methods>,
   options: JavaInterfaceClientOptions
 ): JavaInterfaceClient<Methods> {
-  if (options.encoding !== "http-json" && options.encoding !== "wrapper") {
-    throw new DubboError(
-      "unsupported Java interface encoding",
-      Code.InvalidArgument
-    );
-  }
+  javaEncoding(options);
+  if (options.encoding === undefined && options.contentType === "application/json")
+    return createJavaInterfaceClient(service, { ...options, encoding: "http-json" });
   if (
-    options.encoding === "wrapper" &&
+    options.encoding !== "http-json" &&
     options.serialization !== undefined &&
     options.serialization !== "hessian2"
   ) {
@@ -176,11 +205,11 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
       Code.Unimplemented
     );
   }
-  if (options.encoding === "wrapper" && options.hessian) hessianLimits(options.hessian);
+  if (options.encoding !== "http-json" && options.hessian) hessianLimits(options.hessian);
   const serviceType = { typeName: service.name, methods: {} };
   const metrics = createConsumerCallMetrics(
     options.observableOptions,
-    options.encoding === "wrapper" ? "grpc" : "connect"
+    options.encoding === "http-json" ? "connect" : "grpc"
   );
   const serviceOptions = {
     serviceGroup: options.group,
@@ -193,9 +222,10 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
     0
   );
   const transport =
-    options.encoding === "wrapper"
+    options.encoding !== "http-json"
       ? createTripleTransport({
           ...options,
+          contentType: undefined,
           observableOptions: undefined,
           readMaxBytes: limits.readMaxBytes,
           writeMaxBytes: limits.writeMaxBytes,
@@ -261,7 +291,28 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
       signal: AbortSignal
     ): Promise<unknown> {
       let value: unknown;
-      if (transport) {
+      const requested = call?.contentType ?? options.contentType;
+      const mode = requested === undefined ? options.encoding : javaEncoding({ contentType: requested });
+      if ((mode === "http-json") !== !!http)
+        throw new DubboError("call contentType conflicts with Java HTTP version", Code.InvalidArgument);
+      if (transport && mode === "grpc-json") {
+        if (Object.values(service.methods).filter(m => m.method === descriptor.method).length > 1)
+          throw new DubboError("Java JSON requires a unique method", Code.InvalidArgument);
+        const response = await transport.unary(
+          serviceType, { ...method, I: JavaJson, O: JavaJson }, signal, timeoutMs, call?.headers,
+          { value: javaJson(values) }, serviceOptions, { contentType: "application/grpc+json" }
+        );
+        checkCallSignal(signal);
+        call?.onHeader?.(response.header);
+        call?.onTrailer?.(response.trailer);
+        try {
+          value = parse(response.message.value, null, parseJavaNumber);
+        } catch (reason) {
+          throw new DubboError("invalid Java JSON reply", Code.DataLoss, undefined, undefined, reason);
+        }
+        if (descriptor.returnType === "void" && value !== null)
+          throw new DubboError("expected null for a Java void reply", Code.DataLoss);
+      } else if (transport) {
         const response = await transport.unary(
           serviceType,
           method,
@@ -279,7 +330,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
             ),
             argTypes: [...descriptor.parameterTypes],
           },
-          serviceOptions
+          { ...serviceOptions, javaWrapper: wrapperMedia(requested) }
         );
         checkCallSignal(signal);
         call?.onHeader?.(response.header);
@@ -306,7 +357,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
           value = decodeHessian(
             response.message.data,
             isJavaException ? undefined : descriptor.returnSchema,
-            options.encoding === "wrapper" ? options.hessian : undefined
+            "hessian" in options ? options.hessian : undefined
           );
         } catch (reason) {
           if (reason instanceof DubboError)
@@ -342,12 +393,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
             serviceOptions
           );
           // Dubbo decodes a single parameter as the entire HTTP body first.
-          const json = JSON.stringify(
-            values.length === 1 ? values[0] : values,
-            (_key: string, value: unknown) =>
-              typeof value === "bigint" ? toLong(value).toString() : value
-          );
-          const body = new TextEncoder().encode(json);
+          const body = new TextEncoder().encode(javaJson(values));
           if (body.length > limits.writeMaxBytes) {
             throw new DubboError(
               "Java request exceeds writeMaxBytes",

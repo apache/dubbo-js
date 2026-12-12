@@ -12,15 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { StringValue } from "@bufbuild/protobuf";
+import { MethodKind, StringValue } from "@bufbuild/protobuf";
 import type { Serialization } from "./serialization.js";
 import {
   createBinarySerialization,
+  createClientSerializationCache,
   createJsonSerialization,
   getJsonOptions,
   limitSerialization,
 } from "./serialization.js";
 import { DubboError } from "../dubbo-error.js";
+
+describe("transport serialization cache", () => {
+  const method = { name: "Echo", kind: MethodKind.Unary, I: StringValue, O: StringValue } as const;
+  const limits = { readMaxBytes: 100, writeMaxBytes: 100 };
+  const message = new StringValue({ value: "hello" });
+
+  it("creates only the selected formats and keeps binary and JSON independent", () => {
+    let reads = 0;
+    const lookup = createClientSerializationCache({
+      ...limits,
+      jsonOptions: { get ignoreUnknownFields() { reads++; return true; } },
+    });
+    const binary = lookup(method).getI(true);
+    expect(reads).toBe(0);
+    const json = lookup(method).getI(false);
+    expect(reads).toBe(1);
+    expect(lookup(method).getI(false)).toBe(json);
+    expect(lookup(method).getI(true)).toBe(binary);
+    expect(binary.serialize(message)).toEqual(message.toBinary());
+    expect(lookup(method).getO(false).parse(json.serialize(message))).toEqual(message);
+    expect(lookup(method).getO(true).parse(binary.serialize(message))).toEqual(message);
+  });
+
+  it("isolates limits between transports and descriptors with the same name", () => {
+    const a = createClientSerializationCache(limits);
+    const b = createClientSerializationCache({ readMaxBytes: 1, writeMaxBytes: 1 });
+    expect(a(method)).not.toBe(a({ ...method }));
+    for (const binary of [true, false]) {
+      const bytes = a(method).getI(binary).serialize(message);
+      expect(() => b(method).getI(binary).serialize(message)).toThrow();
+      expect(() => b(method).getO(binary).parse(bytes)).toThrow();
+      expect(a(method).getO(binary).parse(bytes)).toEqual(message);
+    }
+  });
+});
 
 describe("createBinarySerialization()", function () {
   const goldenMessage = new StringValue({ value: "abc" });

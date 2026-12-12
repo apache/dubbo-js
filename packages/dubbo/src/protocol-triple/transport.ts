@@ -19,9 +19,12 @@ import type {
   PartialMessage,
   ServiceType,
 } from "@bufbuild/protobuf";
+import { registerTripleCodecs, requireTripleCodec, codecSerializers } from "../protocol/triple-codec.js";
 import { MethodIdempotency } from "@bufbuild/protobuf";
 import { requestHeaderWithCompression } from "./request-header.js";
 import { headerUnaryContentLength, headerUnaryEncoding } from "./headers.js";
+import type { CallOptions } from "../call-options.js";
+import { resolveTransportFormat, checkContentType, checkUserContentType } from "../protocol/content-type.js";
 import { validateResponseWithCompression } from "./validate-response.js";
 import { trailerDemux } from "./trailer-mux.js";
 import { errorFromJsonBytes } from "./error-json.js";
@@ -58,14 +61,17 @@ import {
 } from "../protocol/compression.js";
 import { runUnaryCall, runStreamingCall } from "../protocol/run-call.js";
 import { createConsumerCallMetrics } from "../protocol/rpc-metrics.js";
-import { createMethodSerializationLookup } from "../protocol/serialization.js";
+import { createClientSerializationCache } from "../protocol/serialization.js";
 import type { Transport } from "../transport.js";
 import type { TripleClientServiceOptions } from './client-service-options.js';
 /**
  * Create a Transport for the Connect protocol.
  */
-export function createTransport(opt: CommonTransportOptions): Transport {
-  const metrics = createConsumerCallMetrics(opt.observableOptions, "connect");
+export function createTransport(defaults: CommonTransportOptions): Transport {
+  const serializers = createClientSerializationCache(defaults);
+  const codecs = registerTripleCodecs(defaults.codecs);
+  if (defaults.customContentType) requireTripleCodec(codecs, defaults.customContentType);
+  const metrics = createConsumerCallMetrics(defaults.observableOptions, "connect");
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -77,14 +83,21 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
       message: PartialMessage<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<UnaryResponse<I, O>> {
-      const serialization = createMethodSerializationLookup(
-        method,
-        opt.binaryOptions,
-        opt.jsonOptions,
-        opt
+      const opt = call?.contentType === undefined ? defaults : {
+        ...defaults, customContentType: undefined, ...resolveTransportFormat("http", call, defaults.useBinaryFormat),
+      };
+      const custom = opt.customContentType;
+      if (opt.explicitContentType) {
+        checkUserContentType("http", header, opt.useBinaryFormat, custom);
+      }
+      const serialization = custom ? codecSerializers(method, requireTripleCodec(codecs, custom), opt) : serializers(method);
+      const headers = requestHeaderWithCompression(
+        method.kind, opt.useBinaryFormat, timeoutMs, header, opt.acceptCompression, opt.sendCompression, serviceOptions
       );
+      if (custom) headers.set("content-type", custom);
       return await runUnaryCall<I, O>({
         interceptors: opt.interceptors,
         signal,
@@ -95,20 +108,15 @@ export function createTransport(opt: CommonTransportOptions): Transport {
           method,
           url: createMethodUrl(opt.baseUrl, service, method),
           init: {},
-          header: requestHeaderWithCompression(
-            method.kind,
-            opt.useBinaryFormat,
-            timeoutMs,
-            header,
-            opt.acceptCompression,
-            opt.sendCompression,
-            serviceOptions
-          ),
+          header: headers,
           message:
             message instanceof method.I ? message : new method.I(message),
         },
         onComplete: metrics?.(service.typeName, method.name, serviceOptions),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
+          if (opt.explicitContentType) {
+            checkContentType("http", req.header, opt.useBinaryFormat, "request", custom);
+          }
           let requestBody = serialization
             .getI(opt.useBinaryFormat)
             .serialize(req.message);
@@ -126,7 +134,7 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             req.header.delete(headerUnaryEncoding);
           }
           const useGet =
-            opt.useHttpGet === true &&
+            !custom && opt.useHttpGet === true &&
             method.idempotency === MethodIdempotency.NoSideEffects;
           let body: AsyncIterable<Uint8Array> | undefined;
           if (useGet) {
@@ -153,6 +161,9 @@ export function createTransport(opt: CommonTransportOptions): Transport {
               universalResponse.status,
               universalResponse.header
             );
+          if (opt.explicitContentType && !isUnaryError) {
+            checkContentType("http", universalResponse.header, opt.useBinaryFormat, "response", custom);
+          }
           const [header, trailer] = trailerDemux(universalResponse.header);
           let responseBody = await pipeTo(
             universalResponse.body,
@@ -201,14 +212,16 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
       input: AsyncIterable<I>,
-      serviceOptions?: TripleClientServiceOptions
+      serviceOptions?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<StreamResponse<I, O>> {
-      const serialization = createMethodSerializationLookup(
-        method,
-        opt.binaryOptions,
-        opt.jsonOptions,
-        opt
-      );
+      const opt = call?.contentType === undefined ? defaults : {
+        ...defaults, ...resolveTransportFormat("http", call, defaults.useBinaryFormat),
+      };
+      if (opt.explicitContentType) {
+        throw new DubboError("bare HTTP contentType requires a unary method", Code.InvalidArgument);
+      }
+      const serialization = serializers(method);
       const endStreamSerialization = createEndStreamSerialization(
         opt.jsonOptions
       );

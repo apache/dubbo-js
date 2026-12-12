@@ -11,6 +11,9 @@ export type TripleClientServiceOptions = {
       */
   serviceVersion?: string;
 
+  /** @private Only for a pre-bound Java interface request with a Hessian2 Wrapper. */
+  javaWrapper?: "application/triple+wrapper" | "application/triple+hessian2";
+
   /**
     * The Dubbo framework supports a service isolation mechanism based on groups and versions,
     * so the Triple protocol introduces tri-service-group and tri-service-version support.

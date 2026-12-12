@@ -37,7 +37,7 @@ export function servicePath(path: string, context?: string): string {
 
 /** Dubbo Java's default REST mapping and TriplePathResolver do not use the same path. */
 export function javaServicePath(
-  name: string, path: string, encoding: 'wrapper' | 'http-json'
+  name: string, path: string, encoding: 'wrapper' | 'http-json' | 'grpc-json'
 ): string {
   if (!path || path === name) return name
   if (encoding === 'http-json')

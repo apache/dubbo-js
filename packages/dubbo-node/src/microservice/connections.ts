@@ -32,6 +32,8 @@ import type { RequestOptions } from 'node:https'
 import { urlToHttpOptions } from 'node:url'
 import { Code, DubboError } from '@apachedubbo/dubbo'
 import type { Transport } from '@apachedubbo/dubbo'
+import { createDubboTransport } from '../dubbo-transport.js'
+import { isCustomType, type TripleCodec, type CustomContentType, type IdlContentType, type UnaryContentType } from '@apachedubbo/dubbo/protocol'
 import { createTripleTransport } from '../grpc-transport.js'
 import type { TripleTransportOptions } from '../grpc-transport.js'
 import { connectionSetupErrorCodes, Http2ResponseStartedError, Http2SessionClosedError } from '../node-error.js'
@@ -898,6 +900,9 @@ export class Connection {
   readonly ownerKey: string
   readonly manager: Http2SessionManager
   readonly transport: Transport
+  private readonly httpTransports = new Map<UnaryContentType, Transport>()
+  private binaryTransport?: Transport
+  private jsonTransport?: Transport
   readonly httpAgent?: HttpAgent
   readonly httpOptions?: HttpJsonOptions
   active = 0
@@ -990,11 +995,40 @@ export class Connection {
       },
       onRequestAvailable
     )
-    this.transport = createTripleTransport({
-      baseUrl: url,
+    this.transport = this.createTransport()
+  }
+
+  // Share the physical session and its flow control, never the format of an
+  // in-flight call. Keep the legacy response policy separate from explicit modes.
+  transportFor(contentType?: IdlContentType, codecs?: ReadonlyMap<CustomContentType, TripleCodec>): Transport {
+    if (contentType === undefined) return this.transport
+    if (contentType === 'application/json' || contentType === 'application/proto' || isCustomType(contentType)) {
+      let transport = this.httpTransports.get(contentType)
+      if (!transport) {
+        transport = createDubboTransport({
+          baseUrl: this.url, contentType, codecs: codecs && [...codecs.values()],
+          ...(this.httpOptions
+            ? { httpVersion: '1.1' as const, nodeOptions: this.httpOptions }
+            : { httpVersion: '2' as const, sessionManager: this.manager }),
+          readMaxBytes: this.options.readMaxBytes ?? 4 * 1024 * 1024,
+          writeMaxBytes: this.options.writeMaxBytes ?? 4 * 1024 * 1024
+        })
+        this.httpTransports.set(contentType, transport)
+      }
+      return transport
+    }
+    if (contentType === 'application/grpc+json')
+      return this.jsonTransport ??= this.createTransport(contentType)
+    return this.binaryTransport ??= this.createTransport('application/grpc+proto')
+  }
+
+  private createTransport(contentType?: TripleTransportOptions['contentType']) {
+    return createTripleTransport({
+      baseUrl: this.url,
+      contentType,
       sessionManager: this.manager,
-      readMaxBytes: options.readMaxBytes ?? 4 * 1024 * 1024,
-      writeMaxBytes: options.writeMaxBytes ?? 4 * 1024 * 1024
+      readMaxBytes: this.options.readMaxBytes ?? 4 * 1024 * 1024,
+      writeMaxBytes: this.options.writeMaxBytes ?? 4 * 1024 * 1024
     })
   }
 

@@ -12,29 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { connect, unary, streaming } from "../protocol/content-type.js";
+
 /**
  * Regular Expression that matches any valid Connect Content-Type header value.
  *
  * @private Internal code, does not follow semantic versioning.
  */
-export const contentTypeRegExp =
-  /^application\/(connect\+)?(?:(json)(?:; ?charset=utf-?8)?|(proto))$/i;
+export const contentTypeRegExp = connect;
 
 /**
  * Regular Expression that matches a Connect unary Content-Type header value.
  *
  * @private Internal code, does not follow semantic versioning.
  */
-export const contentTypeUnaryRegExp =
-  /^application\/(?:json(?:; ?charset=utf-?8)?|proto)$/i;
+export const contentTypeUnaryRegExp = unary;
 
 /**
  * Regular Expression that matches a Connect streaming Content-Type header value.
  *
  * @private Internal code, does not follow semantic versioning.
  */
-export const contentTypeStreamRegExp =
-  /^application\/connect\+?(?:json(?:; ?charset=utf-?8)?|proto)$/i;
+export const contentTypeStreamRegExp = streaming;
 
 export const contentTypeUnaryProto = "application/proto";
 export const contentTypeUnaryJson = "application/json";

@@ -106,6 +106,16 @@ export function normalizeMerger(setting?: ResultMerger | string): ActiveMerger |
 }
 export type MergeErrors = 'fail' | 'skip'
 
+/** Check the same group/version identity used by groupTargets, before dispatch. */
+export function missingMediaGroup(routed: readonly ServiceEndpoint[], compatible: readonly ServiceEndpoint[], registryId?: string) {
+  const groups = new Set<string>()
+  for (const endpoint of compatible) {
+    if (registryId === undefined || endpoint.registryId === registryId) groups.add(serviceKey(endpoint.service))
+  }
+  return routed.some(endpoint =>
+    (registryId === undefined || endpoint.registryId === registryId) && !groups.has(serviceKey(endpoint.service)))
+}
+
 /** Each service group/version is a logical target, even if two share one origin. */
 export function groupTargets(eligible: readonly ServiceEndpoint[],
   pick: (choices: readonly ServiceEndpoint[], attempt: number) => ServiceEndpoint, all: boolean) {

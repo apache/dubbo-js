@@ -19,6 +19,7 @@ import {
   createMethodImplSpec,
   createServiceImplSpec,
 } from "./implementation.js";
+import { intersectContentTypes } from "./protocol/content-type.js";
 import type { MethodImpl, ServiceImpl } from "./implementation.js";
 import { createHandlerFactory as handlerFactoryGrpcWeb } from "./protocol-grpc-web/handler-factory.js";
 import { createHandlerFactory as handlerFactoryGrpc } from "./protocol-grpc/handler-factory.js";
@@ -121,11 +122,11 @@ export function createDubboRouter(
   return {
     handlers,
     service(service, implementation, options) {
-      const { protocols } = whichProtocols(options, base);
+      const { protocols, options: resolved } = whichProtocols(options, base);
       handlers.push(
         ...(createUniversalServiceHandlers(
           createServiceImplSpec(service, implementation),
-          protocols
+          protocols, resolved.contentTypes
         )).map((item: UniversalHandler): UniversalHandler & ExpandHandler => {
             return Object.assign(item, {
               serviceVersion: options?.serviceVersion ?? '',
@@ -136,11 +137,11 @@ export function createDubboRouter(
       return this;
     },
     rpc(service, method, implementation, options) {
-      const { protocols } = whichProtocols(options, base);
+      const { protocols, options: resolved } = whichProtocols(options, base);
       handlers.push(
         Object.assign(createUniversalMethodHandler(
           createMethodImplSpec(service, method, implementation),
-          protocols
+          protocols, resolved.contentTypes
         ), {
           serviceVersion: options?.serviceVersion ?? '',
           serviceGroup: options?.serviceGroup ?? ''
@@ -158,7 +159,10 @@ function whichProtocols(
   if (base && !options) {
     return base;
   }
-  const merged = { ...base?.options, ...options };
+  const merged = {
+    ...base?.options, ...options,
+    contentTypes: intersectContentTypes(base?.options.contentTypes, options?.contentTypes),
+  };
   const opt: DubboRouterOptions = {
     ...merged,
     ...validateUniversalHandlerOptions(merged),

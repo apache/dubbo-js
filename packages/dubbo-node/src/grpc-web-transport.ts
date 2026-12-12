@@ -13,7 +13,11 @@
 // limitations under the License.
 
 import type { Interceptor, Transport } from "@apachedubbo/dubbo";
-import type { Compression } from "@apachedubbo/dubbo/protocol";
+import {
+  type Compression,
+  type GrpcWebContentType,
+  resolveTransportFormat,
+} from "@apachedubbo/dubbo/protocol";
 import { createTransport } from "@apachedubbo/dubbo/protocol-grpc-web";
 import type {
   BinaryReadOptions,
@@ -51,6 +55,9 @@ type GrpcWebTransportOptions = NodeTransportOptions &
      * not all gRPC-web implementations support JSON.
      */
     useBinaryFormat?: boolean;
+
+    /** Select the message format and validate successful response headers. */
+    contentType?: GrpcWebContentType;
 
     /**
      * Interceptors that should be applied to all calls running through
@@ -126,5 +133,6 @@ type GrpcWebTransportOptions = NodeTransportOptions &
 export function createGrpcWebTransport(
   options: GrpcWebTransportOptions
 ): Transport {
-  return createTransport(validateNodeTransportOptions(options));
+  const format = resolveTransportFormat("grpc-web", options, true);
+  return createTransport({ ...validateNodeTransportOptions(options), ...format });
 }

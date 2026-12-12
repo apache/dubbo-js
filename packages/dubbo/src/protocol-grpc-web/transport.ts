@@ -21,6 +21,9 @@ import type {
 } from "@bufbuild/protobuf";
 import { validateTrailer } from "../protocol-grpc/validate-trailer.js";
 import { requestHeaderWithCompression } from "./request-header.js";
+import type { TripleClientServiceOptions } from "../protocol-triple/client-service-options.js";
+import type { CallOptions } from "../call-options.js";
+import { resolveTransportFormat, checkContentType, checkUserContentType } from "../protocol/content-type.js";
 import { validateResponseWithCompression } from "./validate-response.js";
 import { createTrailerSerialization, trailerFlag } from "./trailer.js";
 import { Code } from "../code.js";
@@ -47,15 +50,16 @@ import { createMethodUrl } from "../protocol/create-method-url.js";
 import { compressedFlag } from "../protocol/compression.js";
 import { runUnaryCall, runStreamingCall } from "../protocol/run-call.js";
 import { createConsumerCallMetrics } from "../protocol/rpc-metrics.js";
-import { createMethodSerializationLookup } from "../protocol/serialization.js";
+import { createClientSerializationCache } from "../protocol/serialization.js";
 import type { CommonTransportOptions } from "../protocol/transport-options.js";
 import type { Transport } from "../transport.js";
 
 /**
  * Create a Transport for the gRPC-web protocol.
  */
-export function createTransport(opt: CommonTransportOptions): Transport {
-  const metrics = createConsumerCallMetrics(opt.observableOptions, "grpc-web");
+export function createTransport(defaults: CommonTransportOptions): Transport {
+  const serializers = createClientSerializationCache(defaults);
+  const metrics = createConsumerCallMetrics(defaults.observableOptions, "grpc-web");
   return {
     async unary<
       I extends Message<I> = AnyMessage,
@@ -66,14 +70,17 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      message: PartialMessage<I>
+      message: PartialMessage<I>,
+      _service?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<UnaryResponse<I, O>> {
-      const serialization = createMethodSerializationLookup(
-        method,
-        opt.binaryOptions,
-        opt.jsonOptions,
-        opt
-      );
+      const opt = call?.contentType === undefined ? defaults : {
+        ...defaults, ...resolveTransportFormat("grpc-web", call, defaults.useBinaryFormat),
+      };
+      if (opt.explicitContentType) {
+        checkUserContentType("grpc-web", header, opt.useBinaryFormat);
+      }
+      const serialization = serializers(method);
       return await runUnaryCall<I, O>({
         interceptors: opt.interceptors,
         signal,
@@ -96,6 +103,9 @@ export function createTransport(opt: CommonTransportOptions): Transport {
         },
         onComplete: metrics?.(service.typeName, method.name),
         next: async (req: UnaryRequest<I, O>): Promise<UnaryResponse<I, O>> => {
+          if (opt.explicitContentType) {
+            checkContentType("grpc-web", req.header, opt.useBinaryFormat, "request");
+          }
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
@@ -123,6 +133,9 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             uRes.status,
             uRes.header
           );
+          if (opt.explicitContentType && !foundStatus) {
+            checkContentType("grpc-web", uRes.header, opt.useBinaryFormat, "response");
+          }
           const { trailer, message } = await pipeTo(
             uRes.body,
             transformSplitEnvelope(opt.readMaxBytes, compressedFlag | trailerFlag),
@@ -209,14 +222,17 @@ export function createTransport(opt: CommonTransportOptions): Transport {
       signal: AbortSignal | undefined,
       timeoutMs: number | undefined,
       header: HeadersInit | undefined,
-      input: AsyncIterable<I>
+      input: AsyncIterable<I>,
+      _service?: TripleClientServiceOptions,
+      call?: CallOptions
     ): Promise<StreamResponse<I, O>> {
-      const serialization = createMethodSerializationLookup(
-        method,
-        opt.binaryOptions,
-        opt.jsonOptions,
-        opt
-      );
+      const opt = call?.contentType === undefined ? defaults : {
+        ...defaults, ...resolveTransportFormat("grpc-web", call, defaults.useBinaryFormat),
+      };
+      if (opt.explicitContentType) {
+        checkUserContentType("grpc-web", header, opt.useBinaryFormat);
+      }
+      const serialization = serializers(method);
       return runStreamingCall<I, O>({
         interceptors: opt.interceptors,
         signal,
@@ -242,6 +258,9 @@ export function createTransport(opt: CommonTransportOptions): Transport {
         },
         onComplete: metrics?.(service.typeName, method.name),
         next: async (req: StreamRequest<I, O>) => {
+          if (opt.explicitContentType) {
+            checkContentType("grpc-web", req.header, opt.useBinaryFormat, "request");
+          }
           const uRes = await opt.httpClient({
             url: req.url,
             method: "POST",
@@ -268,6 +287,9 @@ export function createTransport(opt: CommonTransportOptions): Transport {
             uRes.status,
             uRes.header
           );
+          if (opt.explicitContentType && !foundStatus) {
+            checkContentType("grpc-web", uRes.header, opt.useBinaryFormat, "response");
+          }
           const res: StreamResponse<I, O> = {
             ...req,
             header: uRes.header,

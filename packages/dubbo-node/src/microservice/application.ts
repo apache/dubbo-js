@@ -31,6 +31,15 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Code, DubboError, createPromiseClient, createServiceImplSpec } from '@apachedubbo/dubbo'
 import {
   abortWithReason,
+  checkContentType,
+  methodContentTypes,
+  normalizeContentType,
+  wrapperMedia,
+  wrapperHeader,
+  isCustomType,
+  registerTripleCodecs,
+  requireTripleCodec,
+  type TripleCodec,
   checkCallSignal,
   createConsumerCallMetrics,
   createDeadlineSignalAt,
@@ -40,6 +49,9 @@ import {
 } from '@apachedubbo/dubbo/protocol'
 import type {
   CallCompletion,
+  IdlContentType,
+  ProviderContentType,
+  WrapperContentType,
   ClientRequestDispatch,
   CommonTransportOptions
 } from '@apachedubbo/dubbo/protocol'
@@ -67,7 +79,7 @@ import {
   getNodeErrorProps,
   unwrapNodeErrorChain
 } from '../node-error.js'
-import { createJavaInterfaceClient } from '../java-interface-client.js'
+import { createJavaInterfaceClient, javaEncoding } from '../java-interface-client.js'
 import { hessianLimits } from '../hessian-limits.js'
 import type { HessianDecodeLimits } from '../hessian-options.js'
 import type {
@@ -90,7 +102,7 @@ import { FailbackQueue } from './failback.js'
 import { CallBudget } from './call-budget.js'
 import { CallAdmission } from './call-admission.js'
 import { ServiceActivity } from './service-lifecycle.js'
-import { broadcast, distinctTargets, forking, groupTargets, mergeGroups, mergeValues, normalizeMerger } from './cluster.js'
+import { broadcast, distinctTargets, forking, groupTargets, missingMediaGroup, mergeGroups, mergeValues, normalizeMerger } from './cluster.js'
 import type { ClusterStrategy, MergeErrors, ResultMerger } from './cluster.js'
 import { resolveAuth, runAuth, RpcFilterChain, verifyBasic } from './rpc-filters.js'
 import type { RpcAuth, RpcAuthenticator, RpcAuthHook, RpcFilter } from './rpc-filters.js'
@@ -170,9 +182,12 @@ import type { TlsIdentity } from './tls-server.js'
 import { protocolLimits } from './protocol-limits.js'
 import type { TripleConfig } from './protocol-limits.js'
 import { compareJavaStrings } from './java-interop.js'
+import { mediaParameters, createMediaMatcher, http1Directory, advertisedHttp1Port } from './media-capabilities.js'
 import { isServicePath, javaServicePath, serviceInterface, servicePath } from './service-path.js'
 
 export interface ProtocolConfig {
+  contentType?: IdlContentType
+  contentTypes?: readonly ProviderContentType[]
   name?: 'tri'
   /** Registration default for this listener. An explicit publish option wins. */
   register?: boolean
@@ -188,12 +203,14 @@ export interface ProtocolConfig {
   advertisedHost?: string
   advertisedPort?: number
   advertisedTls?: boolean
-  httpJson?: { port?: number } | false
+  httpJson?: { port?: number; advertisedPort?: number } | false
   tls?: SecureServerOptions
   router?: DubboRouterOptions
 }
 
 export interface ServiceMethodConfig {
+  /** Each service and method can narrow the protocol's set of accepted wire formats. */
+  contentTypes?: readonly ProviderContentType[]
   /** Ordered request filters, with optional reverse-order completion callbacks. */
   filters?: readonly RpcFilter[]
   /** Append handler observers after the application and broader provider scopes. */
@@ -248,6 +265,8 @@ export interface ServiceConfig extends ServiceMethodConfig {
 }
 
 export interface ReferenceMethodConfig {
+  /** Non-default IDL formats require a direct URL with a compatible provider. */
+  contentType?: IdlContentType | WrapperContentType
   /** Report the resolved, redacted policy once per logical call, before dispatch. */
   onSelection?: SelectionListener
   onPolicy?: CallPolicyListener
@@ -300,7 +319,7 @@ export interface ReferenceMethodConfig {
   actives?: number
 }
 
-export interface DubboCallOptions extends CallOptions, Omit<ReferenceMethodConfig, 'actives' | 'validate' | 'cache' | 'fallback'> {
+export interface DubboCallOptions extends Omit<CallOptions, 'contentType'>, Omit<ReferenceMethodConfig, 'actives' | 'validate' | 'cache' | 'fallback'> {
   /** Pin the call to an origin within the current eligible service directory. */
   endpoint?: string
   /** Routing key for consistent hashing. */
@@ -314,6 +333,9 @@ interface DirectoryPolicy {
 }
 
 export interface ReferenceConfig extends ReferenceMethodConfig {
+  protocol?: string
+  /** HTTP/1.1 is limited to explicit unary application/json or application/proto. */
+  httpVersion?: '1.1' | '2'
   failbackTasks?: number
   /** Basic credentials or a named local authenticator. Use a protected transport. */
   auth?: RpcAuth
@@ -361,9 +383,10 @@ export type JavaReferenceConfig = ReferenceConfig & {
   readMaxBytes?: number
   writeMaxBytes?: number
 } & (
-    | { encoding: 'wrapper'; serialization?: 'hessian2'; hessian?: HessianDecodeLimits }
-    | {
-        encoding: 'http-json'
+    | ({ encoding: 'wrapper' } | { encoding?: 'wrapper'; contentType: WrapperContentType | 'application/grpc' | 'application/grpc+proto' }
+      | { encoding?: 'grpc-json'; contentType: 'application/grpc+json' }) &
+      { serialization?: 'hessian2'; hessian?: HessianDecodeLimits }
+    | ({ encoding: 'http-json' } | { encoding?: never; contentType: 'application/json' }) & {
         httpOptions?: Extract<
           JavaInterfaceClientOptions,
           { encoding: 'http-json' }
@@ -397,6 +420,7 @@ export interface DubboOptions {
     /** Default to two failover retries for eligible idempotent unary calls. */
     javaFailoverRetries?: boolean
   }
+  codecs?: readonly TripleCodec[]
   authenticators?: Readonly<Record<string, RpcAuthenticator>>
   provider?: Readonly<Record<string, ProviderConfig>>
   consumer?: Readonly<Record<string, ConsumerConfig>>
@@ -439,6 +463,7 @@ interface Published {
   paths: readonly string[]
   config: ServiceConfig & { protocol: string }
   methods: string
+  media: ReadonlyMap<string, readonly ProviderContentType[] | undefined>
   methodConfigs: ReadonlyMap<string, ServiceMethodConfig>
   methodNames: ReadonlyMap<string, string>
   overrides?: Readonly<Record<string, string>>
@@ -494,6 +519,8 @@ interface Invocation {
 }
 
 interface CallAttempt {
+  contentType?: IdlContentType
+  javaWrapper?: ReturnType<typeof wrapperMedia>
   endpoint: ServiceEndpoint
   path: string
   connection: Connection
@@ -512,6 +539,7 @@ export function createDubbo(options: DubboOptions): DubboApplication {
 export class DubboApplication {
   private state: DubboApplicationState = 'new'
   private readonly app: string
+  private readonly codecs: ReturnType<typeof registerTripleCodecs>
   private readonly protocols: Readonly<Record<string, ProtocolConfig>>
   private readonly registries = new Map<string, Registry>()
   private readonly registryOperations = new Map<
@@ -573,6 +601,7 @@ export class DubboApplication {
         publish: { state: 'idle' }
       })
     }
+    this.codecs = registerTripleCodecs(options.codecs)
     this.protocols = options.protocol ?? { tri: {} }
     if (!Object.keys(this.protocols).length)
       throw new Error('a Triple protocol configuration is required')
@@ -674,6 +703,7 @@ export class DubboApplication {
     const explicitServiceLimit = executionLimit(resolved.executes)
     const configuredMethods = entries.map(([key, method]) => {
       const options = definition.method(key, method.method.name)
+      methodContentTypes(options.contentTypes, method.kind === MethodKind.Unary)
       for (const [name, value] of [
         ['timeoutMs', options.timeoutMs ?? resolved.timeoutMs],
         ['maxTimeoutMs', options.maxTimeoutMs ?? resolved.maxTimeoutMs]
@@ -806,6 +836,7 @@ export class DubboApplication {
             )
             return {
               method: method.method,
+              contentTypes: policy.contentTypes,
               impl: guardExecution(method, serviceLimit, methodLimit, activity, token,
                 policy.rpcObservers, publishedIdentity, policy.validate ?? config.validate, expectedBasic, policy.filters, hook),
               maxTimeoutMs: policy.maxTimeoutMs ?? config.maxTimeoutMs,
@@ -825,6 +856,8 @@ export class DubboApplication {
           paths,
           config,
           methods: Object.keys(service.methods).sort(compareJavaStrings).join(','),
+          media: new Map(configuredMethods.map(({ method, options }) =>
+            [method.method.name, methodContentTypes(options.contentTypes, method.kind === MethodKind.Unary)])),
           methodConfigs,
           methodNames: new Map(entries.flatMap(([local, { method }]) =>
             [[local, method.name], [method.name, method.name]] as const)),
@@ -832,6 +865,7 @@ export class DubboApplication {
             for (const {
               method,
               impl,
+              contentTypes,
               maxTimeoutMs,
               methodTimeoutMs
             } of routes) {
@@ -840,6 +874,8 @@ export class DubboApplication {
                 methodTimeoutMs ?? (overrides?.timeout !== undefined ? Number(overrides.timeout) : config.timeoutMs)
               for (const descriptor of descriptors) {
                 router.rpc(descriptor, method, impl, {
+                  contentTypes,
+                  codecs: [...this.codecs.values()],
                   serviceGroup: publishedIdentity.group,
                   serviceVersion: publishedIdentity.version,
                   ...(maxTimeoutMs === undefined ? {} : { maxTimeoutMs }),
@@ -872,7 +908,7 @@ export class DubboApplication {
             wireMethod: method.name,
             timeoutMs: timeout,
             signal,
-            options: call,
+            options: call as DubboCallOptions | undefined,
             arguments: [input],
             snapshotReplay: () => {
               const bytes = (input instanceof method.I ? input : new method.I(input)).toBinary()
@@ -892,12 +928,12 @@ export class DubboApplication {
               method.idempotency === MethodIdempotency.NoSideEffects ||
               method.idempotency === MethodIdempotency.Idempotent
           },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback, contentType }) => {
             const routed = {
               ...descriptor,
               typeName: path
             }
-            return captureAdaptiveFeedback(connection.transport.unary(
+            return captureAdaptiveFeedback(connection.transportFor(contentType, this.codecs).unary(
               routed,
               method,
               signal,
@@ -919,16 +955,16 @@ export class DubboApplication {
             wireMethod: method.name,
             timeoutMs: timeout,
             signal,
-            options: call,
+            options: call as DubboCallOptions | undefined,
             unary: false,
             hold: true
           },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, onStreamComplete, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, onStreamComplete, feedback, contentType }) => {
             const routed = {
               ...descriptor,
               typeName: path
             }
-            return captureAdaptiveFeedback(connection.transport.stream(
+            return captureAdaptiveFeedback(connection.transportFor(contentType).stream(
               routed,
               method,
               signal,
@@ -956,8 +992,11 @@ export class DubboApplication {
     service: JavaInterface<M>,
     options: JavaReferenceConfig
   ): JavaInterfaceClient<M, DubboCallOptions> {
-    if (options.encoding === 'wrapper' && options.hessian) hessianLimits(options.hessian)
-    const reference = this.routing(service.name, options)
+    const encoding = javaEncoding(options)
+    if (options.httpVersion && (options.httpVersion === '1.1') !== (encoding === 'http-json'))
+      throw new DubboError('Java encoding conflicts with httpVersion', Code.InvalidArgument)
+    if ('hessian' in options && options.hessian) hessianLimits(options.hessian)
+    const reference = this.routing(service.name, { ...options, encoding } as JavaReferenceConfig)
     const client: Record<string, (...args: unknown[]) => Promise<unknown>> =
       Object.create(null)
     for (const [name, method] of Object.entries(service.methods)) {
@@ -984,7 +1023,7 @@ export class DubboApplication {
             },
             unary: true
           },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback }) => {
+          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback, javaWrapper, contentType }) => {
             const common = {
               baseUrl: endpoint.url,
               group: endpoint.service.group,
@@ -1000,7 +1039,7 @@ export class DubboApplication {
               name: path
             }
             let clientOptions: JavaInterfaceClientOptions
-            if (options.encoding === 'http-json') {
+            if (encoding === 'http-json') {
               clientOptions = {
                 ...common,
                 encoding: 'http-json',
@@ -1010,8 +1049,9 @@ export class DubboApplication {
               clientOptions = {
                 ...common,
                 encoding: 'wrapper',
-                serialization: options.serialization,
-                hessian: options.hessian,
+                contentType: javaWrapper,
+                serialization: 'serialization' in options ? options.serialization : undefined,
+                hessian: 'hessian' in options ? options.hessian : undefined,
                 sessionManager: connection.manager
               }
             }
@@ -1020,7 +1060,7 @@ export class DubboApplication {
               ...values: unknown[]
             ) => Promise<unknown>
             return rpc(...values, {
-              ...call, signal, headers, timeoutMs,
+              ...call, signal, headers, timeoutMs, contentType: javaWrapper ?? contentType,
               ...(feedback && {
                 onHeader: (header: Headers) => {
                   const received = adaptiveHeaderFeedback(header)
@@ -1220,6 +1260,8 @@ export class DubboApplication {
         }
       }
     }
+    if (!direct && (config.httpVersion === '1.1' || ('encoding' in config && config.encoding === 'http-json')))
+      reference = http1Directory(reference)
     const observe = this.connections.observe(mode)
     const stopObserving = reference.watch((endpoints) => {
       observe(endpoints)
@@ -1435,7 +1477,11 @@ export class DubboApplication {
     const name = serviceInterface(config.interfaceName ?? descriptorName)
     const overridePath = config.path === undefined ? undefined : servicePath(config.path)
     const json = java?.encoding === 'http-json' ? java : undefined
-    const http1 = !!json
+    const http1 = !!json || (!java && config.httpVersion === '1.1')
+    const protocolId = config.protocol ?? this.defaultProtocol()
+    if (config.protocol && !Object.prototype.hasOwnProperty.call(this.protocols, protocolId))
+      throw new DubboError('unknown reference protocol', Code.InvalidArgument)
+    const protocolFormat = java ? undefined : this.protocols[protocolId]?.contentType
     if (config.connections !== undefined && config.connections !== 0)
       assertPositive(config.connections, 'connections')
     const referencePrefixes = interfacePropertyPrefixes('reference', name, config.consumer)
@@ -1467,10 +1513,10 @@ export class DubboApplication {
       const count = config.connections ?? this.properties.integer(referencePrefixes, 'connections') ?? 0
       const isolated = config.isolateConnections ??
         this.properties.boolean(referencePrefixes, 'isolate-connections') ?? false
-      if (json && count)
+      if (http1 && count)
         throw new DubboError('connections requires Triple, use isolateConnections with HTTP JSON', Code.InvalidArgument)
-      mode = json
-        ? this.connections.httpJson(json.httpOptions, config.tls, isolated)
+      mode = http1
+        ? this.connections.httpJson(json?.httpOptions, config.tls, isolated)
         : this.connections.triple(config.tls, count, isolated)
       statistics = this.statisticsFor(mode)
       balance = new LoadBalancer(statistics)
@@ -1646,12 +1692,21 @@ export class DubboApplication {
         releaseSlot()
       }
     }
+    // Readiness has no invocation yet. Check the reference default against the service union.
+    // Method and per-call overrides are matched separately at dispatch.
+    const referenceFormat = config.contentType ?? protocolFormat
+    const readyForFormat = (endpoints: readonly ServiceEndpoint[]) => {
+      if (direct || referenceFormat === undefined) return endpoints
+      const media = wrapperMedia(referenceFormat) ?? normalizeContentType(referenceFormat)
+      return endpoints.filter(createMediaMatcher('', '', media, http1, false))
+    }
     const eligibleEndpoints = (endpoints: readonly ServiceEndpoint[]) => {
       if (direct) return endpoints
       const scoped = selector ? selector.scope(endpoints, registryZone()) : endpoints
-      return this.routeRules
+      const routed = this.routeRules
         ? this.routeRules.current(routingContext(), scoped, config.tag, config.forceTag)
         : filterTags(scoped, config.tag, config.forceTag)
+      return routed && readyForFormat(routed)
     }
     const readiness = (): DubboReferenceStatus => {
       const endpoints = subscription?.current() ?? []
@@ -1696,7 +1751,7 @@ export class DubboApplication {
         const endpoints = active.current()
         const scoped = selector ? selector.scope(endpoints, registryZone()) : endpoints
         const selection = select(scoped, config.tag, config.forceTag)
-        const eligible =
+        const routed =
           'pending' in selection
             ? await waitForSelection(
                 active,
@@ -1707,7 +1762,10 @@ export class DubboApplication {
               )
             : selection
         if (releaseError) return
-        if (!eligible || selectionRevision !== revision) continue
+        if (!routed || selectionRevision !== revision) continue
+        const eligible = readyForFormat(routed)
+        if (routed.length && !eligible.length)
+          throw new DubboError('no compatible Triple provider for the requested Content-Type', Code.FailedPrecondition)
         if (
           direct && lastFailure &&
           eligible.some((endpoint) => this.connections.available(endpoint, mode))
@@ -1890,7 +1948,35 @@ export class DubboApplication {
           this.assertRunning()
           const active = getSubscription()
           const generation = directoryGeneration
+          const requested = callOptions?.contentType ?? methodConfig.contentType ?? config.contentType ?? protocolFormat
           const headers = definition.headers(methodConfig, callOptions?.headers)
+          let contentType: IdlContentType | undefined
+          const javaWrapper = java && !json ? wrapperMedia(requested) : undefined
+          let bare = false
+          if (javaWrapper) {
+            if (headers.has('content-type') && wrapperMedia(headers.get('content-type')) !== javaWrapper)
+              throw new DubboError('Java Wrapper Content-Type conflict', Code.InvalidArgument)
+            headers.set('content-type', wrapperHeader(javaWrapper))
+          } else if (requested !== undefined) {
+            const format = normalizeContentType(requested)
+            if (isCustomType(format)) requireTripleCodec(this.codecs, format)
+            else if (format !== 'application/json' && format !== 'application/proto' &&
+                format !== 'application/grpc+json' && format !== 'application/grpc+proto')
+              throw new DubboError('unsupported IDL contentType', Code.InvalidArgument)
+            if (java && (json ? format !== 'application/json' : format !== 'application/grpc+proto' && format !== 'application/grpc+json'))
+              throw new DubboError('Java encoding conflicts with contentType', Code.InvalidArgument)
+            bare = format === 'application/json' || format === 'application/proto' || isCustomType(format)
+            if (bare && !invocation.unary)
+              throw new DubboError('HTTP contentType requires unary RPC', Code.InvalidArgument)
+            contentType = format
+            if (headers.has('content-type')) checkContentType(bare ? 'http' : 'grpc', headers, format.endsWith('proto'), 'request', isCustomType(format) ? format : undefined)
+            headers.set('content-type', contentType)
+          }
+          const media = javaWrapper ?? contentType
+          const matchesMedia = direct ? undefined :
+            createMediaMatcher(wireMethod, method, media, http1, !!json && media === undefined)
+          if (!java && http1 && !bare)
+            throw new DubboError('HTTP/1.1 requires a unary HTTP contentType', Code.InvalidArgument)
           if (authorization && !headers.has('authorization')) headers.set('authorization', authorization)
           const methodPrefixes = interfacePropertyPrefixes(
             'reference', name, config.consumer, method, wireMethod
@@ -2059,6 +2145,7 @@ export class DubboApplication {
               const ordered = cluster === 'available' || cluster === 'broadcast'
               reportPolicy(listener, {
                 service: name, method: wireMethod, selected: !!endpoint,
+                ...(media && { contentType: { ...typedSource('contentType') ?? { source: 'protocol' as const }, value: media } }),
                 timeoutMs: { ...timeoutOrigin, value: Math.max(0, Math.round(budget.deadline - startedAt)) },
                 retries: { ...retryOrigin, value: budget.retries },
                 ordinaryRetriesEnabled: !!idempotent && invocation.unary && cluster === 'failover' && budget.retries > 0,
@@ -2087,6 +2174,7 @@ export class DubboApplication {
           const cacheConfig = methodConfig.cache ?? config.cache
           let cache: UnaryCache | undefined
           if (!background && cluster !== 'failback' && !sign && !multi && idempotent && invocation.protobuf && cacheConfig) {
+            // All content types share the configured per-method LRU budget.
             cache = caches.get(wireMethod)
             if (!cache) {
               cache = new UnaryCache(cacheConfig)
@@ -2105,7 +2193,7 @@ export class DubboApplication {
             try { replay = invocation.snapshotReplay!() }
             catch { throw new DubboError('failback cannot snapshot these RPC arguments', Code.InvalidArgument) }
             const cursor: NonNullable<RetryOptions[typeof backgroundRetry]> = {}
-            const next: RetryOptions = { ...callOptions, headers: new Headers(callOptions?.headers),
+            const next: RetryOptions = { ...callOptions, contentType: media, headers: new Headers(callOptions?.headers),
               parameters: { ...callOptions?.parameters }, excludedEndpoints: [...callOptions?.excludedEndpoints ?? []],
               filters: [...callOptions?.filters ?? []], rpcObservers: [...callOptions?.rpcObservers ?? []],
               onHeader: undefined, onTrailer: undefined, cluster: 'failfast', retries: 0, waitForReady: false,
@@ -2224,9 +2312,10 @@ export class DubboApplication {
                 : result
             if (!selected || selectionRevision !== revision) continue
             assertReference()
-            const candidates = pinned !== undefined || excluded
+            const constrained = pinned !== undefined || excluded
               ? selected.filter(({ url }) => !excluded?.has(url) && (pinned === undefined || url === pinned))
               : selected
+            const candidates = matchesMedia ? constrained.filter(matchesMedia) : constrained
             const available = candidates.filter(
               (endpoint) =>
                 !tried.has(endpoint.url) &&
@@ -2238,6 +2327,19 @@ export class DubboApplication {
             const pool = untried.length ? untried : available
             const center = selector?.choose(pool, zone)
             const eligible = selector ? center?.endpoints ?? [] : pool
+            // A merger promises one result per routed group. A format mismatch is a
+            // precondition failure even with mergeErrors=skip. With zone-aware routing
+            // only the selected registry participates in the merge.
+            if (constrained.length && (!candidates.length ||
+              (merger && candidates.length < constrained.length &&
+                missingMediaGroup(constrained, candidates, center?.id)))) {
+              if (selections) reportSelection(selections, {
+                callId: callId!, job: background?.job, service: name, method: wireMethod, selection: ++selectionCount,
+                phase: 'empty', strategy: cluster, reason: 'incompatible-content-type', directorySize: current.length,
+                routed: selected.length, eligible: 0, background: !!background, code: Code.FailedPrecondition
+              })
+              throw new DubboError('no compatible Triple provider for the requested Content-Type', Code.FailedPrecondition)
+            }
             if (center)
               this.emit({
                 type: 'registrySelection', id: center.id, reason: center.reason,
@@ -2349,7 +2451,7 @@ export class DubboApplication {
               try {
                 const advertisedPath = endpoint.service.path || name
                 const path = overridePath ?? (java && !direct
-                  ? javaServicePath(name, advertisedPath, java.encoding)
+                  ? javaServicePath(name, advertisedPath, java.encoding ?? 'wrapper')
                   : advertisedPath)
                 if (scope === 'endpoint') {
                   const key = JSON.stringify([endpoint.url, serviceKey(endpoint.service), path, wireMethod])
@@ -2370,7 +2472,7 @@ export class DubboApplication {
                 }
                 if (endpoint.url === unprocessedEndpoint)
                   unprocessedEndpoint = undefined
-                const cacheKey = cache?.key(invocation.arguments ?? [], invocation.protobuf!.request(), headers, endpoint)
+                const cacheKey = cache?.key(invocation.arguments ?? [], invocation.protobuf!.request(), headers, endpoint, media)
                 const cached = cacheKey && cache?.read(cacheKey)
                 if (cached) {
                   if (signal) checkCallSignal(signal)
@@ -2514,7 +2616,10 @@ export class DubboApplication {
                       version: endpoint.service.version, origin: endpoint.url, headers: requestHeaders, signal: controller.signal
                     })
                     checkCallSignal(controller.signal)
+                    if (contentType) checkContentType(bare ? 'http' : 'grpc', requestHeaders, contentType.endsWith('proto'),
+                      'request', isCustomType(contentType) ? contentType : undefined)
                     const response = await call({
+                      contentType, javaWrapper,
                       endpoint,
                       path,
                       connection,
@@ -3486,6 +3591,8 @@ export class DubboApplication {
     if (entry.config.retries !== undefined) assertRetries(entry.config.retries)
     const warmup = entry.config.warmupMs
     if (warmup !== undefined && warmup !== 0) assertPositive(warmup, 'warmupMs')
+    const http = this.protocols[entry.config.protocol].httpJson
+    const httpPort = advertisedHttp1Port(http === false ? undefined : http?.advertisedPort, address.httpJsonPort, address.port, address.advertisedPort)
     const methodParameters: Record<string, string> = Object.create(null)
     for (const [method, config] of entry.methodConfigs) {
       for (const [key, value] of Object.entries(config.parameters ?? {}))
@@ -3506,14 +3613,19 @@ export class DubboApplication {
         methodParameters[`${method}.${key}`] = String(value)
       }
     }
+    const parameters = { ...entry.config.parameters, ...methodParameters }
+    // Generic parameters cannot advertise disabled codecs or redirect a discovered listener.
+    for (const key of Object.keys(parameters))
+      if (/(?:^|\.)tri\.(?:content-types(?:\.h[12])?|serializations|http1\.port)$/.test(key))
+        delete parameters[key]
     return {
       ...entry.identity,
       protocol: 'tri',
       path: entry.paths[0],
       port: address.advertisedPort,
       params: {
-        ...entry.config.parameters,
-        ...methodParameters,
+        ...parameters,
+        ...mediaParameters(entry.media, httpPort),
         side: 'provider',
         application: this.app,
         interface: name,

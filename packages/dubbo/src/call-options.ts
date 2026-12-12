@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { IdlContentType, WrapperContentType, GrpcWebContentType } from "./protocol/content-type.js";
+
 /**
  * Options for a call. Every client should accept CallOptions as optional
  * argument in its RPC methods.
  */
 export interface CallOptions {
+  /** Override the payload format for this call within the selected transport. */
+  contentType?: IdlContentType | GrpcWebContentType | WrapperContentType;
+
   /**
    * Timeout in milliseconds.
    */

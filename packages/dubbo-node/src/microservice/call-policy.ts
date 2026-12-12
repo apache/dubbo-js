@@ -13,11 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { IdlContentType, WrapperContentType } from '@apachedubbo/dubbo/protocol'
 import type { PropertySource } from './config-center.js'
 import type { ReferenceConfig } from './application.js'
 import type { ClusterStrategy } from './cluster.js'
 
-export type PolicySource = PropertySource['source'] | 'call' | 'reference' | 'consumer' |
+export type PolicySource = PropertySource['source'] | 'call' | 'reference' | 'consumer' | 'protocol' |
   'referenceDefault' | 'method' | 'consumerMethod' | 'defaultMethod' | 'configurator' |
   'provider' | 'direct' | 'javaDefault' | 'sdkDefault' | 'deadline' | 'cluster' | 'idl'
 
@@ -36,6 +37,7 @@ export interface CallPolicy {
   service: string
   method: string
   selected: boolean
+  contentType?: PolicyValue<IdlContentType | WrapperContentType>
   timeoutMs: PolicyValue<number>
   retries: PolicyValue<number>
   ordinaryRetriesEnabled: boolean
@@ -53,7 +55,7 @@ export interface CallPolicy {
 
 export type CallPolicyListener = (policy: Readonly<CallPolicy>) => void
 
-const keys = ['timeoutMs', 'retries', 'cluster', 'loadbalance', 'retryBackoffMs', 'idempotent',
+const keys = ['contentType', 'timeoutMs', 'retries', 'cluster', 'loadbalance', 'retryBackoffMs', 'idempotent',
   'forks', 'broadcastFailPercent', 'merger', 'mergeErrors', 'failbackTasks', 'failbackDelayMs'] as const
 export type TracedKey = typeof keys[number]
 
