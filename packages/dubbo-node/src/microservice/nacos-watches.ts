@@ -27,7 +27,7 @@ import type {
 interface Listener<T> {
   update(value: T): void
   error: WatchError
-  onChecked?: () => void
+  onChecked?: (value: T) => void
 }
 
 type Result<T> = { value: T } | { error: unknown }
@@ -163,9 +163,9 @@ export class NacosWatches<T> {
       () => this.scheduler.read(this.operation, controller.signal, read),
       (value) => this.publish(watch, { value }),
       (error) => this.publish(watch, { error }),
-      () => {
+      (value) => {
         for (const listener of [...watch.listeners]) {
-          if (watch.listeners.has(listener)) check(listener)
+          if (watch.listeners.has(listener)) check(listener, value)
         }
       }
     )
@@ -180,7 +180,7 @@ export class NacosWatches<T> {
     if (!latest) return
     queueMicrotask(() => {
       if (!watch.listeners.has(listener) || watch.latest !== latest) return
-      if ('value' in latest) check(listener)
+      if ('value' in latest) check(listener, latest.value)
       if (watch.listeners.has(listener)) deliver(listener, latest)
     })
   }
@@ -201,9 +201,9 @@ export class NacosWatches<T> {
   }
 }
 
-function check<T>(listener: Listener<T>): void {
+function check<T>(listener: Listener<T>, value: T): void {
   try {
-    listener.onChecked?.()
+    listener.onChecked?.(value)
   } catch (error) {
     report(listener, error)
   }

@@ -20,3 +20,5 @@ export { createObservable, getMetricReaderProvider } from "./observable.js";
 
 export type { MeterCollectorOptions, MetricOptions } from "./meter-collector.js";
 export { MeterCollector, ProviderMeterCollector, ConsumerMeterCollector, ValueType  } from "./meter-collector.js";
+
+export { createRpcTelemetry } from "./rpc-telemetry.js";

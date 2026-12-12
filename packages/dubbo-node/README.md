@@ -63,31 +63,105 @@ with `application.metadataType: "remote"` on JS or
 | `reference(service, config?)` | Returns a typed Protobuf client. Register the reference before startup to include it in the startup check with `check: true`. |
 | `referenceJava(contract, config)` | Returns a typed unary client for a Java interface. Set `encoding` to `"wrapper"` or `"http-json"`. |
 | `releaseReference(client)` | Releases a client from `reference()` or `referenceJava()`. Returns `true` on the first release. Dispatched calls can finish, and later calls fail with `FailedPrecondition`. |
-| `subscribe(service, config?)` | After startup, returns a subscription with `current()`, `ready(timeoutMs?)`, `watch(listener)`, and `close()`. Snapshots contain the resolved URL, instance, and service metadata. |
-| `start()` | Starts required registries and verifies checked references before binding provider listeners. Unchecked references subscribe on the first call by default. |
+| `subscribe(service, config?)` | After startup, returns a subscription with `current()`, `ready(timeoutMs?, signal?)`, `watch(listener)`, and `close()`. Snapshots contain the resolved URL, instance, and service metadata. |
+| `start()` | By default, starts required registries and checks references before binding listeners. Unchecked references normally subscribe on the first call. |
+| `register()` | After startup, registers services held by `application.manualRegister` and `delayMs: -1`. Concurrent calls share the same operation. |
 | `address(protocol?)` | Returns the bound Triple port, advertised endpoint, and the HTTP/1.1 JSON port if enabled. |
 | `rotateTlsIdentity(identity, protocol?)` | Replaces the default TLS credentials for new connections on a running listener. |
 | `rotateClientTls(tls, options?)` | Updates TLS settings for new application-managed client connections and local metadata reads. |
 | `connectionStatus()` | Reports HTTP version, active calls, connection state, failures and the next recovery attempt. |
-| `status()` | Returns lifecycle state, readiness, bound addresses, and a connection snapshot. Checked references contribute to readiness as their discovered endpoints and connection health change. |
+| `status()` | Returns lifecycle, addresses and connections. `ready` requires a running application and available checked references. Inspect `referencesReady`, `exportsReady` and `services` separately for partial startup and delayed publication. |
 | `close()` | Withdraws registrations, stops subscriptions, and drains server connections up to the shutdown deadline. |
 
 ### Application configuration
 
 | Option | Settings |
 | --- | --- |
-| `application` | `name` and `metadataType` (`"local"` by default, or `"remote"`). |
+| `application` | `name`, `metadataType` (`"local"` by default, or `"remote"`), common extension `parameters` and `manualRegister`. Keep secrets out of shared parameters, which can appear in provider metadata. |
+| `provider`, `consumer` | Named templates for services and references. Select one with `publish(..., { provider: "api" })` or `reference(..., { consumer: "reads" })`. |
+| `module` | `checkReferenceTimeoutMs` sets the startup check budget. `exportBeforeCheck` controls whether listeners and immediate services start before checking required references. |
+| `compatibility` | Independent opt-ins for Java-style reference startup, unary timeout and failover retries. All default to false. |
 | `registry` | Named Nacos or ZooKeeper registries. Supports group, namespace, credentials, timeouts, reconciliation interval, and `register` / `subscribe` switches for each registry. Set `check: false` to retry initial connection and publication in the background. |
 | `metadataReport` | Points to a registry by name. By default each registry stores its own service mappings and remote metadata. |
-| `configCenter` | Points to a registry by name. Reads global `dubbo.properties` from group `dubbo` and application properties from the group bearing the application name. Use `group`, `configFile`, and `appConfigFile` to select other documents. |
+| `configCenter` | Set `registry` to read global `dubbo.properties` from group `dubbo` and application properties from the group bearing the application name. Use `group`, `configFile`, and `appConfigFile` to select other documents. Local property maps can be used alone. |
 | `protocol` | Named Triple listeners. Configure host, port, advertised host and port, TLS, HTTP/1.1 JSON and router options. Use `port: 0` for an OS-assigned port. Listeners in one registry instance share an advertised host. |
 | `service` | Defaults for service export, registration, deadlines, execution limits, method metadata, group, version, listener, registry IDs, weight, warmup and tag. Publishing options take precedence. |
 | `reference` | Defaults for startup checks, subscription, routing, retries, concurrency, request headers and TLS. A reference can select applications explicitly or supply direct Triple addresses. |
 | `connection` | HTTP/2 PING interval and timeout, TCP keepalive and no-delay, connect and idle timeouts, health thresholds, connection and concurrency limits, and message sizes. Supply common HTTP/1.1 and HTTP/2 TLS options through `tls`. |
 | `discovery` | Metadata revision timeout, retry delay and maximum age of a snapshot following registry errors. `maxConcurrentMetadataRequests` defaults to 8 per application. |
 
-The configuration center accepts the Dubbo Java interface and method property
-formats.
+#### Named templates and startup
+
+For example, declare `provider: { api: { executesScope: "method", executes: 8 } }`
+and `consumer: { reads: { check: true, timeoutMs: 1500 } }` in `createDubbo()`.
+At the same scope, explicit service or reference settings override the selected
+template, which overrides the application defaults. Method settings merge in
+the same order. Within one layer the JS method name wins over the wire name.
+Zero and false are explicit values. Headers merge case-insensitively,
+parameters merge by key and endpoint exclusions accumulate. Declare each
+selected template locally, even if it is an empty object whose defaults come
+from `dubbo.providers.api.*` or `dubbo.consumers.reads.*`.
+
+- Set `compatibility: { javaDefaults: true }` to enable the three switches below
+  and default to `executesScope: "method"` and `activesScope: "endpoint"`.
+  Each switch accepts an explicit `false`. Explicit concurrency scopes, including
+  the corresponding properties, take precedence. The preset is off by default.
+- `compatibility.javaReferenceStartup` subscribes and checks by default.
+  With this option, `init: false` skips the startup check even with `check: true`.
+  The fallback check timeout is 30 seconds. Immediate services can receive
+  traffic before checks finish. A failed check withdraws the registrations.
+  Set `module.exportBeforeCheck: false` to check dependencies first.
+- `compatibility.javaUnaryTimeout` changes the fallback from 5000 to 3000 ms
+  for unary calls. `compatibility.javaFailoverRetries` changes the fallback
+  from zero to two ordinary retries for eligible idempotent unary calls.
+  Explicit consumer policies and valid advertised provider defaults still
+  take precedence. Neither switch changes streaming defaults.
+- With `application.manualRegister: true` (or
+  `dubbo.application.manual-register=true`), a service with `delayMs: -1`
+  accepts direct calls after binding. Call `await app.register()` after
+  `await app.start()` to publish it. Private services stay private.
+  Check `status().services` for each route's `listening`, `exported`,
+  `registration` and `registeredRegistryIds`. Use `exportsReady` if traffic
+  must wait for all exports, including delayed and optional registrations.
+
+#### Configuration center properties
+
+Seed the global and application scopes with string maps. Supply a registry
+only when also reading remote files or rules.
+
+```ts
+const app = createDubbo({
+  application: { name: "shop" },
+  configCenter: {
+    externalConfig: { "dubbo.consumer.timeout": "3000" },
+    appExternalConfig: { "dubbo.consumer.retries": "0" },
+  },
+});
+await app.start();
+console.log(app.propertySource(["dubbo.reference.example.Greeter", "dubbo.consumer"], "timeout"));
+// { key: "dubbo.consumer.timeout", source: "externalConfig" }
+```
+
+The runtime snapshots these maps at startup. Within each scope a remote key
+overrides the same local key. Removing it restores the local value. The
+application scope wins over the global scope. `propertySource()` searches the
+prefixes in order within each scope and returns a scalar key and its source
+(`application`, `global`, `appExternalConfig`, or `externalConfig`). It returns
+`undefined` on a miss and never returns a value. It does not inspect typed JS
+options, merged parameter maps, dynamic rules or individual calls.
+
+For `register` and `parameters`, typed settings take precedence over properties.
+Within the typed options the order from lowest to highest is application
+parameters, service defaults, named provider, selected protocol and the
+individual `publish()` options. In each properties scope, service keys win over
+`dubbo.protocols.<id>`, then `dubbo.protocol`, then provider defaults.
+Setting `protocol.tri.register: false` keeps routes on that listener directly
+callable. An explicit `publish(..., { register: true })` can opt a service back
+in. A registry with registration disabled stays disabled. Listener parameters
+are public metadata. Keep credentials out of them and use dedicated options
+for service identity, TLS and tokens.
+
+The configuration center accepts the Dubbo Java interface and method property formats.
 
 ```properties
 dubbo.service.example.Greeter.group=internal
@@ -113,7 +187,7 @@ dubbo.module.check-reference-timeout=8000
 ```
 
 - References read `timeout`, `retries`, `retry-backoff`, `loadbalance`,
-  `cluster`, `sticky`, and `prefer-ready`
+  `cluster`, `forks`, `broadcast.fail.percent`, `sticky`, and `prefer-ready`
   on each call. Call options and explicit JS method and reference settings take
   precedence. The consumer defaults use `dubbo.consumer.*`.
 - A method-level `retry=false` sets its ordinary retry count to zero and takes
@@ -123,8 +197,8 @@ dubbo.module.check-reference-timeout=8000
   configuration center.
 - References read `check`, `init`, and `lazy` when initialized. Set `provided-by`
   to a comma-separated list of provider applications to bypass interface mapping.
-  Explicit JS `providedBy` or `application` takes precedence. To apply a new `provided-by`
-  value, recreate the subscription.
+  Explicit JS `providedBy` or `application` takes precedence. By default, recreate the subscription
+  to apply a new `provided-by` value.
 - Set `dubbo.reference.<interface>.url` to use a fixed list of direct addresses
   for the interface. Separate multiple addresses with `;`. An explicit JS
   `url` takes precedence. New subscriptions read the current property. Clear
@@ -136,8 +210,19 @@ dubbo.module.check-reference-timeout=8000
 - Use `group` and `version` to match a specific service export. Services read
   both at startup and use them in the registry metadata and Triple handlers.
   References read them when subscribing and use the same values for discovery
-  and routing. Explicit JS values take precedence. Create a new reference to
+  and routing. Explicit JS values take precedence. By default, create a new reference to
   pick up `group` or `version` changes from the configuration center.
+- Set `refreshSubscription: true` on a discovered `reference()` or `subscribe()`
+  to follow changes to `group`, `version`, `provided-by`, `registry-ids` and
+  `registry-strategy`. Existing JavaScript settings keep their precedence.
+  The original directory handle follows replacements. A valid new directory
+  starts with its own addresses, even if empty. Requests waiting for dispatch
+  abort with `Code.Aborted` on a switch. Dispatched requests and accepted
+  streams can finish. An invalid registry configuration retains the previous
+  directory only for the same service identity and provider list. Otherwise
+  new requests wait for a corrected configuration or fail. Observe
+  `subscription` events for `replaced`, `retained` or `blocked`.
+  Direct URL and discovery mode changes still require a new reference.
 - Providers read `export`, `register`, `delay`, `deprecated`, `timeout`,
   `retries`, `executes`, `weight`, `warmup`, `loadbalance`, and `tag` at startup.
   The defaults use `dubbo.provider.*`. Method properties can specify `timeout`,
@@ -177,6 +262,21 @@ discovery uses that port. It consults the instance's protocol endpoint list
 only when the service metadata omits the port.
 
 ### Service export and call policy
+
+Use `token: true` in `publish()` to generate a UUID per export, or supply a
+fixed service token from a secret store. A managed client reads the token
+from the selected provider's service metadata before each attempt. This
+works with both Protobuf and Java interface references. A direct HTTP
+origin has no discovery metadata. For a fixed credential, set
+`headers: { token: serviceToken }` on that reference. Explicit headers
+override discovery, so do not share them across different trust domains.
+
+The provider checks the token before invoking unary, streaming and HTTP
+JSON handlers. Missing or incorrect credentials return `PermissionDenied`
+(HTTP 403 for JSON). A token is visible to readers of service metadata.
+Restrict access to the registry and metadata, use TLS, and keep credentials
+out of URLs and logs. Setting `token: false` overrides an inherited token.
+An existing `parameters.token` now enables validation too.
 
 ```ts
 provider.publish(Greeter, implementation, {
@@ -227,7 +327,12 @@ await client.greet({ name: "Ada" }, {
 - Provider `timeoutMs` applies when the incoming call omits a deadline and is
   advertised in service metadata. `maxTimeoutMs` caps a deadline sent by the
   caller. `executes` limits concurrent provider executions at the service or
-  method level. Extension parameters are merged with application defaults and
+  method level. By default both limits apply. Set `executesScope: "method"`
+  on the service to give each method its own default instead. For example,
+  with `executes: 1` and `methods.greet.executes: 2`, two greet calls and
+  one call per other method may run together. Zero disables that method's
+  limit. The startup property is `executes-scope=method`.
+  Extension parameters are merged with application defaults and
   appear in metadata. Method parameters use the Protobuf wire method as their
   prefix. A discovered consumer uses the first selected provider's advertised
   timeout when it has no configured timeout of its own.
@@ -238,10 +343,11 @@ await client.greet({ name: "Ada" }, {
 - Set `init: true` to subscribe during startup. With `lazy: true`, the first
   call opens the connection. With `lazy: false`, the reference probes in the
   background and subscribes at startup when `init` is omitted. `check: true`
-  requires a reachable address at startup and takes precedence over both flags.
-  `checkTimeoutMs` overrides `dubbo.module.check-reference-timeout`. If both
-  are omitted, an explicit reference `timeoutMs` or the 5-second default
-  bounds the startup check. RPC deadlines come from the call policy.
+  requires a reachable address at startup and, in the default JS mode, takes
+  precedence over both flags. `checkTimeoutMs` overrides
+  `module.checkReferenceTimeoutMs` and then `dubbo.module.check-reference-timeout`.
+  When all three are omitted the default JS mode uses an explicit reference
+  `timeoutMs` or 5 seconds. RPC deadlines come from the call policy.
 - `url` accepts an HTTP(S) origin or a Dubbo Java Triple URL such as
   `tri://host:50051/example.Greeter?group=internal&version=2.1.0`. A Triple URL
   uses port `50051` by default and the reference interface when the path is
@@ -276,10 +382,10 @@ await client.greet({ name: "Ada" }, {
   `cluster: "available"` chooses the first eligible provider with a ready
   connection, or tries eligible addresses in directory order when it needs to
   open a connection. It can switch addresses before sending an RPC and makes
-  at most one dispatched attempt. With the other cluster strategies,
+  at most one dispatched attempt. For failover, failfast and forking,
   `preferReady: true` narrows the load balancer's selection to already connected
   endpoints with admission capacity when any are available.
-  `sticky: true` prefers the last accepted endpoint for that method while it
+  For failover and failfast, `sticky: true` prefers the last accepted endpoint for that method while it
   remains eligible. Consistent hashing uses its routing key to select affinity.
 - Publish `loadbalance` at the service or method level to advertise a default
   strategy. With no consumer override, the JS consumer uses the first routed
@@ -299,6 +405,13 @@ await client.greet({ name: "Ada" }, {
   queued calls immediately.
   An invalid value returns `InvalidArgument` to calls waiting on that limit
   and to new calls that use it.
+  Set `activesScope: "endpoint"` on a reference to count attempts per
+  address, service identity and wire method across endpoint-scoped references
+  in one application. The reference value then supplies the default per method.
+  A method may override it, including with zero for unlimited concurrency.
+  Each reference keeps its own waiting budget. A retry releases the old
+  address before acquiring another slot. The corresponding property is
+  `actives-scope=endpoint`. Set the scope before starting the application.
   The execution limit and explicit `waitForReady` calls share a
   `maxPendingCalls` budget of 64 by default. Set it to zero to
   reject calls that would enter that queue. Reaching the limit returns
@@ -312,9 +425,27 @@ await client.greet({ name: "Ada" }, {
   center to change the window in milliseconds.
   Both use weighted selection for ties. `consistenthash` uses an MD5 ring with
   160 virtual nodes per endpoint by default. Set `parameters["hash.nodes"]`
-  or `parameters["hash.arguments"]` to tune it. Pass `hashKey` for Protobuf
-  object inputs and streams. Scalar Java interface arguments can be used
-  implicitly, and calls without a usable key use weighted random selection.
+  or `parameters["hash.arguments"]` to tune it. Consumer parameters override
+  the first routed provider's method and service defaults. A call's `hashKey`
+  takes priority over a synchronous `hashKeySelector` for unary calls.
+  Without a selector the SDK concatenates the selected Java scalar arguments.
+  For streams, pass `hashKey` explicitly. Without a usable key, the SDK emits
+  a `hashFallback` event and uses weighted random selection. Set
+  `missingHashKey: "reject"` to fail with `InvalidArgument` before dispatch.
+  A selector is evaluated once, even if the RPC retries.
+
+  ```ts
+  const byTenant = consumer.reference(Greeter, {
+    methods: {
+      greet: {
+        loadbalance: "consistenthash",
+        hashKeySelector: ([request]) => (request as { tenantId?: string }).tenantId,
+        missingHashKey: "reject",
+      },
+    },
+  });
+  ```
+
 - `adaptive` samples two eligible endpoints and compares available load
   feedback, observed latency, in-flight calls, success rate, and provider
   weight. For streaming calls, it measures time to response headers and counts
@@ -361,6 +492,173 @@ mapping. Among equally fresh copies, the last selected registry supplies the
 instance attributes and service metadata. Selection follows `registryIds` when
 specified, or the declared `registry` order otherwise. Eligible addresses from
 retained snapshots can still serve calls until they expire.
+
+### Authenticate requests and apply filters
+
+Set `auth: { username, password }` on both `publish()` and `reference()` or
+`referenceJava()`. Dubbo Java peers use `auth=true`, `authenticator=basic`,
+and matching credentials. Pass secrets through a secret store and use TLS.
+The SDK sends a Basic Authorization header unless a header was supplied.
+It keeps these credentials out of JS discovery metadata. An invalid header
+fails with `Unauthenticated` (HTTP JSON 401). A configured service token
+is checked independently. Registry credentials are separate.
+
+To use another wire scheme, register a named `authenticators` entry in
+`createDubbo()` and select it with `auth: { authenticator: "orders" }` on a
+Service or Reference. The consumer's `sign(ctx)` runs after selecting each
+physical target, including background retries. Its private header copy can
+carry a ticket for that origin. The provider's `authenticate(ctx)` runs
+before business filters and handlers for unary and streaming RPCs and
+HTTP JSON. Resolve with no value on success. Throw to reject. Only an explicit
+`PermissionDenied` survives as an authorization failure. Other hook errors
+become `Unauthenticated` and the original error text stays local. Honor
+`ctx.signal` for external credential lookups. Both applications must agree
+on the headers and verification algorithm. A Java peer can implement the
+Dubbo `Authenticator` SPI. Use TLS for credential-bearing calls.
+
+Request `filters` run in order from defaults to named template, service or
+reference, method, then call (consumer only). A consumer filter runs once per
+logical RPC. Provider filters run after authentication, before the handler.
+They can edit headers, await an asynchronous check using the supplied signal,
+or throw a `DubboError`. An optional completion callback receives 0 or a
+Dubbo status code. Callbacks unwind in reverse order, including on streaming
+completion and cancellation. Never log the entire header collection.
+
+### Merge groups, defer failed calls, and inspect endpoint selections
+
+| Option | Runtime behavior |
+| --- | --- |
+| `cluster: "mergeable"` | For an idempotent unary RPC, subscribe to `group: "*"` or a comma-separated list. Each group/version gets one load-balanced replica from the eligible pool. Without a merger only the first eligible group is called. |
+| `merger` | `"list"` concatenates, `"set"` removes duplicates and `"map"` combines entries with later groups winning. `true` or `"default"` selects by result shape. Use `false` to disable an inherited merger. A synchronous callback receives successful replies in group order and must return the RPC result type. For a Protobuf response, return a message or its fields. A single result passes through. Direct `tri://` URLs should identify each concrete group/version in their query parameters. |
+| `mergeErrors` | Default `"fail"` cancels outstanding calls on the first error. `"skip"` permits partial results. Authentication, permission, cancellation, deadline, precondition and abort errors still fail the call, as does failure of every selected group. |
+| `cluster: "failback"` | For an idempotent unary RPC, a foreground `Unavailable` can enqueue a snapshot for a new call. A successful foreground call returns its ordinary result. Other errors propagate. `failbackResult()` supplies the local acknowledgement. Java-interface calls require this callback. Protobuf defaults to an empty response message. |
+| `failbackTasks`, `failbackDelayMs`, `retries` | Defaults are 100 in-memory jobs per Reference, 5000 ms between attempts and 3 background attempts. A full queue raises `ResourceExhausted`. Each replay has its own RPC budget, signs again and prefers a different eligible origin. A caller abort, reference release, identity switch or application close cancels pending jobs. Process exit loses them. |
+| `onSelection(event)` | The most specific listener (call, method, reference, application) receives the logical `callId`, selection number, phase, reason, candidate counts, and the selected origin, group and version when available. A background attempt also carries its failback `job`. Headers, arguments and URL query strings are excluded. |
+
+A failback acknowledgement means the local process accepted the work. A
+server may have processed the first request even though the caller saw a
+transport failure. Use an idempotency key for side effects and a durable
+queue when the operation must survive a restart. Follow `onEvent` events
+with `type === "failback"` and the same `job` through `queued`, `retry`,
+and `succeeded`, `exhausted` or `canceled`.
+
+### Change a live service export
+
+Get the service handle after startup and call
+`await app.service(ExampleService, { group: "east" }).reexport({ group: "west", weight: 80 }, 5000)`.
+The handle stays valid. The SDK validates route collisions, withdraws the old
+address, drains active work on that service and publishes the new revision
+on the same listener. Other services keep serving. A validation, drain or
+registry failure rejects the promise and attempts to restore the old export.
+Consumers observe registry changes asynchronously. Explicitly withdrawn or
+unexported services retain their previous visibility until registered or restored.
+
+The patch can also change version, path and aliases, authentication, token,
+method policy, filters and parameters. Supplied maps and arrays replace the
+corresponding explicit service setting. An unrelated patch preserves a generated
+token. Explicit `token: true` rotates it. Moving ports, registries or the
+implementation requires a new export. With `refreshExport: true`, changes to
+effective group, version or path in Dubbo properties use the same transition.
+Typed settings take precedence. Invalid changes leave the last working route in
+place. Provider configurator documents retain their existing allowlist.
+
+The [runnable local example](../../example/dubbo-node-example/policies.ts)
+combines a named authenticator, group aggregation, per-selection diagnostics,
+re-export and a failback job.
+
+### Select multiple targets and inspect the call policy
+
+Use these strategies only for idempotent unary calls. Both use distinct
+eligible origins in the selected registry pool, share a deadline, and bypass
+sticky selection, ordinary retries, response caching and fallback.
+Cancellation cannot undo work already executed on the server.
+
+- `cluster: "forking"` races up to `forks` providers (default 2, 0 selects
+  all). The first success cancels outstanding local attempts. When choosing
+  a subset, the balancer selects without replacement.
+- `cluster: "broadcast"` visits providers in directory order. On success it
+  returns the last result. Any failure fails the call. `broadcastFailPercent`
+  (0–100, default 100) stops dispatch after floor(size × percent / 100)
+  failures, with a minimum of one. Cancellation, expiry or a changed
+  subscription can terminate the operation earlier.
+
+```ts
+const client = app.reference(ExampleService, {
+  filters: [({ headers }) => { headers.set("x-client", "orders"); }],
+  methods: { say: { cluster: "forking", forks: 2, idempotent: true } },
+});
+await client.say({ sentence: "hello" }, {
+  timeoutMs: 1000,
+  onPolicy({ timeoutMs, cluster }) { console.log(timeoutMs, cluster); },
+});
+```
+
+The closest `onPolicy` listener wins (call, method, reference including
+templates and defaults, application). It reports the effective budget and
+policy at first selection, or `selected: false` if selection ends without a
+target. Early validation and filter failures can precede policy resolution.
+Inspect `value`, `source` and optional `key` and `document`. Check
+`ordinaryRetriesEnabled` alongside the configured retry count. The report
+omits request data, headers, arbitrary parameters and endpoint URLs.
+
+### Choose a registry before balancing providers
+
+The default `registryStrategy: "merge"` deduplicates addresses. To distribute traffic by registry weight even if one registry has one provider and the other has nine, set `"zone-aware"` on the reference. The [Node example](../../example/dubbo-node-example/) uses two ZooKeeper roots and a client that selects west.
+
+- The client applies tag, routing, endpoint and connection constraints and favors current snapshots. Among equally fresh candidates the first eligible `preferred: true` registry in `registryIds` order wins, followed by the requested zone. **As in Java 3.3, a preferred registry takes precedence over a forced zone.** For strict isolation, include only permitted registries in `registryIds`. The Nacos naming `cluster` is independent of the registry `zone`.
+- Set `registryZone` and `registryZoneForce` per reference, method or call. With `check: true`, `registryZone: "west"` and `registryZoneForce: true`, a missing west zone fails the check unless an eligible preferred registry is available. Without force, a missing zone falls back to registry weights. Give east weight 3 and west weight 1, omit the zone and keep both registries available for a roughly 75% east and 25% west split, then round robin within each registry. The default weight is 100. All zero weights give each registry the same probability.
+- In this mode `subscribe()` retains each copy of a shared address with its `registryId` and `registryStale` flag. The first address satisfies `ready(timeoutMs, signal)`. Canceling that wait leaves other subscribers intact. Inspect the `registrySelection` event to see the actual choice.
+
+### Handle a transient empty Nacos list
+
+Set `emptyProtectionMs: 1500` on a Nacos registry to retain the last usable snapshot as `stale` on the first successful empty list. A second empty list withdraws it immediately. The hold lasts at most 1500 ms and never exceeds `discovery.maxStaleMs` since the last successful check. Failed reads cannot extend it. Missing services, disabled or unhealthy rows, mapping removal and ZooKeeper node deletion still take effect immediately. Keep the default of zero when the first empty list must stop traffic.
+
+### Recover metadata publication
+
+The provider writes remote metadata, adds the provider application to each
+interface mapping, then registers the instance. Local metadata skips the
+remote document. Under `status().registries[id]`, inspect `report.stage`,
+`report.state` and `report.attempt` separately from the overall `publish.state`.
+For example, pass the following option to `createDubbo()` to retry a failed
+report twice and periodically repair missing records.
+
+```ts
+const metadataReport = {
+  registry: "metadata",
+  check: true,
+  retryTimes: 2,
+  retryPeriodMs: 500,
+  cycleReportMs: 60_000,
+};
+```
+
+- Omit `registry` to keep the existing metadata center selection. A dedicated
+  registry with `register: false` and `subscribe: false` uses the report
+  check for its initial connection. A naming registry keeps its own check.
+- Set `check: false` for background publication. Check `exportsReady` before
+  directing callers to the process. By default required publication waits
+  and optional registry work retries in the background. An explicit
+  `retryTimes` bounds additional report attempts per wave. The retry period
+  defaults to 250 ms. Naming failures retain the registry recovery policy.
+- Periodic repair is off by default. A positive `cycleReportMs` repeats
+  metadata and mapping writes without registering an unchanged instance again.
+  Concurrent manual registrations share failures and cancellation.
+
+### Reuse discovery metadata across restarts
+
+Pass `discovery.cache` with an absolute private `directory`, a secret
+32-byte `key` (Uint8Array) from the application's secret store and a positive
+`maxAgeMs`. Leave it unset to keep discovery in memory. Each consumer and
+registry configuration, including the metadata center and credentials, has
+a separate AES-256-GCM file limited to 256 entries and 8 MiB of plaintext.
+Keep the key outside the directory. Rotate the key when revoking access.
+
+A cached mapping starts up to 16 speculative instance watches. The live
+mapping must confirm the provider before discovery can use it. A current
+instance must advertise the exact remote metadata revision. Local metadata
+still requires a provider read. No instance lists are restored. Corrupt
+files and expired entries fall back to live reads. The cache is best effort,
+so concurrent processes sharing a file may replace one another's snapshots.
 
 ### ZooKeeper watches
 
@@ -477,6 +775,59 @@ JS Nacos registry set `useAsMetadataCenter: false`. Add a ZooKeeper registry wit
 to its ID. On Java, set `dubbo.registry.use-as-metadata-center=false` and
 `dubbo.metadata-report.address=zookeeper://your-zookeeper:2181`.
 
+### Withdraw or restore one service
+
+After `start()`, select the group and version used by `publish()`. Set `interfaceName` when you changed the discovery interface. The example exercises the operations in sequence.
+
+```ts
+const orders = provider.service(ExampleService, { group: "dubbo", version: "1.0.0" });
+await orders.unregister();
+await orders.register();
+await orders.drain(5000);
+await orders.unexport();
+await orders.restore();
+```
+
+`unregister()` removes the route from discovery and keeps direct access. `register()` publishes that route. `drain(5000)` stops admitting calls, withdraws the service and waits up to five seconds for its active handlers. `unexport()` drains if necessary and removes the route. Other services on the listener keep accepting requests. `restore()` reattaches the route and republishes it, respecting `register: false`. Inspect `phase`, `activeCalls`, `registration` and `registeredRegistryIds` in `provider.status().services`. On a timeout or registry failure the SDK restores the previous local route and attempts to restore discovery. Check `onError` if a compensating write also fails.
+
+For the same service identity on two listeners, specify `protocol` when selecting the handle. Use distinct registries or keep an extra listener private. The Java metadata key cannot represent two Triple ports for the same identity in one registry.
+
+### Limit Triple traffic on a listener
+
+```ts
+const app = createDubbo({
+  application: { name: "order-api" },
+  protocol: {
+    tri: {
+      host: "127.0.0.1", port: 50051, accepts: 256,
+      triple: {
+        maxMessageSize: 1024 * 1024,
+        maxDecompressedMessageSize: 512 * 1024,
+        maxBodySize: 4 * 1024 * 1024,
+        maxResponseBodySize: 8 * 1024 * 1024,
+        maxHeaderSize: 16384, maxHeaderListSize: 16384,
+        maxConcurrentStreams: 64,
+      },
+    },
+  },
+  connection: { maxConnections: 32, maxConnectionsPerAddress: 2 },
+});
+```
+
+`accepts` limits incoming TCP connections per listener. Zero leaves the limit unset. Plaintext HTTP/1 JSON has a separate listener. TLS can share one port across HTTP versions. `triple.maxHeaderSize` limits HTTP/1 headers. HTTP/2 uses `maxHeaderListSize` including the 32-byte overhead per field. An oversized list can cause a stream reset before the handler can return 431.
+
+`maxMessageSize` limits individual RPC messages in either direction. The default is 4 MiB unless changed in the router. An explicit smaller router limit wins. `maxDecompressedMessageSize` further restricts each decoded compressed request. `maxBodySize` and `maxResponseBodySize` cap the cumulative wire bytes per request and response, including each five-byte frame prefix and excluding final status and trailers. For HTTP/1 JSON the body has no prefix. A stream may deliver earlier messages before hitting the limit.
+
+`maxConcurrentStreams`, `headerTableSize`, `initialWindowSize` and `maxFrameSize` set HTTP/2 parameters. `connectionInitialWindowSize` sets the connection receive window, starting at 65535. Use properties such as `dubbo.protocols.tri.triple.max-body-size` before startup. The outbound `connection` settings in this example are independent of the listener limits.
+
+### Share or isolate outbound sessions
+
+Set `connection.maxConnectionsPerAddress` to allow several Triple sessions per address and TLS profile. The default is one. With two, a long stream using the last peer stream slot can coexist with a short call on a second session. Sessions open on demand before queuing. All references share the application's `maxConnections` limit. A full session does not count as a connection failure.
+
+On Node.js 26, when the peer allows only one concurrent stream and another request immediately reuses the same session, the client can send a PING before dispatch. This adds up to one round trip to confirm the peer has processed the previous stream. The call deadline still applies. No business request is replayed by this check.
+
+`app.reference(ExampleService, { connections: 2 })` gives this reference a private pool of up to two sessions per address. Omit `connections` or set it to zero to share. `isolateConnections: true` uses the application limit per address in a private pool. HTTP JSON supports agent isolation with this flag when no custom agent is supplied. It does not accept a positive Triple session count. Properties `connections` and `isolate-connections` are read when the reference initializes. `connectionStatus()` includes a zero-based `sessionIndex` for multi-session pools and `isolated` for private connections. Releasing a reference lets its admitted streams finish.
+
 ### TLS for discovered services
 
 Use `connection.tls` to specify a CA, optional client identity, and Node
@@ -546,6 +897,76 @@ Supported label matchers are `exact`, `prefix`, `wildcard`, `empty` and
 with the same suffix. Use the Protobuf RPC name, such as `Greet`, for
 method conditions. The resolver retains the last valid rule if an update
 fails validation.
+
+On providers, enable `configCenter.providerConfigurators: true` with a named
+registry. Before the first publication, the SDK loads
+`<provider-app>.configurators` followed by `<interface>:<version>:<group>.configurators`.
+It applies `side: provider` entries for `timeout`, `retries` and `weight` including
+method keys such as `Greet.timeout`. A method default wins over a service default.
+Updates publish new local or remote metadata. The timeout also changes the
+handler default for new requests without an incoming deadline. Open streams
+keep their settings. A malformed initial document fails startup unless
+`configCenter.check` is false. Invalid updates retain the last valid rules.
+Deletion restores the underlying settings. Rules cannot re-register a
+withdrawn service or change identity, token, TLS or lifecycle. Use the
+[Node example](../../example/dubbo-node-example/README.md) to try it.
+
+With Nacos 3.2 HTTP v3, keep the runtime reader and configuration writer
+credentials separate. A temporary configuration read failure preserves the
+last valid rules. Inspect `app.status().services` for `providerOverrides` and
+`pendingRegistryIds`. While a new revision is pending, `exportsReady` stays
+false even if an older registration remains available. On recovery the
+publisher retries the latest desired revision. A registry acknowledgment
+does not guarantee every Naming replica already sees the change. After a
+managed v3 instance update, the next renewal checks the visible revision
+once. If the same enabled, healthy instance still has the previous revision
+and matching published attributes, the SDK resends its current registration.
+A failed or unauthorized list read cannot trigger a corrective write.
+
+For discovered references, enable `configCenter.configurators: true` to read
+`<consumer-app>.configurators` and `<interface>:<version>:<group>.configurators`.
+Keep both colons for missing fields. The consumer applies application rules
+first, then service rules. The service key **inside** a document uses
+`[group/]interface[:version]`. For example, publish the following document
+under `example.Greeter:1.0.0:blue.configurators` in the configured group.
+
+```yaml
+configVersion: v3.0
+scope: service
+key: blue/example.Greeter:1.0.0
+enabled: true
+configs:
+  - side: consumer
+    applications: [shop]
+    parameters:
+      Greet.timeout: 800
+      Greet.retries: 0
+  - side: consumer
+    providerAddresses: ["10.0.0.5:50051"]
+    parameters:
+      disabled: true
+```
+
+The supported controls are `timeout` (ms), `retries` (0–10), `weight` and
+endpoint-wide `disabled`. The first three accept a method prefix. Use
+`addresses` for consumer hosts and `providerAddresses` for target addresses.
+The SDK reads consumer items from v2.7 and v3.0 documents. It supports
+v3.0 address, application, service and parameter matches with a limited set
+of string matchers. Unsupported controls or matchers reject the update.
+The client waits for the first valid snapshots and retains the last valid
+policy on malformed updates. Delete a document to remove its overrides.
+Per-call timeout and retries win over matching rules. The rules override
+reference defaults. In-flight calls retain their budget, while each new
+dispatch must still use an eligible address. Direct URLs bypass these rules.
+
+Enable `configCenter.affinity: true` for v3.1 service rules under
+`<interface>:<version>:<group>.affinity-router`. Set `affinityAware.key`
+to a shared parameter such as `region` and `affinityAware.ratio` to the
+minimum matching percentage (0–100). At the threshold, only matching
+providers remain. Below it, the SDK keeps the candidates allowed by prior
+rules. The Java default of zero can yield an empty list if nothing matches.
+Use a positive threshold for fallback. The `affinity` and `configurator`
+events report selection counts and rule sources without raw configuration.
 
 Provide `onEvent` to receive lifecycle, registry request, discovery,
 connection quarantine and recovery, GOAWAY, shutdown deadline and RPC
@@ -623,6 +1044,55 @@ a backlog. `registryPoll` events report `queueWaitMs` when a queued read
 starts. `registryRequest` events report HTTP attempt duration and outcome.
 Use the registry's instance and mapping snapshot states to track staleness.
 
+### Observe calls and set unary policies
+
+Use `rpcObservers` on the application, service or reference defaults, a named
+provider or consumer, an individual service or reference, or a method.
+Observers accumulate from broader to narrower scopes. They finish in reverse
+order. Setting an empty list on one method preserves application observers.
+To log only one operation, put `rpcObservers: [accessLog(write)]` under
+`methods.say` and omit the application-wide logger.
+
+Register observers on the consumer and the provider separately. `accessLog` writes one completion record per logical call, dispatched attempt and provider execution. The fields are service, method, scope, optional attempt number, elapsed milliseconds and status code. A call canceled in the admission queue has no attempt. A stream finishes at completion or cancellation. `createRpcTelemetry()` uses the application's existing OpenTelemetry providers and propagator. For spans and metrics, install a matching version of `@apachedubbo/dubbo-observable` and initialize OpenTelemetry first. For access logs alone, omit its import and the call to `createRpcTelemetry()`. With the provider running, the second successful read within 500 ms uses the cached reply. Look for two `call` records and one `attempt`.
+
+```ts
+import { accessLog, createDubbo } from "@apachedubbo/dubbo-node";
+import { createRpcTelemetry } from "@apachedubbo/dubbo-observable";
+import { ExampleService } from "./gen/example_dubbo.js";
+
+const consumer = createDubbo({
+  application: { name: "shop-reader" },
+  rpcObservers: [accessLog(entry => console.log(entry)), createRpcTelemetry()],
+});
+const client = consumer.reference(ExampleService, {
+  url: "http://127.0.0.1:50051",
+  group: "dubbo", version: "1.0.0",
+  methods: {
+    say: {
+      idempotent: true,
+      validate([request]) {
+        if (!(request as { sentence?: string }).sentence) throw new Error("Missing sentence");
+      },
+      cache: { ttlMs: 500, maxEntries: 32, partition: () => "public-demo" },
+      fallback: () => ({ sentence: "Temporarily unavailable" }),
+    },
+  },
+});
+
+try {
+  await consumer.start();
+  for (let i = 0; i < 2; i++) {
+    console.log((await client.say({ sentence: "Ada" })).sentence);
+  }
+} finally {
+  await consumer.close();
+}
+```
+
+This public demo uses one cache partition. For private data, use a trusted tenant and authorization scope or return `undefined` to bypass the cache. Successful idempotent Protobuf unary replies are cached per reference and method. The key also separates request bytes, headers, service identity, route, address and metadata revision. Cache hits reconstruct only the message, with empty headers and trailers. Keep the TTL shorter than the acceptable data staleness. Each method defaults to 64 entries and 4 MiB of serialized response data.
+
+`validate` runs synchronously on unary arguments before dispatch or, on a Service, after authorization. The synchronous `fallback` receives the original error and arguments only for an idempotent unary call that ends in `Unavailable`. Fallback results are not cached. `onEvent` distinguishes `cacheHit`, `fallback` with the original code, and the first dispatch of a deprecated method per reference. Mark a service or method with `deprecated: true` in the provider metadata.
+
 ### Access a Node service over HTTP/1.1
 
 The built-in adapter serves unary Protobuf methods as ProtoJSON when the
@@ -675,6 +1145,47 @@ Service implementations receive cancellation and deadlines through
 `context.signal`. Pass that signal to downstream calls and other asynchronous
 work so they stop with the RPC.
 
+### Separate discovery identity and RPC paths
+
+Use `interfaceName` in `reference()` and `subscribe()` when the Java
+interface differs from the IDL name. For example, for IDL package
+`dubbo.js.wire` and Java package `org.apache.dubbo.js.interop`:
+
+```ts
+const scope = {
+  interfaceName: "org.apache.dubbo.js.interop.WireInterop",
+  group: "demo",
+  version: "2.1.0",
+};
+const client = consumer.reference(WireInterop, scope);
+provider.publish(WireInterop, implementation, {
+  ...scope,
+  useJavaPackageAsPath: true,
+});
+```
+
+By default a service uses its IDL name for the wire path. On a provider,
+`useJavaPackageAsPath` selects the interface name instead. An explicit
+`path` overrides either default. Set `protocol.tri.contextPath` to prefix
+business routes. The built-in metadata service keeps its standard path.
+For example, the service path `orders` under `edge` accepts
+`/edge/orders/Unary` and can be addressed as `tri://localhost:50051/edge/orders`.
+Set a reference's `path` to override its wire path without changing its
+discovery identity. The service path excludes the RPC method.
+
+Java 3.3.0 and 3.3.7 index application instances by advertised path and
+subscribe by interface. If they differ, Java can report no provider.
+To keep a custom route and support these consumers, explicitly set
+`javaDiscoveryAlias: true` on the service. It also exposes and advertises
+the unprefixed interface path. Both routes share the same group, version,
+token and execution limits. Apply ingress controls to both paths.
+
+For discovered Java interfaces, Wrapper uses the Java interface for a
+single-segment alias and the exported path with a context prefix. HTTP JSON
+uses the exported prefix followed by the interface, unless already present.
+Direct `tri://` paths are literal. Custom Java REST mappings require an
+explicit path. The client never retries an invocation to probe another path.
+
 ### Call a Java interface without a Protobuf IDL
 
 Describe each unary method using its Java method name and the parameter names
@@ -717,6 +1228,12 @@ const users = createJavaInterfaceClient(Users, {
 
 const user = await users.findById(42n, { timeoutMs: 1000 });
 ```
+
+#### Bound Hessian2 replies
+
+On a Wrapper reference or direct Java interface client, set `hessian: { maxDepth: 32, maxCollectionSize: 1024, maxReferences: 2048 }` to bound nested values, each list, map or class definition and the object, class and type tables. Defaults are 64, 65536 and 65536. Keep `readMaxBytes` as the outer wire limit. To restrict typed values, set `allowedTypes` to the exact wire names of all DTOs, typed containers and exceptions the client accepts. An empty array rejects named types. Omitting it leaves names unrestricted.
+
+A budget violation returns `ResourceExhausted`, a rejected type returns `PermissionDenied`, and a malformed reply returns `DataLoss`. The checks apply before schema conversion. They do not change HTTP JSON. A Java exception sent as a failure remains distinct from an exception returned as a value.
 
 #### Hessian2 value schemas
 

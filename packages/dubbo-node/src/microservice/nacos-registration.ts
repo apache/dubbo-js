@@ -31,6 +31,8 @@ export interface RegistrationClient {
     instance?: RegistryInstance
   ): Promise<void>
   renew(signal?: AbortSignal, instance?: RegistryInstance): Promise<number>
+  /** Only a positive match on our prior publication permits a repair. */
+  stillPublished?(previous: RegistryInstance, signal: AbortSignal): Promise<boolean>
   withdraw(): Promise<void>
 }
 
@@ -112,6 +114,8 @@ class Registration {
   private needsWithdrawal = false
   private timer?: NodeJS.Timeout
   private renewal?: AbortController
+  private previous?: RegistryInstance
+  private verification?: AbortController
 
   constructor(client: RegistrationClient, private readonly forget: () => void) {
     this.current = payload(client)
@@ -211,19 +215,23 @@ class Registration {
     if (!ordered && (this.owners.size !== 1 || owner.leases.size !== 1))
       throw new Error('Cannot update a shared Nacos registration')
     clearTimeout(this.timer)
+    this.verification?.abort()
     const task = (async () => {
       await this.pending?.task.catch(() => undefined)
       if (this.draining || !owner.leases.has(lease))
         throw new Error('Nacos registration is closed')
+      const previous = this.current.instance
       const write = this.publish(client, 'register', client.instance, () => {
         // An unacknowledged write may already be visible. Renewal must not
         // republish stale metadata while the latest generation is retried.
         this.current = payload(client)
+        this.previous = undefined
         this.confirmed = false
       })
       this.pending = { owner: ownerId, task: write }
       try {
         await write
+        this.previous = ordered && client.stillPublished ? previous : undefined
         this.current = payload(client)
         this.confirmed = true
         owner.client = client
@@ -236,7 +244,8 @@ class Registration {
       await task
     } finally {
       this.updating = undefined
-      this.schedule(5000)
+      // Give Nacos Distro a replication window before reading back this change.
+      this.schedule(this.previous ? 2500 : 5000)
     }
   }
 
@@ -248,6 +257,7 @@ class Registration {
     if (this.owners.size === 0) return this.drain(client)
     if (this.pending?.owner !== client.owner) return
     this.renewal?.abort()
+    this.verification?.abort()
     // A releasing registry keeps its HTTP client open until its last write settles.
     await this.pending.task.catch(() => undefined)
   }
@@ -257,6 +267,7 @@ class Registration {
     this.owners.clear()
     clearTimeout(this.timer)
     this.renewal?.abort()
+    this.verification?.abort()
     this.draining = (async () => {
       await this.pending?.task.catch(() => undefined)
       if (this.needsWithdrawal) await client.withdraw()
@@ -295,7 +306,20 @@ class Registration {
       this.renewal = client.canCancelRenewal ? new AbortController() : undefined
       const next = await client.renew(this.renewal?.signal, this.current.instance)
       this.renewal = undefined
-      if (next) interval = next
+      const previous = this.previous
+      this.previous = undefined
+      let repair = false
+      if (next && previous && client.stillPublished && !this.updating && this.owners.has(client.owner)) {
+        // An acknowledged v3 update can leave the old revision on every member.
+        // A missing read grant or an inconclusive read must not cause a write.
+        this.verification = new AbortController()
+        try {
+          repair = await client.stillPublished(previous, this.verification.signal)
+        } finally {
+          this.verification = undefined
+        }
+      }
+      if (next && (!repair || this.updating)) interval = next
       else if (this.owners.has(client.owner)) {
         await this.publish(client, 'reregister')
         this.confirmed = true

@@ -120,3 +120,56 @@ describe('configuration center parameter maps', () => {
     expect(watchers.size).toBe(0)
   })
 })
+
+describe('external configuration maps', () => {
+  it('merges each scope by key, explains the selected layer and restores the snapshot after deletion', async () => {
+    const properties = new ApplicationProperties()
+    const watchers = new Map<string, (value?: string) => void>()
+    const center: ConfigCenter = {
+      getConfig: async group => group === 'dubbo'
+        ? 'dubbo.reference.Demo.timeout=500\ndubbo.consumer.parameters.region=east'
+        : 'dubbo.consumer.timeout=600\ndubbo.consumer.parameters.owner=remote',
+      watchConfig(group, _key, update) {
+        watchers.set(group, update)
+        return () => watchers.delete(group)
+      }
+    }
+    const prefixes = ['dubbo.reference.Demo', 'dubbo.consumer']
+    const appExternalConfig = { 'dubbo.consumer.timeout': '700', 'dubbo.consumer.parameters.owner': 'app' }
+    await properties.start(center, {
+      registry: 'main', appExternalConfig, externalConfig: {
+        'dubbo.reference.Demo.timeout': '800', 'dubbo.consumer.parameters.tier': 'silver',
+        'dubbo.consumer.token': 'do-not-expose', 'dubbo.consumer.check': 'false'
+      }
+    }, 'reader', fail)
+    try {
+      expect(properties.integer(prefixes, 'timeout')).toBe(600)
+      expect(properties.source(prefixes, 'timeout')).toEqual({ source: 'application', key: 'dubbo.consumer.timeout' })
+      expect(properties.source(prefixes, 'token')).toEqual({ source: 'externalConfig', key: 'dubbo.consumer.token' })
+      expect(properties.source(prefixes, 'missing')).toBeUndefined()
+      expect(properties.boolean(prefixes, 'check')).toBeFalse()
+      expect(properties.parameters(prefixes)).toEqual({ owner: 'remote', region: 'east', tier: 'silver' })
+      appExternalConfig['dubbo.consumer.timeout'] = '999'
+      watchers.get('reader')!()
+      expect(properties.integer(prefixes, 'timeout')).toBe(700)
+      expect(properties.source(prefixes, 'timeout')?.source).toBe('appExternalConfig')
+      expect(properties.source(prefixes.slice(0, 1), 'timeout')?.source).toBe('global')
+      watchers.get('dubbo')!()
+      expect(properties.integer(prefixes.slice(0, 1), 'timeout')).toBe(800)
+      expect(properties.parameters(prefixes)).toEqual({ owner: 'app', tier: 'silver' })
+    } finally { properties.close() }
+    expect(watchers.size).toBe(0)
+  })
+
+  it('allows local maps alone and rejects remote governance without a registry', async () => {
+    const properties = new ApplicationProperties()
+    const externalConfig = { 'dubbo.consumer.retries': '0', 'dubbo.consumer.check': 'false' }
+    await properties.start(undefined, { externalConfig }, 'reader', fail)
+    expect(properties.integer(['dubbo.consumer'], 'retries')).toBe(0)
+    expect(properties.boolean(['dubbo.consumer'], 'check')).toBeFalse()
+    for (const options of [{}, { externalConfig, providerConfigurators: true }, { externalConfig, routes: true }])
+      await expectAsync(new ApplicationProperties().start(undefined, options, 'reader', fail))
+        .toBeRejectedWithError(/registry is required/)
+    properties.close()
+  })
+})

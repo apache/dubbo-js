@@ -234,13 +234,13 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       const reqBody = await runWithSignal(context.signal, () =>
         isGet
           ? readUnaryMessageFromQuery(
-              opt.readMaxBytes,
+              opt,
               compression.request,
               queryParams,
               context.signal
             )
           : readUnaryMessageFromBody(
-              opt.readMaxBytes,
+              opt,
               compression.request,
               req,
               context.signal
@@ -254,16 +254,19 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
       );
       const output = await invokeUnaryImplementation(spec, context, input);
       body = serialization.getO(type.binary).serialize(output);
-      if (compression.response && body.byteLength >= opt.compressMinBytes) {
+      const compressed = body.byteLength >= opt.compressMinBytes;
+      if (compression.response && compressed) {
         body = await compressWithSignal(
           compression.response,
           body,
           context.signal
         );
-        context.responseHeader.set(
-          headerUnaryEncoding,
-          compression.response.name
-        );
+      }
+      if (opt.maxResponseBodySize !== undefined && body.byteLength > opt.maxResponseBodySize) {
+        throw new DubboError("response exceeds maxResponseBodySize", Code.ResourceExhausted);
+      }
+      if (compression.response && compressed) {
+        context.responseHeader.set(headerUnaryEncoding, compression.response.name);
       }
     } catch (e) {
       let error: DubboError | undefined;
@@ -301,7 +304,7 @@ function createUnaryHandler<I extends Message<I>, O extends Message<O>>(
 }
 
 async function readUnaryMessageFromBody(
-  readMaxBytes: number,
+  opt: UniversalHandlerOptions,
   compression: Compression | null,
   request: UniversalServerRequest,
   signal: AbortSignal
@@ -314,14 +317,14 @@ async function readUnaryMessageFromBody(
   ) {
     let reqBytes = await readAllBytes(
       iterateWithSignal(() => body, signal),
-      readMaxBytes,
+      Math.min(opt.readMaxBytes, opt.maxBodySize ?? Infinity),
       request.header.get(headerUnaryContentLength)
     );
     if (compression) {
       reqBytes = await decompressWithLimit(
         compression,
         reqBytes,
-        readMaxBytes,
+        Math.min(opt.readMaxBytes, opt.maxDecompressedMessageSize ?? Infinity),
         signal
       );
     }
@@ -331,7 +334,7 @@ async function readUnaryMessageFromBody(
 }
 
 async function readUnaryMessageFromQuery(
-  readMaxBytes: number,
+  opt: UniversalHandlerOptions,
   compression: Compression | null,
   queryParams: URLSearchParams,
   signal: AbortSignal
@@ -348,7 +351,7 @@ async function readUnaryMessageFromQuery(
     decoded = await decompressWithLimit(
       compression,
       decoded,
-      readMaxBytes,
+      Math.min(opt.readMaxBytes, opt.maxDecompressedMessageSize ?? Infinity),
       signal
     );
   }
@@ -437,10 +440,13 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
         if (timeout.error) throw timeout.error;
         return undefined;
       }),
-      transformSplitEnvelope(opt.readMaxBytes, compressedFlag | endStreamFlag),
+      transformSplitEnvelope(
+        opt.readMaxBytes, compressedFlag | endStreamFlag,
+        opt.maxBodySize, req.header.get("Content-Length")
+      ),
       transformDecompressEnvelope(
         compression.request,
-        opt.readMaxBytes,
+        Math.min(opt.readMaxBytes, opt.maxDecompressedMessageSize ?? Infinity),
         context.signal
       ),
       transformParseEnvelope(
@@ -454,7 +460,8 @@ function createStreamHandler<I extends Message<I>, O extends Message<O>>(
       transformCompressEnvelope(
         compression.response,
         opt.compressMinBytes,
-        context.signal
+        context.signal,
+        opt.maxResponseBodySize
       ),
       // Emit the end-stream response even if the compressor failed or timed out.
       transformCatchFinally<EnvelopedMessage>((e) => {

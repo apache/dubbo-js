@@ -36,5 +36,5 @@ export function createMethodUrl(
 ): string {
   const s = typeof service == "string" ? service : service.typeName;
   const m = typeof method == "string" ? method : method.name;
-  return baseUrl.toString().replace(/\/?$/, `/${s}/${m}`);
+  return baseUrl.toString().replace(/\/$/, "") + `/${s}/${m}`;
 }

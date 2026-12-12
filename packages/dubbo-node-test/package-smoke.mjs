@@ -32,11 +32,12 @@ const entries = {
   '@apachedubbo/dubbo': ['createPromiseClient', 'createDubboRouter'],
   '@apachedubbo/dubbo-node': [
     'createDubbo',
+    'accessLog',
     'createTripleTransport',
     'createJavaInterfaceClient'
   ],
   '@apachedubbo/dubbo-web': ['createDubboTransport', 'createGrpcWebTransport'],
-  '@apachedubbo/dubbo-observable': ['createObservable'],
+  '@apachedubbo/dubbo-observable': ['createObservable', 'createRpcTelemetry'],
   '@apachedubbo/dubbo-express': ['expressDubboMiddleware'],
   '@apachedubbo/dubbo-fastify': ['fastifyDubboPlugin'],
   '@apachedubbo/dubbo-next': ['nextJsApiRouter']
@@ -154,14 +155,21 @@ try {
     typeImports +
     `
 import type { MetricReader } from "@opentelemetry/sdk-metrics"
-import type { ReferenceConfig, TlsIdentity } from "@apachedubbo/dubbo-node"
+import type { HessianDecodeLimits, ReferenceConfig, ServiceHandle, TlsIdentity } from "@apachedubbo/dubbo-node"
 declare const metricReader: MetricReader
 declare const identity: TlsIdentity
 createObservable({ configuration: { metricReader } })
 const reference: ReferenceConfig = {
-  init: true, lazy: true, checkTimeoutMs: 1500, tls: { minVersion: "TLSv1.3" }
+  init: true, lazy: true, checkTimeoutMs: 1500, tls: { minVersion: "TLSv1.3" },
+  connections: 2, cache: { ttlMs: 100, partition: () => "public" }
 }
-const app = createDubbo({ application: { name: "package-smoke" }, reference })
+const limits: HessianDecodeLimits = { maxDepth: 32, allowedTypes: ["shop.Order"] }
+const app = createDubbo({
+  application: { name: "package-smoke" }, reference,
+  protocol: { tri: { accepts: 200, triple: { maxConcurrentStreams: 4 } } },
+  rpcObservers: [createRpcTelemetry(), accessLog(entry => void entry.durationMs)]
+})
+const handle: ServiceHandle = app.service({ name: "shop.Order" })
 app.rotateTlsIdentity(identity)
 app.rotateClientTls({ ca: [] }, { drainTimeoutMs: 2000 })
 `

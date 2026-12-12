@@ -23,7 +23,20 @@ type Matcher = (value: string | undefined) => boolean
 type Predicate = (valueOf: ValueOf, consumer?: ValueOf) => boolean
 type EndpointMatch = (endpoint: ServiceEndpoint) => boolean
 
+interface Affinity {
+  key: string
+  ratio: number
+}
+
+interface RouteOptions {
+  routes?: boolean
+  affinity?: boolean
+  onAffinity?: (service: string, method: string, key: string, ratio: number,
+    candidates: number, matched: number, fallback: boolean) => void
+}
+
 interface RuleSet {
+  affinity?: Affinity
   force: boolean
   conditions?: { when: Predicate; providers?: Predicate }[]
   tags?: Map<string, EndpointMatch>
@@ -35,15 +48,6 @@ interface RuleDocument {
   value?: RuleSet
   stop?: StopWatching
   listeners: Set<() => void>
-}
-
-function documentKeys(keys: ReturnType<typeof ruleKeys>): string[] {
-  return [
-    keys.consumer,
-    keys.exactService,
-    keys.service,
-    ...keys.providers.flatMap(({ condition, tag }) => [condition, tag])
-  ]
 }
 
 function ruleKeys(
@@ -58,6 +62,7 @@ function ruleKeys(
   return {
     consumer: context.application + '.condition-router',
     exactService: serviceKey + '.condition-router',
+    affinity: serviceKey + '.affinity-router',
     service: context.name + '.condition-router',
     providers: [
       ...new Set(endpoints.map((endpoint) => endpoint.instance.application))
@@ -90,8 +95,18 @@ export class RouteRules {
   constructor(
     private readonly center: ConfigCenter,
     private readonly group: string,
-    private readonly onError: WatchError
+    private readonly onError: WatchError,
+    private readonly options: RouteOptions = {}
   ) {}
+
+  private documentKeys(keys: ReturnType<typeof ruleKeys>): string[] {
+    const names = this.options.routes === false ? [] : [
+      keys.consumer, keys.exactService, keys.service,
+      ...keys.providers.flatMap(({ condition, tag }) => [condition, tag])
+    ]
+    if (this.options.affinity) names.push(keys.affinity)
+    return names
+  }
 
   get watchedRules(): number {
     return this.documents.size
@@ -105,7 +120,7 @@ export class RouteRules {
     return (endpoints) => {
       if (this.closed) return
       const next = new Set(
-        endpoints.length ? documentKeys(ruleKeys(context, endpoints)) : []
+        endpoints.length ? this.documentKeys(ruleKeys(context, endpoints)) : []
       )
       for (const key of next) {
         if (owned.has(key)) continue
@@ -134,7 +149,7 @@ export class RouteRules {
     forceTag?: boolean
   ): PendingRouteSelection {
     const keys = ruleKeys(context, endpoints)
-    const names = documentKeys(keys)
+    const names = this.documentKeys(keys)
     const documents = names.map((key) => this.documents.get(key))
     let stop: StopWatching = () => undefined
     const pending = new Promise<readonly ServiceEndpoint[]>((resolve) => {
@@ -169,7 +184,7 @@ export class RouteRules {
   ): readonly ServiceEndpoint[] | undefined {
     if (this.closed || !endpoints.length) return []
     const keys = ruleKeys(context, endpoints)
-    if (documentKeys(keys).some((key) => !this.documents.get(key)?.loaded))
+    if (this.documentKeys(keys).some((key) => !this.documents.get(key)?.loaded))
       return
     return this.evaluate(context, endpoints, keys, tag, forceTag)
   }
@@ -237,8 +252,20 @@ export class RouteRules {
         )
       }
     }
-    if (tag === '*') return all
-    return matching.length ? matching : untagged
+    // Affinity can only narrow the result of hard isolation rules. Its
+    // fallback must never restore a disabled, excluded or untagged provider.
+    const eligible = tag === '*' ? all : matching.length ? matching : untagged
+    const affinity = this.documents.get(keys.affinity)?.value?.affinity
+    if (!affinity || !eligible.length) return eligible
+    const { key, ratio } = affinity
+    const local = consumer(key)
+    const preferred = eligible.filter(endpoint =>
+      local !== undefined && getProviderValue(endpoint, key) === local)
+    const fallback = preferred.length / eligible.length < ratio / 100
+    if (context.method)
+      this.options.onAffinity?.(context.name, context.method, key, ratio,
+        eligible.length, preferred.length, fallback)
+    return fallback ? eligible : preferred
   }
 
   close(): void {
@@ -262,7 +289,8 @@ export class RouteRules {
       listeners: new Set()
     }
     this.documents.set(key, entry)
-    const kind = key.endsWith('.tag-router') ? 'tag' : 'condition'
+    const kind = key.endsWith('.tag-router') ? 'tag' :
+      key.endsWith('.affinity-router') ? 'affinity' : 'condition'
     entry.stop = this.center.watchConfig(
       this.group,
       key,
@@ -288,7 +316,7 @@ export class RouteRules {
 
 function parseRules(
   raw: string | undefined,
-  kind: 'tag' | 'condition'
+  kind: 'tag' | 'condition' | 'affinity'
 ): RuleSet | undefined {
   if (!raw?.trim()) return
   if (Buffer.byteLength(raw) > 256 * 1024)
@@ -296,6 +324,20 @@ function parseRules(
   const document = parseDocument(raw)
   if (document.errors.length) throw document.errors[0]
   const root = object(document.toJS({ maxAliasCount: 0 }))
+  if (kind === 'affinity') {
+    if (root.configVersion !== 'v3.1' || root.scope !== 'service')
+      throw new Error('affinity requires a v3.1 service rule')
+    if (root.enabled === false) return
+    if (root.enabled !== undefined && root.enabled !== true)
+      throw new Error('invalid affinity enabled flag')
+    const { key, ratio = 0 } = object(root.affinityAware)
+    if (typeof key !== 'string' || !/^[a-zA-Z0-9_.-]+$/.test(key) ||
+        (typeof ratio !== 'number' && typeof ratio !== 'string') ||
+        !String(ratio).trim() || !Number.isFinite(Number(ratio)) ||
+        Number(ratio) < 0 || Number(ratio) > 100)
+      throw new Error('invalid affinity key or ratio')
+    return { force: false, affinity: { key, ratio: Number(ratio) } }
+  }
   if (root.enabled === false) return
   if (root.configVersion !== undefined && root.configVersion !== 'v3.0')
     throw new Error('routing rule requires configVersion v3.0')

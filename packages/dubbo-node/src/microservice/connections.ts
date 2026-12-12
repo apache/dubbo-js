@@ -49,6 +49,8 @@ export interface ConnectionOptions extends Http2SessionOptions {
   tcpKeepAliveMs?: number
   tcpNoDelay?: boolean
   maxConnections?: number
+  /** Maximum shared Triple sessions per origin and TLS profile. Opened on demand. */
+  maxConnectionsPerAddress?: number
   maxConcurrentCallsPerConnection?: number
   failureThreshold?: number
   recoveryInitialDelayMs?: number
@@ -65,6 +67,9 @@ export interface ConnectionStatus {
   state: ReturnType<Http2SessionManager['state']>
   pooled: boolean
   activeCalls: number
+  /** Zero-based index within a managed Triple pool. */
+  sessionIndex?: number
+  isolated?: boolean
   consecutiveFailures: number
   retryAt?: number
 }
@@ -75,18 +80,35 @@ interface HttpJsonProfile {
   id: number
   httpVersion: '1.1'
   options: HttpJsonOptions
+  isolated?: boolean
+}
+
+interface SessionGroup {
+  limit: number
+  slots: TripleProfile[]
 }
 
 interface TripleProfile {
   id: number
   httpVersion: '2'
   tls: ClientTlsOptions
+  group?: SessionGroup
+  sessionIndex?: number
+  isolated?: boolean
 }
 
 export type ConnectionMode = boolean | HttpJsonProfile | TripleProfile
 
 export function usesHttp1(mode: ConnectionMode): mode is true | HttpJsonProfile {
   return mode === true || (typeof mode === 'object' && mode.httpVersion === '1.1')
+}
+
+function groupOf(mode: ConnectionMode): SessionGroup | undefined {
+  return typeof mode === 'object' && mode.httpVersion === '2' ? mode.group : undefined
+}
+
+function slots(mode: ConnectionMode): readonly ConnectionMode[] {
+  return groupOf(mode)?.slots ?? [mode]
 }
 
 interface ConnectionTarget {
@@ -115,6 +137,9 @@ function status(
         : state,
     pooled: entry !== undefined,
     activeCalls: entry?.active ?? 0,
+    ...(typeof target.mode === 'object' && target.mode.isolated ? { isolated: true } : {}),
+    ...(typeof target.mode === 'object' && target.mode.httpVersion === '2' &&
+      target.mode.sessionIndex !== undefined ? { sessionIndex: target.mode.sessionIndex } : {}),
     consecutiveFailures: failure?.count ?? 0,
     retryAt: failure?.retryAt || undefined
   }
@@ -194,6 +219,8 @@ export class Connections {
   private nextProfile = 0
   private readonly maxProbes: number
   private readonly maxConnections: number
+  private readonly perAddress: number
+  private sharedTriple?: TripleProfile
   private readonly maxCalls: number
   private readonly threshold: number
   private readonly initialDelay: number
@@ -212,6 +239,7 @@ export class Connections {
     ) => void
   ) {
     this.maxConnections = options.maxConnections ?? 256
+    this.perAddress = options.maxConnectionsPerAddress ?? 1
     this.maxProbes = Math.min(8, this.maxConnections)
     this.maxCalls = options.maxConcurrentCallsPerConnection ?? 100
     this.threshold = options.failureThreshold ?? 1
@@ -223,6 +251,7 @@ export class Connections {
       pingIntervalMs: options.pingIntervalMs ?? 1,
       pingTimeoutMs: options.pingTimeoutMs ?? 15_000,
       maxConnections: this.maxConnections,
+      maxConnectionsPerAddress: this.perAddress,
       maxConcurrentCallsPerConnection: this.maxCalls,
       failureThreshold: this.threshold,
       recoveryInitialDelayMs: this.initialDelay,
@@ -295,15 +324,30 @@ export class Connections {
     return this.entries.get(entry.key) === entry
   }
 
-  triple(tls?: ClientTlsOptions): ConnectionMode {
-    return tls ? this.tlsProfile(tls).triple : false
+  triple(tls?: ClientTlsOptions, connections = 0, isolate = false): ConnectionMode {
+    if (connections !== 0) assertPositive(connections, 'connections')
+    const isolated = isolate || connections > 0
+    const limit = Math.min(connections || this.perAddress, this.maxConnections)
+    if (!isolated && !tls && limit === 1) return false
+    const root: TripleProfile = isolated
+      ? { id: ++this.nextProfile, httpVersion: '2', tls: { ...tls }, isolated }
+      : tls ? this.tlsProfile(tls).triple
+        : this.sharedTriple ??= { id: ++this.nextProfile, httpVersion: '2', tls: {} }
+    if (limit > 1 && !root.group) {
+      root.group = { limit, slots: [root] }
+      root.sessionIndex = 0
+    }
+    return root
   }
 
-  httpJson(options?: HttpJsonOptions, tls?: ClientTlsOptions): ConnectionMode {
-    if (options && Object.keys(options).length) {
+  httpJson(options?: HttpJsonOptions, tls?: ClientTlsOptions, isolated = false): ConnectionMode {
+    if (isolated && options?.agent)
+      throw new DubboError('isolated HTTP JSON references cannot share a custom agent', Code.InvalidArgument)
+    if (isolated || (options && Object.keys(options).length)) {
       return {
         id: ++this.nextProfile,
         httpVersion: '1.1',
+        isolated,
         options: { ...tls, ...options }
       }
     }
@@ -324,20 +368,29 @@ export class Connections {
   }
 
   available(endpoint: ServiceEndpoint, mode: ConnectionMode): boolean {
-    const key = connectionKey(endpoint.url, mode)
-    const connection = this.entries.get(key)
-    return (
-      this.verified.has(key) &&
-      !this.failures.get(key)?.retryAt &&
-      connection?.state() !== 'error'
-    )
+    return this.verifiedKey(endpoint, mode) !== undefined
+  }
+
+  private verifiedKey(endpoint: ServiceEndpoint, mode: ConnectionMode): string | undefined {
+    let previous: string | undefined
+    for (const slot of slots(mode)) {
+      const key = connectionKey(endpoint.url, slot)
+      if (!this.verified.has(key) || this.failures.get(key)?.retryAt) continue
+      const state = this.entries.get(key)?.state()
+      if (state === 'open' || state === 'idle') return key
+      if (state !== 'error') previous = key
+    }
+    return previous
   }
 
   hasReadyConnection(endpoint: ServiceEndpoint, mode: ConnectionMode): boolean {
-    const entry = this.entries.get(connectionKey(endpoint.url, mode))
-    const state = entry?.state()
-    return entry !== undefined && (state === 'open' || state === 'idle') &&
-      (usesHttp1(mode) || entry.manager.hasRequestCapacity())
+    return slots(mode).some(slot => {
+      const key = connectionKey(endpoint.url, slot)
+      const entry = this.entries.get(key)
+      const state = entry?.state()
+      return entry !== undefined && entry.active < this.maxCalls && !this.failures.get(key)?.retryAt &&
+        (state === 'open' || state === 'idle') && (usesHttp1(slot) || entry.manager.hasRequestCapacity())
+    })
   }
 
   monitor(
@@ -352,28 +405,31 @@ export class Connections {
   observe(
     mode?: ConnectionMode
   ): (endpoints: readonly ServiceEndpoint[]) => void {
-    const modes = mode === undefined ? [false, true] : [mode]
-    let previous = new Set<string>()
+    const modes = mode === undefined ? [this.triple(), true] : [mode]
+    let previous = new Map<string, ConnectionTarget>()
     return (endpoints) => {
       if (this.closed) return
-      const keys = new Set(
+      const keys = new Map(
         endpoints.flatMap(({ url }) =>
-          modes.map((item) => connectionKey(url, item))
+          modes.map((item) => [connectionKey(url, item), { url, mode: item }] as const)
         )
       )
-      for (const key of previous) {
+      for (const [key, target] of previous) {
         if (keys.has(key)) continue
         const count = this.retained.get(key) ?? 0
         if (count > 1) this.retained.set(key, count - 1)
         else {
           this.retained.delete(key)
-          this.verified.delete(key)
-          this.failures.delete(key)
-          const entry = this.entries.get(key)
-          if (entry) this.removeIfUnused(entry)
+          for (const slot of slots(target.mode)) {
+            const id = connectionKey(target.url, slot)
+            this.verified.delete(id)
+            this.failures.delete(id)
+            const entry = this.entries.get(id)
+            if (entry) this.removeIfUnused(entry)
+          }
         }
       }
-      for (const key of keys) {
+      for (const key of keys.keys()) {
         if (!previous.has(key))
           this.retained.set(key, (this.retained.get(key) ?? 0) + 1)
       }
@@ -382,10 +438,14 @@ export class Connections {
   }
 
   canAttempt(endpoint: ServiceEndpoint, mode: ConnectionMode): boolean {
-    const key = connectionKey(endpoint.url, mode)
-    const connection = this.entries.get(key)
-    return !this.failures.get(key)?.retryAt &&
-      (!connection || connection.active < this.maxCalls)
+    const group = groupOf(mode)
+    if (group && group.slots.length < group.limit) return true
+    return slots(mode).some(slot => {
+      const key = connectionKey(endpoint.url, slot)
+      const connection = this.entries.get(key)
+      return !this.failures.get(key)?.retryAt &&
+        (!connection || connection.active < this.maxCalls)
+    })
   }
 
   watchAvailability(
@@ -429,6 +489,35 @@ export class Connections {
     mode: ConnectionMode,
     preserve?: ReadonlySet<string>
   ): Connection | undefined {
+    const group = groupOf(mode)
+    if (group) {
+      let unused: TripleProfile | undefined
+      let ready: Connection | undefined
+      let fallback: Connection | undefined
+      for (const slot of group.slots) {
+        const key = connectionKey(endpoint.url, slot)
+        const entry = this.entries.get(key)
+        if (entry) this.recordSessionError(entry)
+        if (this.failures.get(key)?.retryAt) continue
+        if (!entry) {
+          unused ??= slot
+          continue
+        }
+        if (entry.active >= this.maxCalls) continue
+        if (entry.manager.hasImmediateCapacity(entry.active)) {
+          if (!ready || entry.active < ready.active) ready = entry
+        } else if (!entry.active && !entry.connecting && entry.state() === 'closed') {
+          unused ??= slot
+        } else if (!fallback || entry.active < fallback.active) fallback = entry
+      }
+      if (ready) return ready
+      if (!unused && group.slots.length < group.limit) {
+        unused = { ...group.slots[0], id: ++this.nextProfile, sessionIndex: group.slots.length }
+        group.slots.push(unused)
+      }
+      // Prefer expansion to queuing. A busy global pool may still admit a queued stream.
+      return (unused && this.getOrCreate(endpoint.url, unused, preserve)) || fallback
+    }
     const key = connectionKey(endpoint.url, mode)
     if (this.failures.get(key)?.retryAt) return
     const entry = this.getOrCreate(endpoint.url, mode, preserve)
@@ -473,7 +562,8 @@ export class Connections {
             }
           }
         : { ...this.options }
-    const entry = new Connection(url, options, mode, () => this.notifyEndpoint(key))
+    const ownerKey = connectionKey(url, groupOf(mode)?.slots[0] ?? mode)
+    const entry = new Connection(url, options, mode, () => this.notifyEndpoint(ownerKey))
     this.entries.set(key, entry)
     return entry
   }
@@ -527,7 +617,7 @@ export class Connections {
     const removed = this.removeIfUnused(entry)
     if (dispatched || (wasFull &&
         (usesHttp1(entry.mode) || entry.manager.hasRequestCapacity())))
-      this.notifyEndpoint(entry.key)
+      this.notifyEndpoint(entry.ownerKey)
     if (!removed && !entry.active && !entry.openingWaiters) this.notifyPoolSlot()
   }
 
@@ -552,7 +642,7 @@ export class Connections {
     this.failures.delete(entry.key)
     if (recovering) {
       this.onHealth?.('recovered', status(entry, entry, undefined))
-      this.notifyEndpoint(entry.key)
+      this.notifyEndpoint(entry.ownerKey)
     }
   }
 
@@ -572,7 +662,7 @@ export class Connections {
   }
 
   private verify(entry: Connection): void {
-    if (this.entries.get(entry.key) === entry && this.retained.has(entry.key))
+    if (this.entries.get(entry.key) === entry && this.retained.has(entry.ownerKey))
       this.verified.set(entry.key, entry.url)
   }
 
@@ -580,7 +670,7 @@ export class Connections {
     clearTimeout(this.draining.get(entry))
     this.draining.delete(entry)
     entry.close()
-    this.notifyEndpoint(entry.key)
+    this.notifyEndpoint(entry.ownerKey)
     this.notifyPoolSlot()
   }
 
@@ -592,7 +682,7 @@ export class Connections {
 
   private removeIfUnused(entry: Connection): boolean {
     if (
-      this.retained.has(entry.key) ||
+      this.retained.has(entry.ownerKey) ||
       entry.active ||
       this.entries.get(entry.key) !== entry
     )
@@ -603,7 +693,7 @@ export class Connections {
   }
 
   private fail(entry: Connection): void {
-    if (this.entries.get(entry.key) !== entry || !this.retained.has(entry.key))
+    if (this.entries.get(entry.key) !== entry || !this.retained.has(entry.ownerKey))
       return
     this.verified.delete(entry.key)
     const previous = this.failures.get(entry.key)
@@ -671,7 +761,7 @@ export class Connections {
         pending.push({ endpoints, mode })
         continue
       }
-      const key = connectionKey(confirmed.url, mode)
+      const key = this.verifiedKey(confirmed, mode)!
       preserve.add(key)
       const state = this.entries.get(key)?.state()
       if (!usesHttp1(mode) && (state === 'closed' || state === 'draining')) {
@@ -682,8 +772,8 @@ export class Connections {
       if (this.probes.size >= this.maxProbes) break
       if (
         endpoints.some(
-          (endpoint) =>
-            this.entries.get(connectionKey(endpoint.url, mode))?.connecting !== undefined
+          (endpoint) => slots(mode).some(slot =>
+            this.entries.get(connectionKey(endpoint.url, slot))?.connecting !== undefined)
         )
       )
         continue
@@ -805,6 +895,7 @@ function createProbeRequest(url: URL, options: HttpJsonOptions): ClientRequest {
 
 export class Connection {
   readonly key: string
+  readonly ownerKey: string
   readonly manager: Http2SessionManager
   readonly transport: Transport
   readonly httpAgent?: HttpAgent
@@ -823,6 +914,7 @@ export class Connection {
     onRequestAvailable?: () => void
   ) {
     this.key = connectionKey(url, mode)
+    this.ownerKey = connectionKey(url, groupOf(mode)?.slots[0] ?? mode)
     if (usesHttp1(mode)) {
       const referenceOptions = typeof mode === 'object' ? mode.options : undefined
       const agentOptions = {

@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Code, DubboError } from "@apachedubbo/dubbo";
 import {
+  createDubbo,
   createJavaInterfaceClient,
   defineJavaInterface,
 } from "@apachedubbo/dubbo-node";
@@ -59,6 +60,9 @@ linkFields.next = linkSchema;
 linkFields.alias = linkSchema;
 
 const service = defineJavaInterface(serviceName, {
+  identifyLong: unary("identify", ["long"], stringType),
+  identifyString: unary("identify", [stringType], stringType),
+  echoUser: unary("echoUser", [userType], userType, [userSchema], userSchema),
   profileTypes: unary("profileTypes", [profileType], stringType, [
     profileSchema,
   ]),
@@ -102,12 +106,51 @@ const service = defineJavaInterface(serviceName, {
 });
 
 export function registerHessianCompatibilityTests(getConnection) {
-  const client = () =>
+  const client = (hessian) =>
     createJavaInterfaceClient(service, {
       ...getConnection(),
       encoding: "wrapper",
+      hessian,
       timeoutMs,
     });
+
+  test("Hessian2 checks class names on Java replies, aliases and exceptions before conversion", async () => {
+    const strict = client({ allowedTypes: [userType, linkType] });
+    assert.deepEqual(await strict.echoUser({ ...user, futureField: "ignored" }), user);
+    const link = await strict.javaLink();
+    assert.equal(link.next, link);
+    assert.equal(link.alias, link);
+    await assert.rejects(strict.javaProfile(), { code: Code.PermissionDenied });
+    await assert.rejects(strict.fail(), (error) =>
+      error.code === Code.PermissionDenied && error.metadata.has("tri-exception-code")
+    );
+    assert.equal(await strict.identifyLong(user.id), "long:" + user.id);
+    assert.equal(await strict.identifyString(String(user.id)), "string:" + user.id);
+    await assert.rejects(client({ maxDepth: 1 }).javaProfile(), { code: Code.ResourceExhausted });
+    await assert.rejects(client({ maxReferences: 1 }).javaProfile(), { code: Code.ResourceExhausted });
+    await assert.rejects(client({ maxCollectionSize: 1 }).echoUsers([user, user]), {
+      code: Code.ResourceExhausted,
+    });
+    assertProfile(await client().javaProfile());
+  });
+
+  test("Hessian2 managed references enforce independent decode budgets on one connection", async () => {
+    const app = createDubbo({ application: { name: "hessian-budget-consumer" } });
+    const { baseUrl: url, group, version } = getConnection();
+    const params = { url, group, version, encoding: "wrapper" };
+    try {
+      await app.start();
+      const strict = app.referenceJava(service, { ...params, hessian: { allowedTypes: [] } });
+      const normal = app.referenceJava(service, params);
+      await assert.rejects(strict.echoUser(user), { code: Code.PermissionDenied });
+      assert.deepEqual(await normal.echoUser(user), user);
+      assert.equal(await strict.identifyString("plain"), "string:plain");
+      assert.equal(app.connectionStatus().length, 1);
+      assert.equal(app.connectionStatus()[0].consecutiveFailures, 0);
+    } finally {
+      await app.close();
+    }
+  });
 
   test("Hessian2 resolves the Java class of nested DTOs from optional schemas", async () => {
     const sdk = client();

@@ -14,7 +14,9 @@
 // limitations under the License.
 
 import { Code, DubboError } from "@apachedubbo/dubbo";
-import { DecoderV2, EncoderV2 } from "hessian.js";
+import { EncoderV2 } from "hessian.js";
+import { BoundedHessianDecoder, hessianLimits } from "./hessian-limits.js";
+import type { HessianDecodeLimits } from "./hessian-options.js";
 import {
   decodeJavaValue,
   encodeJavaValue,
@@ -206,10 +208,11 @@ export function encodeHessian(
 
 export function decodeHessian(
   bytes: Uint8Array,
-  schema?: JavaTypeSchema
+  schema?: JavaTypeSchema,
+  limits?: HessianDecodeLimits
 ): unknown {
-  const decoder = new HessianDecoder(Buffer.from(bytes));
-  const value = decoder.read();
+  const decoder = new HessianDecoder(Buffer.from(bytes), hessianLimits(limits));
+  const value = decoder.decode();
   if (schema === undefined) return value;
 
   const entries = (input: object) =>
@@ -358,7 +361,7 @@ class HessianEncoder extends EncoderV2 {
   }
 }
 
-class HessianDecoder extends DecoderV2 {
+class HessianDecoder extends BoundedHessianDecoder {
   readonly maps = new WeakMap<object, Map<unknown, unknown>>();
   readonly classNames = new WeakMap<object, string>();
 
@@ -374,9 +377,9 @@ class HessianDecoder extends DecoderV2 {
     }
   }
 
-  override read(withType?: boolean): unknown {
+  protected override readValue(withType?: boolean): unknown {
     const code = this.byteBuffer.get(this.byteBuffer.position());
-    if (code !== 0x55 && code !== 0x57) return super.read(withType);
+    if (code !== 0x55 && code !== 0x57) return super.readValue(withType);
 
     // hessian.js 2.11 only dispatches fixed-length Hessian2 lists.
     this.byteBuffer.skip(1);
@@ -387,6 +390,7 @@ class HessianDecoder extends DecoderV2 {
     let next = this.byteBuffer.get(this.byteBuffer.position());
     while (next !== 0x5a) {
       if (next === undefined) throw new TypeError("unterminated Hessian2 list");
+      this.checkSize(items.length + 1);
       items.push(this.read(withType));
       next = this.byteBuffer.get(this.byteBuffer.position());
     }
@@ -404,7 +408,10 @@ class HessianDecoder extends DecoderV2 {
     const doubleTags = new Map<unknown, number>();
     const endOfMap = 0x5a;
     let code = this.byteBuffer.get(this.byteBuffer.position());
+    let count = 0;
     while (code !== endOfMap) {
+      if (code === undefined) throw new TypeError("unterminated Hessian2 map");
+      this.checkSize(++count);
       const double =
         code !== undefined && this.BYTE_CODES[code] === "readDouble";
       const key = this.read();

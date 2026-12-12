@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { CallStatistics, LoadBalancer } from './load-balance.js'
+import { CallStatistics, consistentHashOptions, LoadBalancer } from './load-balance.js'
 import type { ServiceEndpoint } from './metadata.js'
 
 function endpoint(port: number, group = 'a', weight = '100'): ServiceEndpoint {
@@ -75,5 +75,32 @@ describe('shared load balancing statistics', () => {
     expect(chooser.select('greet', endpoints, 'shortestresponse', 'Greet')).toBe(alternate)
     statistics.setWindowSize(60_000)
     expect(chooser.select('greet', endpoints, 'shortestresponse', 'Greet')).toBe(primary)
+  })
+})
+
+describe('consistent hash options', () => {
+  const input = {
+    method: 'greet', wireMethod: 'Greet',
+    advertised: { 'hash.nodes': '128', 'Greet.hash.nodes': '64', 'Greet.hash.arguments': '1,0,5' },
+    args: [9223372036854775807n, '租户-1']
+  }
+  it('uses provider method parameters unless the consumer supplies its own', () => {
+    expect(consistentHashOptions(input)).toEqual({ key: '租户-19223372036854775807', nodes: 64 })
+    expect(consistentHashOptions({ ...input, args: [null, '租户-0'] }).key).toBe('租户-0null')
+    expect(consistentHashOptions({
+      ...input, parameters: { 'hash.nodes': '32', 'hash.arguments': '1' }
+    })).toEqual({ key: '租户-1', nodes: 32 })
+  })
+
+  it('does not stringify an arbitrary object or read a streaming request', () => {
+    const selector = jasmine.createSpy('selector').and.returnValue('tenant')
+    expect(consistentHashOptions({ ...input, args: [{}] }).key).toBeUndefined()
+    expect(consistentHashOptions({ ...input, args: undefined, selector }).key).toBeUndefined()
+    expect(consistentHashOptions({ ...input, key: '', selector }).key).toBe('')
+    expect(selector).not.toHaveBeenCalled()
+    expect(consistentHashOptions({ ...input, selector }).key).toBe('tenant')
+    expect(() => consistentHashOptions({ ...input, args: [], missing: 'reject' })).toThrow()
+    expect(() => consistentHashOptions({ ...input, parameters: { 'hash.nodes': '2048' } })).toThrow()
+    expect(() => consistentHashOptions({ ...input, parameters: { 'hash.arguments': '0,x' } })).toThrow()
   })
 })

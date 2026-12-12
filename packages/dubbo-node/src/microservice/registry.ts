@@ -17,6 +17,10 @@ import { abortWithReason } from '@apachedubbo/dubbo/protocol'
 import { compareJavaStrings } from './java-interop.js'
 
 export interface RegistryConfig {
+  /** Registry selection controls. Independent of the Nacos naming cluster. */
+  preferred?: boolean
+  zone?: string
+  weight?: number
   address: string
   group?: string
   namespace?: string
@@ -30,6 +34,8 @@ export interface RegistryConfig {
   timeoutMs?: number
   sessionTimeoutMs?: number
   pollIntervalMs?: number
+  /** Nacos only. Hold a single unconfirmed empty list for at most this long. */
+  emptyProtectionMs?: number
   check?: boolean
   register?: boolean
   subscribe?: boolean
@@ -127,7 +133,7 @@ export interface InstanceRegistry {
   register(instance: RegistryInstance, revision?: RegistryPublicationRevision): Promise<RegistryRegistration>
   watchInstances(
     app: string,
-    update: (instances: RegistryInstance[]) => void,
+    update: (instances: RegistryInstance[], emptyProtectionMs?: number) => void,
     onError: WatchError,
     onChecked?: () => void
   ): StopWatching
@@ -182,6 +188,11 @@ export async function createRegistry(
     }
   }
   const url = new URL(config.address)
+  const grace = config.emptyProtectionMs ?? 0
+  if (!Number.isSafeInteger(grace) || grace < 0 || grace > 2_147_483_647)
+    throw new Error('emptyProtectionMs must be an integer between 0 and 2147483647')
+  if (grace && url.protocol !== 'nacos:')
+    throw new Error('emptyProtectionMs applies only to Nacos instance lists')
   const options = {
     ...config,
     group: config.group ?? url.searchParams.get('group') ?? undefined,
@@ -265,7 +276,7 @@ export function watchSnapshot<T>(
   ) => Promise<T>,
   update: (value: T) => void,
   onError: WatchError,
-  onChecked?: () => void
+  onChecked?: (value: T) => void
 ): StopWatching {
   let closed = false
   let reading: AbortController | undefined
@@ -302,7 +313,7 @@ export function watchSnapshot<T>(
     try {
       const value = await read(invalidate, attempt.signal)
       if (closed || attempt.signal.aborted) return
-      onChecked?.()
+      onChecked?.(value)
       const fingerprint = JSON.stringify(value)
       if (!delivered || failed || fingerprint !== previous) {
         previous = fingerprint

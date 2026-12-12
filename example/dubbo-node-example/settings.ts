@@ -17,6 +17,15 @@ import type { DubboOptions } from "@apachedubbo/dubbo-node";
 
 export const scope = { group: "dubbo", version: "1.0.0" };
 export const registryAddress = process.env.DUBBO_REGISTRY_URL;
+export const secondRegistry = process.env.DUBBO_SECOND_REGISTRY_URL;
+export const region = process.env.DUBBO_REGION;
+
+const username = process.env.DUBBO_RPC_USERNAME;
+const password = process.env.DUBBO_RPC_PASSWORD;
+if ((username !== undefined || password !== undefined) && (!username || !password)) {
+  throw new Error("Set both DUBBO_RPC_USERNAME and DUBBO_RPC_PASSWORD");
+}
+export const rpcAuth = username && password ? { username, password } : undefined;
 
 export function discoveryOptions(publish = false): Pick<DubboOptions, "registry" | "configCenter"> {
   if (!registryAddress) return {};
@@ -25,6 +34,7 @@ export function discoveryOptions(publish = false): Pick<DubboOptions, "registry"
     registry: {
       main: {
         address: registryAddress,
+        zone: "east",
         username: process.env.DUBBO_REGISTRY_USERNAME,
         password: process.env.DUBBO_REGISTRY_PASSWORD,
         ...(publish && writer && {
@@ -34,9 +44,27 @@ export function discoveryOptions(publish = false): Pick<DubboOptions, "registry"
           },
         }),
       },
+      ...(!publish && secondRegistry && {
+        secondary: {
+          address: secondRegistry,
+          zone: "west",
+          username: process.env.DUBBO_SECOND_REGISTRY_USERNAME,
+          password: process.env.DUBBO_SECOND_REGISTRY_PASSWORD,
+        },
+      }),
     },
     configCenter: process.env.DUBBO_CONFIG_CENTER === "1"
-      ? { registry: "main" }
+      ? {
+        registry: "main",
+        ...(publish && process.env.DUBBO_PROVIDER_CONFIGURATORS === "1" && {
+          providerConfigurators: true,
+        }),
+        ...(!publish && process.env.DUBBO_GOVERNANCE === "1" && {
+          routes: true,
+          affinity: true,
+          configurators: true,
+        }),
+      }
       : undefined,
   };
 }

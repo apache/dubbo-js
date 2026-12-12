@@ -148,10 +148,13 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
         if (timeout.error) throw timeout.error;
         return undefined;
       }),
-      transformSplitEnvelope(opt.readMaxBytes, compressedFlag),
+      transformSplitEnvelope(
+        opt.readMaxBytes, compressedFlag,
+        opt.maxBodySize, req.header.get("Content-Length")
+      ),
       transformDecompressEnvelope(
         compression.request,
-        opt.readMaxBytes,
+        Math.min(opt.readMaxBytes, opt.maxDecompressedMessageSize ?? Infinity),
         context.signal
       ),
       transformParseEnvelope(serialization.getI(type.binary)),
@@ -160,7 +163,8 @@ function createHandler<I extends Message<I>, O extends Message<O>>(
       transformCompressEnvelope(
         compression.response,
         opt.compressMinBytes,
-        context.signal
+        context.signal,
+        opt.maxResponseBodySize
       ),
       transformJoinEnvelopes(),
       transformCatchFinally<Uint8Array>((e): void => {

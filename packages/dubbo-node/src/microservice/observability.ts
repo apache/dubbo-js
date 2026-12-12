@@ -16,6 +16,9 @@
 import type { Code } from '@apachedubbo/dubbo'
 import type { DubboAddress } from './application.js'
 import type { ConnectionStatus } from './connections.js'
+import type { MetadataReportStatus } from './metadata-report.js'
+import type { FailbackPhase } from './failback.js'
+import type { ServicePhase } from './service-lifecycle.js'
 import type {
   RegistryPollObservation,
   RegistryPollStatus,
@@ -32,12 +35,36 @@ export type DubboApplicationState =
 export interface DubboStatus {
   state: DubboApplicationState
   ready: boolean
+  /** All references required at startup currently have a reachable provider. */
+  referencesReady: boolean
+  /** All enabled routes are live and registered with their selected registries. */
+  exportsReady: boolean
+  services: readonly DubboServiceStatus[]
   addresses: Readonly<Record<string, DubboAddress>>
   connections: readonly ConnectionStatus[]
   registries: Readonly<Record<string, DubboRegistryStatus>>
   references: readonly DubboReferenceStatus[]
   subscriptions: number
   routingRules: number
+  configuratorRules: number
+}
+
+export interface DubboServiceStatus {
+  service: string
+  group?: string
+  version?: string
+  protocol: string
+  path: string
+  listening: boolean
+  exported: boolean
+  phase: ServicePhase
+  activeCalls: number
+  registration: 'private' | 'manual' | 'pending' | 'partial' | 'registered' | 'withdrawn'
+  registeredRegistryIds: readonly string[]
+  /** Registries still publishing the desired application metadata revision. */
+  pendingRegistryIds: readonly string[]
+  /** Applied provider rules only. Does not include extension parameters or credentials. */
+  providerOverrides: Readonly<Record<string, string>>
 }
 
 export interface DubboSnapshotStatus {
@@ -55,6 +82,7 @@ export interface DubboRegistryOperationStatus {
 }
 
 export interface DubboRegistryStatus {
+  report?: MetadataReportStatus
   required: boolean
   connect: DubboRegistryOperationStatus
   publish: DubboRegistryOperationStatus
@@ -73,6 +101,29 @@ export interface DubboReferenceStatus {
 }
 
 export type DubboEventDetails =
+  | { type: 'failback'; job: string; callId?: string; phase: FailbackPhase; attempt: number; service: string; method: string }
+  | { type: 'deprecated' | 'cacheHit'; service: string; method: string }
+  | { type: 'fallback'; service: string; method: string; code: Code }
+  | {
+      type: 'registrySelection'
+      service: string
+      method: string
+      id: string
+      reason: 'preferred' | 'zone' | 'weight'
+      candidates: number
+    }
+  | {
+      type: 'affinity'
+      service: string
+      method: string
+      key: string
+      ratio: number
+      candidates: number
+      matched: number
+      fallback: boolean
+    }
+  | { type: 'configurator'; service: string; sources: readonly string[]; disabled: number; eligible: number }
+  | { type: 'hashFallback'; service: string; method: string }
   | { type: 'application'; state: DubboApplicationState }
   | {
       type: 'registry'
@@ -80,6 +131,7 @@ export type DubboEventDetails =
       operation: 'connect' | 'publish'
       success: boolean
     }
+  | { type: 'subscription'; service: string; outcome: 'replaced' | 'blocked' | 'retained' }
   | { type: 'discovery'; service: string; endpoints: number }
   | ({ type: 'registryRequest'; id: string } & RegistryRequestObservation)
   | ({ type: 'registryPoll'; id: string } & RegistryPollObservation)

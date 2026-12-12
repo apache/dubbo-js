@@ -14,6 +14,7 @@
 // limitations under the License.
 
 import { randomInt } from 'node:crypto'
+import { Code, DubboError } from '@apachedubbo/dubbo'
 import { parseAdaptiveFeedback } from './adaptive-load.js'
 import type { AdaptiveFeedback } from './adaptive-load.js'
 import type { ServiceEndpoint } from './metadata.js'
@@ -39,6 +40,47 @@ export type LoadBalanceSelector = (context: {
 
 export function isLoadBalance(value: string): value is LoadBalance {
   return (algorithms as readonly string[]).includes(value)
+}
+
+interface HashInput {
+  method: string
+  wireMethod: string
+  parameters?: Readonly<Record<string, string>>
+  advertised?: Readonly<Record<string, string>>
+  args?: readonly unknown[]
+  key?: string
+  selector?: (args: readonly unknown[]) => string | undefined
+  missing?: 'random' | 'reject'
+}
+
+export function consistentHashOptions(input: HashInput): { key?: string; nodes: number } {
+  const { method, wireMethod, parameters, advertised, args, selector, missing } = input
+  const parameter = (name: string) => parameters?.[name] ??
+    advertised?.[`${wireMethod}.${name}`] ?? advertised?.[`${method}.${name}`] ?? advertised?.[name]
+  const nodes = Number(parameter('hash.nodes') ?? 160)
+  if (!Number.isInteger(nodes) || nodes < 4 || nodes > 1024)
+    throw new DubboError('hash.nodes must be an integer from 4 to 1024', Code.InvalidArgument)
+  if (missing !== undefined && missing !== 'random' && missing !== 'reject')
+    throw new DubboError('missingHashKey must be random or reject', Code.InvalidArgument)
+  let key = input.key
+  if (key === undefined && args) {
+    if (selector) key = selector(args)
+    else {
+      const indices = (parameter('hash.arguments') ?? '0').split(',')
+      if (indices.some((index) => !/^\d+$/.test(index.trim())))
+        throw new DubboError('hash.arguments must contain argument indices', Code.InvalidArgument)
+      // Java skips out-of-range positions and appends null as the literal string "null".
+      const values = indices.map(Number).filter(i => i < args.length).map(i => args[i])
+      if (values.length && values.every(value => value === null ||
+        ['string', 'number', 'boolean', 'bigint'].includes(typeof value)))
+        key = values.map(String).join('')
+    }
+  }
+  if (key !== undefined && typeof key !== 'string')
+    throw new DubboError('consistent hash key must be a string', Code.InvalidArgument)
+  if (key === undefined && missing === 'reject')
+    throw new DubboError('consistenthash requires a hashKey or a usable unary key', Code.InvalidArgument)
+  return { key, nodes }
 }
 
 const randomRange = 2 ** 48 - 1
@@ -267,7 +309,9 @@ export class LoadBalancer {
       }
       return endpoints[endpoints.length - 1]
     }
-    const previous = this.roundRobin.get(method) ?? new Map<string, number>()
+    const center = endpoints[0].registryId
+    const counter = center === undefined ? method : JSON.stringify([center, method])
+    const previous = this.roundRobin.get(counter) ?? new Map<string, number>()
     const next = new Map<string, number>()
     const balancedTotal = total > 0 ? total : endpoints.length
     let selected = endpoints[0]
@@ -283,7 +327,7 @@ export class LoadBalancer {
       }
     }
     next.set(selected.url, greatest - balancedTotal)
-    this.roundRobin.set(method, next)
+    this.roundRobin.set(counter, next)
     return selected
   }
 

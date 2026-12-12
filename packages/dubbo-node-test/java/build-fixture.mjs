@@ -66,13 +66,15 @@ export async function buildJavaFixture(version, runtimeVersion = version) {
         '--es_opt=target=js,import_extension=.js',
         `--apache-dubbo-es_out=${generated}`,
         '--apache-dubbo-es_opt=target=js,import_extension=.js',
-        'src/main/proto/interop.proto'
+        'src/main/proto/interop.proto',
+        'src/main/proto/wire.proto'
       ],
       { cwd: source, stdio: 'inherit' }
     )
-    const [{ Payload }, { TripleInterop }, libraryFile] = await Promise.all([
+    const [{ Payload }, { TripleInterop }, { WireInterop }, libraryFile] = await Promise.all([
       import(pathToFileURL(join(generated, 'interop_pb.js')).href),
       import(pathToFileURL(join(generated, 'interop_dubbo.js')).href),
+      import(pathToFileURL(join(generated, 'wire_dubbo.js')).href),
       readFile(join(directory, 'classpath.txt'), 'utf8')
     ])
     const libraries = libraryFile.trim().split(delimiter)
@@ -81,7 +83,7 @@ export async function buildJavaFixture(version, runtimeVersion = version) {
       `Dubbo ${runtimeVersion} is missing from the Java fixture classpath`
     )
     const classpath = [join(directory, 'classes'), ...libraries].join(delimiter)
-    return { directory, classpath, Payload, TripleInterop }
+    return { directory, classpath, Payload, TripleInterop, WireInterop }
   } catch (error) {
     await rm(directory, { recursive: true, force: true })
     throw error

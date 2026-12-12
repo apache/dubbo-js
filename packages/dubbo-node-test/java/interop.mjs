@@ -2027,8 +2027,8 @@ if (version === "3.3.7") {
       await process.stop();
     }
   }, () => buildDirectory);
-  registerHessianCompatibilityTests(hessianConnection);
 }
+registerHessianCompatibilityTests(hessianConnection);
 
 test("a plain HTTP/1.1 client accesses the same Node IDL implementation with ProtoJSON", async () => {
   const { stdout } = await promisify(execFile)(

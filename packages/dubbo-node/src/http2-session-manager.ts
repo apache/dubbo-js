@@ -23,6 +23,8 @@ import {
 } from "./node-error.js";
 import { waitForConnection } from "./wait-for-connection.js";
 
+const deferSingleStreamReuse = process.versions.node.startsWith("26.");
+
 export interface Http2SessionOptions {
   /** Time to establish the connection and receive the peer's first SETTINGS. */
   connectTimeoutMs?: number;
@@ -173,6 +175,13 @@ export class Http2SessionManager {
       session.conn.destroyed || session.hasRequestCapacity();
   }
 
+  /** Can a managed caller open a stream without queuing behind another call? */
+  hasImmediateCapacity(activeCalls: number): boolean {
+    const state = this.s;
+    const session = state.t === "verifying" ? state.previous : state;
+    return session.t === "ready" && session.hasImmediateCapacity(activeCalls);
+  }
+
   private s:
     | StateClosed
     | StateError
@@ -294,6 +303,10 @@ export class Http2SessionManager {
       let stream: http2.ClientHttp2Stream | undefined;
       let openError: unknown;
       try {
+        // Reserve the slot first so FIFO ordering and zero-queue semantics
+        // remain intact. Recheck cancellation and GOAWAY after yielding.
+        const barrier = ready.reuseBarrier;
+        if (barrier) await (signal ? waitForConnection(barrier, signal) : barrier);
         if (cancellation !== this.cancellation) throw this.cancellation.reason;
         if (signal?.aborted) throw getAbortSignalReason(signal);
         if (!ready.canStartStream()) continue;
@@ -687,10 +700,12 @@ interface StateReady extends StateCommon {
    * Returns the number of open streams.
    */
   streamCount(): number;
+  reuseBarrier?: Promise<void>;
   takeStreamSlot(
     signal?: AbortSignal
   ): StreamSlot | Promise<StreamSlot | undefined> | undefined;
   canStartStream(): boolean;
+  hasImmediateCapacity(activeCalls: number): boolean;
   hasRequestCapacity(): boolean;
   stopAdmission(): void;
 
@@ -798,6 +813,10 @@ function ready(
     canStartStream() {
       return isAccepting() && streamCount < maxConcurrentStreams;
     },
+    hasImmediateCapacity(activeCalls) {
+      // Include calls admitted by the pool that have not taken their stream slot yet.
+      return pending.size === 0 && activeCalls < maxConcurrentStreams && hasStreamSlot();
+    },
     hasRequestCapacity,
     stopAdmission,
     requiresVerify(): boolean {
@@ -833,6 +852,23 @@ function ready(
             setImmediate(confirmResetSlots);
           }
         } else {
+          // With a one-stream peer and an early response, Node 26 can emit
+          // close before native stream accounting settles. If another call
+          // immediately needs this slot, confirm peer progress before sending
+          // HEADERS. An idle connection does not need an extra PING.
+          if (deferSingleStreamReuse && maxConcurrentStreams === 1 &&
+              stream.rstCode === http2.constants.NGHTTP2_NO_ERROR && isAccepting()) {
+            state.reuseBarrier = new Promise<void>((resolve) => {
+              const finish = () => {
+                state.reuseBarrier = undefined;
+                resolve();
+              };
+              setImmediate(() => {
+                if (reservedSlots > 0) confirmPeerProgress(finish);
+                else finish();
+              });
+            });
+          }
           releaseClosedSlots(1);
         }
       });
@@ -895,6 +931,14 @@ function ready(
   function confirmResetSlots(): void {
     const count = resetSlots;
     resetSlots = 0;
+    confirmPeerProgress(() => {
+      releaseClosedSlots(count);
+      confirmingResets = resetSlots > 0;
+      if (confirmingResets) setImmediate(confirmResetSlots);
+    });
+  }
+
+  function confirmPeerProgress(done: () => void): void {
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     if (!isAccepting()) return finish(false);
@@ -910,9 +954,7 @@ function ready(
       settled = true;
       clearTimeout(timeout);
       if (!confirmed && isAccepting()) state.onDrain?.();
-      releaseClosedSlots(count);
-      confirmingResets = resetSlots > 0;
-      if (confirmingResets) setImmediate(confirmResetSlots);
+      done();
     }
   }
 
