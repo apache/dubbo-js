@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, delimiter, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { executable } from '../src/helpers/executable.mjs'
@@ -101,6 +101,13 @@ export async function buildJavaFixture(version, runtimeVersion = version, expect
       ],
       { cwd: source, stdio: 'inherit', timeout: 180_000 }
     )
+    // Use the same well-known types as the JVM fixture. Minimal protoc installations
+    // may not ship the .proto sources under a system include directory.
+    const imports = join(directory, 'protoc-dependencies')
+    const includePaths = (await readdir(imports, { withFileTypes: true }))
+      .filter(entry => entry.isDirectory())
+      .map(entry => join(imports, entry.name))
+      .sort()
     const generated = join(directory, 'js')
     await mkdir(generated, { recursive: true })
     await writeFile(join(directory, 'package.json'), '{"type":"module"}')
@@ -109,6 +116,7 @@ export async function buildJavaFixture(version, runtimeVersion = version, expect
       [
         '-I',
         'src/main/proto',
+        ...includePaths.flatMap(path => ['-I', path]),
         `--plugin=protoc-gen-es=${join(bins, 'protoc-gen-es')}`,
         `--plugin=protoc-gen-apache-dubbo-es=${join(
           bins,
