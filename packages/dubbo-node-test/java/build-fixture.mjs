@@ -59,7 +59,7 @@ async function verifyRuntime(classpath, runtime, generator, modules, expectedSha
   let commit = sdk.gitHead ?? process.env.GITHUB_SHA
   if (!commit && !process.env.DUBBO_TEST_PACKAGE_CONSUMER) {
     try {
-      commit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      commit = execFileSync(executable('git'), ['rev-parse', 'HEAD'], {
         cwd: source, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
       }).trim()
     } catch {

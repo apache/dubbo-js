@@ -189,7 +189,7 @@ export async function verifyBrowser({ java, listen, close, freePort, TripleInter
       await exited
     }
     await provider?.stop()
-    await Promise.all([page, denied, node].filter(server => server.listening).map(close))
+    await Promise.all([page, denied, node].filter(server => server.listening).map(server => close(server)))
     await rm(profile, { recursive: true, force: true, maxRetries: 4 })
   }
 }

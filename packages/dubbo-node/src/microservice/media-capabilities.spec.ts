@@ -55,6 +55,19 @@ describe('Triple service media capabilities', () => {
   const json = 'application/json'
   const wrapper = 'application/triple+wrapper'
 
+  it('orders service and method media as Java strings regardless of the host locale', () => {
+    const web = 'application/grpc-web+proto'
+    const params = mediaParameters(
+      new Map([
+        ['List', [web, binary]],
+        ['Get', [json, web]]
+      ])
+    )
+    // Java String.compareTo sorts '+' before '-' even when a locale collates them differently.
+    expect(params['tri.content-types']).toBe([binary, web, json].join(','))
+    expect(params['List.tri.content-types.h2']).toBe([binary, web].join(','))
+  })
+
   it('keeps unconfigured revisions and checks both scopes before transport selection', () => {
     expect(mediaParameters(new Map([['List', undefined]]), 20880)).toEqual({})
     const params = mediaParameters(

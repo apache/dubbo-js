@@ -221,7 +221,7 @@ export function registerContentTypeTests(fixture) {
           assert.equal((await defaultProto.unary(input, { ...call, contentType })).text, input.text)
           assert.equal(calls, before + 2)
         }
-      } finally { await Promise.all(servers.map(close)) }
+      } finally { await Promise.all(servers.map(server => close(server))) }
     })
 
     test('Content-Type P2: successful replies must echo the exact custom type before decode', async () => {

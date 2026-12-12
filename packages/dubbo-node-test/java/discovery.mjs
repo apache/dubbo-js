@@ -289,6 +289,7 @@ if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
     }
   })
 
+  const byProvider = ([left], [right]) => left - right
   for (const mixed of [false, true]) {
     test('Triple media mergeable checks every routed group across ' + (mixed ? 'ZooKeeper and Nacos' : 'two ZooKeeper roots'),
       { timeout: 65000, skip: mixed && !nacosAddress }, async () => {
@@ -313,7 +314,7 @@ if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
       const reader = createDubbo({ application: { name: prefix + '-reader' }, registry, onSelection: e => trace.push(e) })
       const identity = { group: names.join(','), version: serviceVersion, providedBy: names }
       const options = { ...identity, cluster: 'mergeable', idempotent: true, retries: 0, timeoutMs: 5000 }
-      const combine = { contentType: json, merger: values => ({ text: values.map(v => v.text).sort().join('+') }) }
+      const combine = { contentType: json, merger: values => ({ text: values.map(v => v.text).sort((a, b) => a.localeCompare(b, 'en')).join('+') }) }
       try {
         await Promise.all(providers.map(p => p.start()))
         await reader.start()
@@ -325,7 +326,7 @@ if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
         const ready = () => view.current().length === 2
         await eventually(ready, 18000)
         assert.equal((await client.unary({}, combine)).text, 'east+west')
-        assert.deepEqual(hits.splice(0).sort(), [[0, json], [1, json]])
+        assert.deepEqual(hits.splice(0).sort(byProvider), [[0, json], [1, json]])
         const handle = providers[1].service(service, identities[1])
         await handle.reexport({ contentTypes: [both[0]] })
         await eventually(() => ready() && view.current().some(endpoint =>
@@ -342,7 +343,8 @@ if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
         await eventually(() => ready() && view.current().every(endpoint =>
           endpoint.service.params['tri.content-types'].includes(json)), 16000)
         assert.equal((await client.unary({}, combine)).text, 'east+west')
-        assert.deepEqual(hits.sort(), [[0, json], [1, json]])
+        hits.sort(byProvider)
+        assert.deepEqual(hits, [[0, json], [1, json]])
         view.close()
       } finally {
         await Promise.all([reader.close(), ...providers.map(p => p.close())])
@@ -385,7 +387,8 @@ if (process.env.DUBBO_TEST_TRIPLE_MEDIA === '1') {
       await providers[2].service(service, { group: groups[1], version: serviceVersion })
         .reexport({ contentTypes: [binary, contentType] })
       await invoke('consumer-merge', false)
-      assert.deepEqual(hits.sort(), [[1, contentType], [1, contentType], [2, contentType], [2, contentType]])
+      hits.sort(byProvider)
+      assert.deepEqual(hits, [[1, contentType], [1, contentType], [2, contentType], [2, contentType]])
     } finally { await Promise.all(providers.map(p => p.close())) }
   })
 

@@ -20,6 +20,7 @@ import {
   wrapperMedia,
   type ProviderContentType
 } from '@apachedubbo/dubbo/protocol'
+import { compareJavaStrings } from './java-interop.js'
 import type { ServiceEndpoint } from './metadata.js'
 import type { ServiceSubscription } from './discovery.js'
 
@@ -36,7 +37,7 @@ export function mediaParameters(
   const union = new Set<string>()
   const effective = new Map<string, string[]>()
   for (const [name, allowed] of methods) {
-    const values = [...new Set<string>(allowed ?? [binary])].sort()
+    const values = [...new Set<string>(allowed ?? [binary])].sort(compareJavaStrings)
     for (const value of values) union.add(value)
     effective.set(name, values)
   }
@@ -53,7 +54,7 @@ export function mediaParameters(
       params['tri.http1.port'] = String(http1Port)
     }
   }
-  publish('', [...union].sort())
+  publish('', [...union].sort(compareJavaStrings))
   for (const [name, values] of effective)
     if (values.length !== union.size) publish(name + '.', values)
   return params
