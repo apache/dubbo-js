@@ -1,0 +1,122 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: npm release
+
+on:
+  push:
+    tags: ['dubbo3-[0-9]*']
+  workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: Leave blank to build. To publish, select the voted tag and enter its candidate run ID
+        type: string
+      manifest_sha512:
+        description: SHA-512 of the voted SHA512SUMS (required to publish)
+        type: string
+      vote_url:
+        description: Link to the successful PMC vote result on lists.apache.org (required to publish)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: inputs.candidate_run == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and test installed public packages
+        env:
+          npm_config_registry: https://registry.npmjs.org
+          DUBBO_JAVA_VERSION: '3.3.7'
+          DUBBO_RELEASE_DIR: ${{ github.workspace }}/dist/release
+        run: |
+          npm install --global --ignore-scripts pnpm@8.15.9
+          pnpm install --frozen-lockfile --ignore-scripts
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          node scripts/release.mjs candidate
+          npm run test:package --workspace=@apachedubbo/dubbo-node-test
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then node scripts/release.mjs check; fi
+      - name: Record the digest for the vote
+        working-directory: dist/release
+        run: shasum -a 512 SHA512SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: inputs.candidate_run != '' && github.repository == 'apache/dubbo-js'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the approved tag, workflow, commit and exact voted files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENABLED: ${{ vars.RELEASE_ENABLED }}
+          RUN: ${{ inputs.candidate_run }}
+          DIGEST: ${{ inputs.manifest_sha512 }}
+          VOTE: ${{ inputs.vote_url }}
+        run: |
+          [[ "$ENABLED" == true && "$GITHUB_REF_TYPE" == tag && "$RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$DIGEST" =~ ^[a-f0-9]{128}$ && "$VOTE" =~ ^https://lists\.apache\.org/thread/[a-zA-Z0-9_-]+/?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e '
+            .conclusion == "success" and .head_sha == env.GITHUB_SHA and
+            .head_branch == env.GITHUB_REF_NAME and .path == ".github/workflows/release.yml" and
+            (.event == "push" or .event == "workflow_dispatch")'
+          gh run download "$RUN" -n "candidate-$GITHUB_SHA" -D dist/release
+          cd dist/release
+          echo "$DIGEST  SHA512SUMS" | shasum -a 512 -c -
+          mv SHA512SUMS "$RUNNER_TEMP/SHA512SUMS"
+          LC_ALL=C bash -c 'shasum -a 512 -- *' | diff - "$RUNNER_TEMP/SHA512SUMS"
+          echo "Vote result: $VOTE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Publish npm tarballs with Trusted Publishing
+        env:
+          npm_config_registry: https://registry.npmjs.org
+        run: node scripts/release.mjs publish

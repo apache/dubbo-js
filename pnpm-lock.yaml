@@ -147,7 +147,7 @@ importers:
   packages/dubbo:
     dependencies:
       '@apachedubbo/dubbo-observable':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-observable
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -169,10 +169,10 @@ importers:
   packages/dubbo-express:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@apachedubbo/dubbo-node':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-node
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -184,13 +184,13 @@ importers:
   packages/dubbo-fastify:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@apachedubbo/dubbo-node':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-node
       '@apachedubbo/dubbo-observable':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-observable
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -202,10 +202,10 @@ importers:
   packages/dubbo-next:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@apachedubbo/dubbo-node':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-node
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -217,7 +217,7 @@ importers:
   packages/dubbo-node:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -239,7 +239,7 @@ importers:
         version: 2.9.1
     devDependencies:
       '@apachedubbo/dubbo-observable':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-observable
       '@types/jasmine':
         specifier: ^4.3.1
@@ -254,22 +254,22 @@ importers:
   packages/dubbo-node-test:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@apachedubbo/dubbo-express':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-express
       '@apachedubbo/dubbo-fastify':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-fastify
       '@apachedubbo/dubbo-node':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-node
       '@apachedubbo/dubbo-web':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-web
       '@apachedubbo/protoc-gen-apache-dubbo-es':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../protoc-gen-apache-dubbo-es
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -324,7 +324,7 @@ importers:
   packages/dubbo-web:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -333,7 +333,7 @@ importers:
   packages/dubbo-web-bench:
     dependencies:
       '@apachedubbo/dubbo-web':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-web
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -357,13 +357,13 @@ importers:
   packages/dubbo-web-test:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@apachedubbo/dubbo-web':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo-web
       '@apachedubbo/protoc-gen-apache-dubbo-es':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../protoc-gen-apache-dubbo-es
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -399,7 +399,7 @@ importers:
   packages/protoc-gen-apache-dubbo-es:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@bufbuild/protobuf':
         specifier: ^1.2.1
@@ -414,7 +414,7 @@ importers:
   packages/protoc-gen-apache-dubbo-web:
     dependencies:
       '@apachedubbo/dubbo':
-        specifier: 3.0.0-alpha
+        specifier: 3.0.0
         version: link:../dubbo
       '@bufbuild/protobuf':
         specifier: ^1.2.1

@@ -17,7 +17,14 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile
+} from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -72,6 +79,13 @@ try {
   assert.equal(packs.length, names.length)
   assert.deepEqual(new Set(packs.map((pack) => pack.name)), new Set(names))
   for (const pack of packs) {
+    if (process.env.DUBBO_RELEASE_DIR) {
+      const candidate = await readFile(
+        join(process.env.DUBBO_RELEASE_DIR, pack.filename)
+      )
+      const installed = await readFile(join(tarballs, pack.filename))
+      assert.ok(candidate.equals(installed), pack.name)
+    }
     assert.ok(
       pack.files.every(({ path }) => !/\.spec\./.test(path)),
       pack.name + ' contains compiled tests'
@@ -104,14 +118,13 @@ try {
     { cwd: consumer, stdio: 'inherit', timeout: 600_000 }
   )
 
+  const modulePrefix = JSON.stringify(modules + '/')
   const smoke = `
     import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
     for (const [name, symbols] of Object.entries(${JSON.stringify(entries)})) {
-      assert.ok(require.resolve(name).startsWith(${JSON.stringify(
-        modules + '/'
-      )}), name);
+      assert.ok(require.resolve(name).startsWith(${modulePrefix}), name);
       for (const lib of [await import(name), require(name)]) {
         for (const symbol of symbols) assert.equal(typeof lib[symbol], 'function', name + ':' + symbol);
       }
@@ -236,7 +249,8 @@ app.rotateClientTls({ ca: [] }, { drainTimeoutMs: 2000 })
     'Installed Web packages bundle with the browser telemetry entry point'
   )
 
-  const registerLoader = new URL('java/register-installed.mjs', import.meta.url).href
+  const registerLoader = new URL('java/register-installed.mjs', import.meta.url)
+    .href
   execFileSync(
     process.execPath,
     ['--import', registerLoader, '--test', join(javaFixture, 'interop.mjs')],

@@ -1,6 +1,6 @@
 {
   "name": "@apachedubbo/dubbo",
-  "version": "3.0.0-alpha",
+  "version": "3.0.0",
   "description": "Type-safe APIs with Protobuf and TypeScript.",
   "license": "Apache-2.0",
   "repository": {
@@ -88,7 +88,7 @@
     }
   },
   "peerDependencies": {
-    "@apachedubbo/dubbo-observable": "3.0.0-alpha",
+    "@apachedubbo/dubbo-observable": "3.0.0",
     "@bufbuild/protobuf": "^1.2.1"
   },
   "devDependencies": {
