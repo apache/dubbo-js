@@ -754,11 +754,9 @@ describe("HTTP/2 stream admission", function () {
       remote.respond({ ":status": 204 });
       remote.end();
       await closed;
-      if (process.versions.node.startsWith("26.")) {
-        // Abort after the peer observes our PING but before its ACK can
-        // admit HEADERS. The canceled request must free its reservation.
-        remoteSession.once("ping", () => controller.abort());
-      } else controller.abort();
+      // Abort after the peer observes our PING but before its ACK can
+      // admit HEADERS. The canceled request must free its reservation.
+      remoteSession.once("ping", () => controller.abort());
       await expectAsync(manager.request("POST", "/canceled", {}, {}, controller.signal))
         .toBeRejected();
       expect(controller.signal.aborted).toBeTrue();
@@ -768,6 +766,29 @@ describe("HTTP/2 stream admission", function () {
       const [peerSecond] = await next;
       await finishStream(second, peerSecond);
       expect(paths).toEqual(["/second"]);
+    } finally {
+      manager.abort();
+    }
+  });
+
+  it("reuses an idle single-stream session without extra PINGs", async function () {
+    const manager = new Http2SessionManager(server.getUrl());
+    try {
+      const observed = once(peer, "stream");
+      const first = await manager.request("POST", "/first", {}, {});
+      const original = first.session;
+      const [remote] = await observed;
+      const ping = jasmine.createSpy("idle PING");
+      remote.session.on("ping", ping);
+      await finishStream(first, remote);
+      // Leave the newly freed slot idle through the next event-loop turn.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const next = once(peer, "stream");
+      const second = await manager.request("POST", "/second", {}, {});
+      expect(second.session === original).toBeTrue();
+      const [peerSecond] = await next;
+      await finishStream(second, peerSecond);
+      expect(ping).not.toHaveBeenCalled();
     } finally {
       manager.abort();
     }
