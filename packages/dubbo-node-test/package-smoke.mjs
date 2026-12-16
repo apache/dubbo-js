@@ -76,6 +76,11 @@ try {
   assert.equal(packs.length, names.length)
   assert.deepEqual(new Set(packs.map((pack) => pack.name)), new Set(names))
   for (const pack of packs) {
+    if (process.env.DUBBO_RELEASE_DIR) {
+      const candidate = await readFile(join(process.env.DUBBO_RELEASE_DIR, pack.filename))
+      const installed = await readFile(join(tarballs, pack.filename))
+      assert.ok(candidate.equals(installed), pack.name)
+    }
     assert.ok(
       pack.files.every(({ path }) => !/\.spec\./.test(path)),
       pack.name + ' contains compiled tests'

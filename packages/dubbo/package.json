@@ -1,6 +1,6 @@
 {
   "name": "@apachedubbo/dubbo",
-  "version": "3.0.0-alpha",
+  "version": "3.0.0",
   "description": "Type-safe APIs with Protobuf and TypeScript.",
   "license": "Apache-2.0",
   "repository": {
@@ -108,7 +108,7 @@
     "@types/jasmine": "^4.3.0",
     "jasmine": "^5.0.0",
     "undici": "^5.22.0",
-    "@apachedubbo/dubbo-observable": "3.0.0-alpha"
+    "@apachedubbo/dubbo-observable": "3.0.0"
   },
   "files": [
     "dist/**",

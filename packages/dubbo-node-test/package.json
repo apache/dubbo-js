@@ -30,17 +30,17 @@
     "@grpc/grpc-js": "^1.8.14",
     "@types/express": "^4.17.17",
     "@types/jasmine": "^4.3.0",
-    "@apachedubbo/dubbo": "3.0.0-alpha",
-    "@apachedubbo/dubbo-express": "3.0.0-alpha",
-    "@apachedubbo/dubbo-fastify": "3.0.0-alpha",
-    "@apachedubbo/dubbo-node": "3.0.0-alpha",
-    "@apachedubbo/dubbo-web": "3.0.0-alpha",
+    "@apachedubbo/dubbo": "3.0.0",
+    "@apachedubbo/dubbo-express": "3.0.0",
+    "@apachedubbo/dubbo-fastify": "3.0.0",
+    "@apachedubbo/dubbo-node": "3.0.0",
+    "@apachedubbo/dubbo-web": "3.0.0",
     "esbuild": "^0.16.12",
     "express": "^4.18.2",
     "fastify": "^4.17.0",
     "jasmine": "^5.0.0",
-    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha",
-    "@apachedubbo/dubbo-observable": "3.0.0-alpha"
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0",
+    "@apachedubbo/dubbo-observable": "3.0.0"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^1.2.1"

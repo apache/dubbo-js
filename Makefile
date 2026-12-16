@@ -230,31 +230,14 @@ bench: node_modules $(GEN)/dubbo-web-bench $(BUILD)/dubbo-web ## Benchmark code 
 	npm run -w packages/dubbo-web-bench report
 
 .PHONY: setversion
-setversion: ## Set a new version in for the project, i.e. make setversion SET_VERSION=1.2.3
-	node scripts/set-workspace-version.js $(SET_VERSION)
-	rm pnpm-lock.yaml
-	rm -rf node_modules
-	npm i
-	$(MAKE) all
+setversion: ## Update workspace versions and the pnpm 8 lockfile
+	@test "$$(pnpm --version)" = 8.15.9
+	node scripts/release.mjs set-version "$(SET_VERSION)"
+	pnpm install --lockfile-only --ignore-scripts
 
-# Recommended procedure:
-# 1. Set a new version with the target `setversion`
-# 2. Commit and push all changes
-# 3. Login with `npm login`
-# 4. Run this target, publishing to npmjs.com
-# 5. Tag the release
 .PHONY: release
-release: all ## Release npm packages
-	@[ -z "$(shell git status --short)" ] || (echo "Uncommitted changes found." && exit 1);
-	npm publish \
-		--workspace packages/dubbo-web \
-		--workspace packages/dubbo-node \
-		--workspace packages/dubbo-fastify \
-		--workspace packages/dubbo-express \
-		--workspace packages/dubbo-next \
-		--workspace packages/dubbo \
-		--workspace packages/protoc-gen-apache-dubbo-es \
-		--workspace packages/protoc-gen-apache-dubbo-web \
+release: ## Build local release candidates. Publish voted tarballs via GitHub Actions.
+	node scripts/release.mjs candidate
 
 .PHONY: crosstestserverstop
 crosstestserverstop:
