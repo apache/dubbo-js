@@ -35,7 +35,7 @@ if (
   contentType !== 'application/grpc+json' &&
   contentType !== 'application/triple+hessian2'
 )
-  throw Error('Unsupported Java media type')
+  throw new Error('Unsupported Java media type')
 const app = createDubbo({ name: 'java-example-consumer', ...discoveryOptions() })
 const url = process.env.DUBBO_JAVA_URL
 const client = app.reference(GreetingService, {

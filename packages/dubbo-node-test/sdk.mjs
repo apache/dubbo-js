@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { MethodKind, StringValue } from '@bufbuild/protobuf'
@@ -227,7 +228,7 @@ test('auth runs before middleware and an abandoned stream releases its one logic
   const events = []
   const app = createDubbo({ name: 'guards' })
   t.after(() => app.close())
-  const auth = { username: 'fixture', password: 'in-process' }
+  const auth = { username: 'fixture', password: randomUUID() }
   app.publish(
     streams,
     {
@@ -268,13 +269,14 @@ test('auth runs before middleware and an abandoned stream releases its one logic
       }
     ]
   })
-  for await (const value of live.watch({ value: 'first' }, { timeoutMs: 1500 })) {
-    assert.equal(value.value, 'first')
-    break
-  }
+  const stream = live.watch({ value: 'first' }, { timeoutMs: 1500 })[Symbol.asyncIterator]()
+  const first = await stream.next()
+  assert.equal(first.done, false)
+  assert.equal(first.value.value, 'first')
+  await stream.return()
   for (let i = 0; i < 100 && events.length < 4; i++) await new Promise((resolve) => setTimeout(resolve, 10))
   assert.deepEqual(events.slice(0, 2), ['consumer', 'provider'])
-  assert.deepEqual(events.slice(2).sort(), ['client-done', 'server-done'])
+  assert.deepEqual(events.slice(2).sort((a, b) => a.localeCompare(b)), ['client-done', 'server-done'])
   assert.equal(app.connectionStatus()[0].activeCalls, 0)
 })
 

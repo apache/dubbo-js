@@ -16,7 +16,7 @@
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -84,8 +84,8 @@ for (const name of ['Express', 'Fastify', 'Next']) {
     name + ' serves unary, errors and cancellable streams on a caller-owned listener',
     { timeout: 10000 },
     async (t) => {
-      let registrations = 0,
-        stopped = false
+      let registrations = 0
+      const lifecycle = new EventEmitter()
       const { server, close, baseUrl } = await open(name, (router) => {
         registrations++
         router.service(service, {
@@ -99,7 +99,7 @@ for (const name of ['Express', 'Fastify', 'Next']) {
               if (!signal.aborted)
                 await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
             } finally {
-              stopped = true
+              lifecycle.emit('stopped')
             }
           }
         })
@@ -110,12 +110,12 @@ for (const name of ['Express', 'Fastify', 'Next']) {
       const client = createClient(service, transport)
       assert.equal((await client.say({ value: 'one' }, { contentType: 'application/json' })).value, 'one')
       await assert.rejects(client.say({}), { code: Code.InvalidArgument })
-      for await (const row of client.watch({ value: 'stream' }, { timeoutMs: 3000 })) {
-        assert.equal(row.value, 'stream')
-        break
-      }
-      for (let i = 0; i < 100 && !stopped; i++) await new Promise((resolve) => setTimeout(resolve, 10))
-      assert.equal(stopped, true)
+      const stream = client.watch({ value: 'stream' }, { timeoutMs: 3000 })[Symbol.asyncIterator]()
+      const row = await stream.next()
+      assert.equal(row.done, false)
+      assert.equal(row.value.value, 'stream')
+      const stopped = once(lifecycle, 'stopped', { signal: AbortSignal.timeout(1000) })
+      await Promise.all([stream.return(), stopped])
       assert.equal((await client.say({ value: 'again' })).value, 'again')
       assert.equal(registrations, 1)
       await transport.close()

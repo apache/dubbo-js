@@ -155,7 +155,7 @@ function javaJson(values: unknown[]) {
   try {
     const result = JSON.stringify(values.length === 1 ? values[0] : values,
       (_key: string, value: unknown) => {
-        if (typeof value === "bigint") return toLong(value).toString();
+        if (typeof value === "bigint") return String(toLong(value));
         if (value instanceof Set) return Array.from(value);
         if (value instanceof Map) {
           for (const key of value.keys()) {

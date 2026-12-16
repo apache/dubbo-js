@@ -40,7 +40,7 @@ for (const browser of [false, true]) {
       /\b(?:createPromiseClient|createDubboTransport|javaUnary|referenceJava|releaseReference|createJavaInterfaceClient)\b/,
       page
     )
-    for (const [_, body] of text.matchAll(/^\`\`\`(?:ts|typescript)\n([\s\S]*?)^\`\`\`/gm)) {
+    for (const [, body] of text.matchAll(/^```(?:ts|typescript)\n([\s\S]*?)^```/gm)) {
       let source = body
       if (/^(app\.publish|const client = app\.reference|const scope = )/.test(source)) {
         source =

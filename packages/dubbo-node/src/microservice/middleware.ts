@@ -41,7 +41,7 @@ export function toFilter(middleware: Middleware): RpcFilter {
           /* cleanup is isolated */
         }
       }
-      const finish: Finish = (code) => {
+      const finish = (code: Code | 0): void => {
         if (ended !== undefined) return
         ended = code
         context.signal.removeEventListener('abort', abort)
