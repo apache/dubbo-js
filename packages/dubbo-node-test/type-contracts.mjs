@@ -281,6 +281,8 @@ client.say({}, {contentType:"/*media*/"})
 `
   const language = ts.createLanguageService({
     ...ts.sys,
+    // System exposes a boolean, but LanguageServiceHost calls a method.
+    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
     getCurrentDirectory: () => root,
     getScriptVersion: () => '1',
     getScriptFileNames: () => [file],
