@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { Code, createPromiseClient, DubboError } from "@apachedubbo/dubbo";
-import { createDubboTransport, createGrpcWebTransport } from "@apachedubbo/dubbo-web";
+import { Code, createClient, DubboError } from "@apachedubbo/dubbo";
+import { createTripleTransport, createGrpcWebTransport } from "@apachedubbo/dubbo-web";
 import { ExampleService } from "./util/gen/example_dubbo";
 
 const transportOptions = {
@@ -11,8 +11,8 @@ const transportOptions = {
 };
 const scope = { serviceGroup: "dubbo", serviceVersion: "1.0.0" };
 const clients = {
-  triple: createPromiseClient(ExampleService, createDubboTransport(transportOptions), scope),
-  "grpc-web": createPromiseClient(ExampleService, createGrpcWebTransport(transportOptions), scope),
+  triple: createClient(ExampleService, createTripleTransport(transportOptions), scope),
+  "grpc-web": createClient(ExampleService, createGrpcWebTransport(transportOptions), scope),
 };
 
 type Protocol = keyof typeof clients;

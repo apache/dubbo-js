@@ -9,20 +9,20 @@ the fetch API on board:
 
 ## Choose a transport
 
-Use `createDubboTransport()` for a Triple browser endpoint. The default
+Use `createTripleTransport()` for a Triple browser endpoint. The default
 encoding is JSON. Use `createGrpcWebTransport()` for a gRPC-Web endpoint or
 gateway. Its default encoding is binary Protobuf. Both support unary and
 server-streaming RPCs over Fetch.
 
 ```ts
-import { createPromiseClient } from "@apachedubbo/dubbo";
-import { createDubboTransport } from "@apachedubbo/dubbo-web";
+import { createClient } from "@apachedubbo/dubbo";
+import { createTripleTransport } from "@apachedubbo/dubbo-web";
 import { ExampleService } from "./util/gen/example_dubbo.js";
 
-const transport = createDubboTransport({
+const transport = createTripleTransport({
   baseUrl: new URL("/rpc", window.location.origin).href,
 });
-const client = createPromiseClient(ExampleService, transport, {
+const client = createClient(ExampleService, transport, {
   serviceGroup: "dubbo",
   serviceVersion: "1.0.0",
 });
@@ -38,7 +38,7 @@ the call options.
 
 ### Select an explicit message format
 
-For unary methods, `createDubboTransport` accepts `contentType` values
+For unary methods, `createTripleTransport` accepts `contentType` values
 `"application/json"` and `"application/proto"`. Leave `contentType` unset
 for automatic unary and streaming framing. For a gRPC-Web endpoint, use
 `createGrpcWebTransport` with `"application/grpc-web+proto"` or
@@ -61,10 +61,10 @@ declared message class in `parse`.
 
 ```ts
 import type { TripleCodec } from "@apachedubbo/dubbo";
-import { createDubboTransport } from "@apachedubbo/dubbo-web";
+import { createTripleTransport } from "@apachedubbo/dubbo-web";
 
 export function transportFor(codec: TripleCodec) {
-  return createDubboTransport({
+  return createTripleTransport({
     baseUrl: "https://api.example.com",
     codecs: [codec],
     contentType: codec.contentType,

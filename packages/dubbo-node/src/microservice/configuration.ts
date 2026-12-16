@@ -13,8 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "@apachedubbo/dubbo";
 import { Code, DubboError } from '@apachedubbo/dubbo'
-import { Headers } from 'headers-polyfill'
+import { Headers as LocalHeaders } from 'headers-polyfill'
 import type { ApplicationProperties } from './config-center.js'
 import { intersectContentTypes } from '@apachedubbo/dubbo/protocol'
 import { captureOrigins } from './call-policy.js'
@@ -23,7 +24,7 @@ import type { RpcFilter } from './rpc-filters.js'
 import type { RpcObserver } from './rpc-observer.js'
 import type {
   DubboOptions, ReferenceConfig, ReferenceMethodConfig, ServiceConfig, ServiceMethodConfig
-} from './application.js'
+} from './runtime-options.js'
 
 type Layer<T> = T | undefined
 
@@ -71,11 +72,10 @@ function resolveMethods<T extends object>(
     for (const [index, layer] of layers.entries()) {
       const methods = layer?.methods
       if (!methods) continue
-      for (const key of local === wire ? [local] : [wire, local])
-        if (Object.prototype.hasOwnProperty.call(methods, key) && methods[key]) {
-          matches.push(methods[key])
-          scopes.push(index)
-        }
+      if (Object.prototype.hasOwnProperty.call(methods, local) && methods[local]) {
+        matches.push(methods[local])
+        scopes.push(index)
+      }
     }
     const resolved = combine(matches, scopes)
     byWire.set(wire, resolved)
@@ -102,8 +102,8 @@ export function resolveServiceConfig(options: DubboOptions, service?: ServiceCon
   const protocol = options.protocol?.[id]
   validateProtocolParameters(protocol?.parameters)
   const config = merge<ServiceConfig>([
-    { parameters: options.application.parameters, rpcObservers: options.rpcObservers }, options.service, named,
-    { parameters: protocol?.parameters, register: protocol?.register }, service
+    { parameters: options.application.parameters, rpcObservers: options.rpcObservers, filters: options.filters }, options.service, named,
+    { parameters: protocol?.parameters, register: protocol?.register, manual: protocol?.manual }, service
   ])
   const router = protocol?.router
   const types = intersectContentTypes(router?.contentTypes, protocol?.contentTypes, ...layers.map(layer => layer?.contentTypes))
@@ -124,10 +124,10 @@ export function resolveServiceConfig(options: DubboOptions, service?: ServiceCon
 }
 
 function mergeHeaders(...sources: Layer<HeadersInit>[]): Headers {
-  const headers = new Headers()
+  const headers = new LocalHeaders()
   for (const source of sources)
     if (source !== undefined)
-      new Headers(source).forEach((value, name) => headers.set(name, value))
+      new LocalHeaders(source).forEach((value, name) => headers.set(name, value))
   return headers
 }
 
@@ -142,7 +142,7 @@ export function resolveReferenceConfig(options: DubboOptions, reference?: Refere
   const consumer = reference?.consumer ?? options.reference?.consumer
   const layers = [options.reference, template('consumer', options.consumer, consumer), reference]
   const config = mergeConsumer<ReferenceConfig>([
-    { parameters: options.application.parameters, rpcObservers: options.rpcObservers }, ...layers
+    { parameters: options.application.parameters, rpcObservers: options.rpcObservers, filters: options.filters }, ...layers
   ])
   const origins = captureOrigins(layers)
   const methodOrigins = new WeakMap<ReferenceMethodConfig, ReturnType<typeof captureOrigins>>()

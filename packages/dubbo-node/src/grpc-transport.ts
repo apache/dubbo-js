@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Code, DubboError } from "@apachedubbo/dubbo";
-import type { Interceptor, Transport } from "@apachedubbo/dubbo";
+import type { Interceptor } from "@apachedubbo/dubbo";
 import {
   type Compression,
   type GrpcContentType,
@@ -27,7 +27,7 @@ import type {
   JsonWriteOptions,
 } from "@bufbuild/protobuf";
 import {
-  type DeprecatedNodeTransportOptions,
+  type NodeTransport,
   type NodeTransportOptions,
   validateNodeTransportOptions,
 } from "./node-transport-options.js";
@@ -37,8 +37,7 @@ import {
  *
  * See createGrpcTransport().
  */
-type GrpcTransportOptions = NodeTransportOptions &
-  DeprecatedNodeTransportOptions & {
+export type GrpcTransportOptions = NodeTransportOptions & {
     /**
      * Base URI for all HTTP requests.
      *
@@ -130,12 +129,14 @@ type GrpcTransportOptions = NodeTransportOptions &
  * Create a Transport for the gRPC protocol using the Node.js `http`, `http2`,
  * or `http2` module.
  */
-export function createGrpcTransport(options: GrpcTransportOptions): Transport {
+export function createGrpcTransport(options: GrpcTransportOptions): NodeTransport<GrpcContentType> {
   const format = resolveTransportFormat("grpc", options, true);
   if (format.explicitContentType && options.httpVersion !== "2") {
     throw new DubboError("gRPC contentType requires HTTP/2", Code.InvalidArgument);
   }
-  return createTransport({ ...validateNodeTransportOptions(options), ...format });
+  const settings = validateNodeTransportOptions(options);
+  const { unary, stream } = createTransport({ ...settings, ...format });
+  return { unary, stream, close: settings.close };
 }
 
 export type TripleTransportOptions = Omit<
@@ -144,7 +145,7 @@ export type TripleTransportOptions = Omit<
 >;
 
 /** Create the HTTP/2 Triple transport. The default is binary Protobuf. */
-export function createTripleTransport(options: TripleTransportOptions): Transport {
+export function createTripleTransport(options: TripleTransportOptions): NodeTransport<GrpcContentType> {
   return createGrpcTransport({
     ...options,
     httpVersion: "2",

@@ -13,11 +13,11 @@
 // limitations under the License.
 
 import {
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
   decodeBinaryHeader,
   encodeBinaryHeader,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import {
   SimpleRequest,
@@ -61,7 +61,7 @@ describe("custom_metadata", function () {
       }
     }
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       let responseHeaders: Headers | undefined;
       let responseTrailers: Headers | undefined;
       const response = await client.unaryCall(request, {

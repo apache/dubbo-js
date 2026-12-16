@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createDubboRouter, createPromiseClient } from "@apachedubbo/dubbo";
+import { createDubboRouter, createClient } from "@apachedubbo/dubbo";
 import { createFetchHandler } from "@apachedubbo/dubbo/protocol";
-import { createDubboTransport } from "@apachedubbo/dubbo-web";
+import { createTripleTransport } from "@apachedubbo/dubbo-web";
 import { ElizaService } from "../gen/buf/connect/demo/eliza/v1/eliza_dubbo.js";
 
 describe("eliza on a local Dubbo service", () => {
@@ -31,9 +31,9 @@ describe("eliza on a local Dubbo service", () => {
   const handlers = new Map(
     router.handlers.map((handler) => [handler.requestPath, createFetchHandler(handler)])
   );
-  const client = createPromiseClient(
+  const client = createClient(
     ElizaService,
-    createDubboTransport({
+    createTripleTransport({
       baseUrl: "https://eliza.example",
       fetch: async (input, init) => {
         const request = new Request(input, init);

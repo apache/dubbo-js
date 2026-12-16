@@ -21,7 +21,8 @@
   "preferUnplugged": true,
   "dependencies": {
     "@bufbuild/protobuf": "^1.2.1",
-    "@bufbuild/protoplugin": "^1.2.1"
+    "@bufbuild/protoplugin": "^1.2.1",
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0"
   },
   "peerDependencies": {
     "@apachedubbo/dubbo": "3.0.0",

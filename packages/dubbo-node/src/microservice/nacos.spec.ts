@@ -588,6 +588,11 @@ it('repairs only a confirmed previous v3 revision after an acknowledged update',
     expect(writes[0]).toEqual(['one', 'two', 'two'])
     for (const sent of writes.slice(1, -1)) expect(sent).toEqual(['one', 'two'])
     expect(writes[last]).toEqual(['one', 'two', 'three'])
+    // The old revision is still visible even after acknowledging the first
+    // repair. A second read is required before sending another update.
+    await waitFor(() => writes[0].length === 4, 3500)
+    expect(writes[0]).toEqual(['one', 'two', 'two', 'two'])
+    for (const sent of writes.slice(1, -1)) expect(sent).toEqual(['one', 'two'])
   } finally {
     await fixture.close()
   }

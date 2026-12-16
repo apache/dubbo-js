@@ -13,165 +13,63 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { serialize, deserialize } from 'node:v8'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer as createHttpServer } from 'node:http'
 import type { Server as HttpServer } from 'node:http'
 import { createServer as createHttp2Server } from 'node:http2'
-import type {
-  Http2SecureServer,
-  Http2Server,
-  SecureServerOptions,
-  ServerHttp2Session
-} from 'node:http2'
+import type { Http2SecureServer, Http2Server, ServerHttp2Session } from 'node:http2'
 import type { AddressInfo, Socket } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
-import { Code, DubboError, createPromiseClient, createServiceImplSpec } from '@apachedubbo/dubbo'
-import {
-  abortWithReason,
-  checkContentType,
-  methodContentTypes,
-  normalizeContentType,
-  wrapperMedia,
-  wrapperHeader,
-  isCustomType,
-  registerTripleCodecs,
-  requireTripleCodec,
-  type TripleCodec,
-  checkCallSignal,
-  createConsumerCallMetrics,
-  createDeadlineSignalAt,
-  createLinkedAbortController,
-  getAbortSignalReason,
-  getSignalDeadline
-} from '@apachedubbo/dubbo/protocol'
-import type {
-  CallCompletion,
-  IdlContentType,
-  ProviderContentType,
-  WrapperContentType,
-  ClientRequestDispatch,
-  CommonTransportOptions
-} from '@apachedubbo/dubbo/protocol'
-import type {
-  CallOptions,
-  DubboRouter,
-  DubboRouterOptions,
-  HandlerContext,
-  MethodImpl,
-  MethodImplSpec,
-  PromiseClient,
-  ServiceImpl,
-  Transport
-} from '@apachedubbo/dubbo'
-import { MethodIdempotency, MethodKind } from '@bufbuild/protobuf'
+import { Code, DubboError } from '@apachedubbo/dubbo'
+import { createServiceImplSpec, abortWithReason, checkContentType, methodContentTypes, normalizeContentType, wrapperMedia, wrapperHeader, isCustomType, registerTripleCodecs, requireTripleCodec, checkCallSignal, createDeadlineSignalAt, createLinkedAbortController, getAbortSignalReason, getSignalDeadline } from '@apachedubbo/dubbo/protocol'
+import type { MethodImplSpec, CallCompletion, IdlContentType, ProviderContentType, ClientRequestDispatch } from '@apachedubbo/dubbo/protocol'
+import type { DubboRouter, HandlerContext, MethodImpl, ServiceImpl } from '@apachedubbo/dubbo'
+import { MethodKind } from '@bufbuild/protobuf'
 import type { ServiceType } from '@bufbuild/protobuf'
-import { Headers } from 'headers-polyfill'
+import { Headers as LocalHeaders } from 'headers-polyfill'
 import { dubboNodeAdapter } from '../dubbo-node-adapter.js'
 import type { NodeHandlerFn } from '../node-universal-handler.js'
 import { waitForConnection } from '../wait-for-connection.js'
-import {
-  Http2RequestUnprocessedError,
-  Http2ResponseStartedError,
-  Http2StreamLimitError,
-  getNodeErrorProps,
-  unwrapNodeErrorChain
-} from '../node-error.js'
-import { createJavaInterfaceClient, javaEncoding } from '../java-interface-client.js'
-import { hessianLimits } from '../hessian-limits.js'
-import type { HessianDecodeLimits } from '../hessian-options.js'
-import type {
-  JavaInterface,
-  JavaInterfaceClient,
-  JavaInterfaceClientOptions,
-  JavaUnaryMethod
-} from '../java-interface-client.js'
+import { Http2RequestUnprocessedError, Http2ResponseStartedError, Http2StreamLimitError, getNodeErrorProps, unwrapNodeErrorChain } from '../node-error.js'
+import type { CallAdapter } from './policy-options.js'
+import { DubboStateError } from './validation.js'
+import type { JavaInterface, JavaUnaryMethod } from '../java-interface-client.js'
 import { adaptiveLoadHeader, adaptiveLoadRequest, reportAdaptiveFeedback } from './adaptive-load.js'
 import { ApplicationProperties } from './config-center.js'
-import {
-  callDefaults, interfacePropertyPrefixes, javaReferenceStartup, referenceStartup,
-  resolveReferenceConfig, resolveServiceConfig, validateProtocolParameters
-} from './configuration.js'
+import { callDefaults, interfacePropertyPrefixes, javaReferenceStartup, referenceStartup, resolveReferenceConfig, resolveServiceConfig, validateProtocolParameters } from './configuration.js'
 import { ConfiguratorRules } from './configurators.js'
 import type { ConfiguratorBinding } from './configurators.js'
 import { reportPolicy, reportSelection } from './call-policy.js'
-import type { CallPolicyListener, PolicyOrigin, SelectionEvent, SelectionListener, TracedKey } from './call-policy.js'
+import type { PolicyOrigin, SelectionEvent, TracedKey } from './call-policy.js'
 import { FailbackQueue } from './failback.js'
 import { CallBudget } from './call-budget.js'
 import { CallAdmission } from './call-admission.js'
 import { ServiceActivity } from './service-lifecycle.js'
 import { broadcast, distinctTargets, forking, groupTargets, missingMediaGroup, mergeGroups, mergeValues, normalizeMerger } from './cluster.js'
-import type { ClusterStrategy, MergeErrors, ResultMerger } from './cluster.js'
 import { resolveAuth, runAuth, RpcFilterChain, verifyBasic } from './rpc-filters.js'
-import type { RpcAuth, RpcAuthenticator, RpcAuthHook, RpcFilter } from './rpc-filters.js'
+import type { RpcAuthHook, RpcFilter } from './rpc-filters.js'
 import { observeRpc } from './rpc-observer.js'
 import type { RpcObserver } from './rpc-observer.js'
 import { UnaryCache, validateUnary } from './unary-policy.js'
-import type { UnaryCacheOptions, UnaryFallback, UnaryValidator } from './unary-policy.js'
+import type { UnaryFallback, UnaryValidator } from './unary-policy.js'
 import { validateReexport } from './service-lifecycle.js'
 import type { ReexportConfig, ServiceHandle } from './service-lifecycle.js'
 import type { ConfigCenterOptions } from './config-center.js'
-import {
-  Connections,
-  assertPositive,
-  isConnectionSetupFailure
-} from './connections.js'
-import type {
-  ClientTlsOptions,
-  Connection,
-  ConnectionMode,
-  ConnectionOptions
-} from './connections.js'
+import { Connections, assertPositive, isConnectionSetupFailure } from './connections.js'
+import type { ClientTlsOptions, ConnectionMode } from './connections.js'
 import { Discovery, EndpointDirectory } from './discovery.js'
 import { DiscoveryCache, validateDiscoveryCache } from './discovery-cache.js'
-import type { DiscoveryCacheOptions } from './discovery-cache.js'
 import { reportMetadata, ReportRetriesExhausted, validateMetadataReport } from './metadata-report.js'
-import type { MetadataReportConfig, MetadataReportStatus } from './metadata-report.js'
-import type {
-  DiscoveryOptions,
-  DiscoverySource,
-  ServiceSubscription
-} from './discovery.js'
+import type { MetadataReportStatus } from './metadata-report.js'
+import type { DiscoverySource, ServiceSubscription } from './discovery.js'
 import { CallStatistics, consistentHashOptions, isLoadBalance, LoadBalancer } from './load-balance.js'
-import type { LoadBalance, LoadBalanceSelector } from './load-balance.js'
-import {
-  createMetadata,
-  endpointUrl,
-  endpointsKey,
-  metadataResponse,
-  metadataRevisionKey,
-  metadataService,
-  metadataStorageKey,
-  metadataUrlKey,
-  metadataVersion,
-  serviceKey
-} from './metadata.js'
-import type {
-  ApplicationMetadata,
-  ExportedService,
-  ServiceEndpoint,
-  ServiceIdentity
-} from './metadata.js'
-import type {
-  DubboApplicationState,
-  DubboEvent,
-  DubboEventDetails,
-  DubboReferenceStatus,
-  DubboRegistryOperationStatus,
-  DubboServiceStatus,
-  DubboStatus
-} from './observability.js'
+import { createMetadata, endpointUrl, endpointsKey, metadataResponse, metadataRevisionKey, metadataService, metadataStorageKey, metadataUrlKey, metadataVersion, serviceKey } from './metadata.js'
+import type { ApplicationMetadata, ExportedService, ServiceEndpoint, ServiceIdentity } from './metadata.js'
+import type { DubboApplicationState, DubboEventDetails, DubboReferenceStatus, DubboRegistryOperationStatus, DubboServiceStatus, DubboStatus } from './observability.js'
 import { applications, assertPathSegment, createRegistry } from './registry.js'
-import type {
-  Registry,
-  RegistryConfig,
-  RegistryInstance,
-  RegistryPublicationRevision,
-  RegistryRegistration,
-  WatchError
-} from './registry.js'
+import type { Registry, RegistryConfig, RegistryInstance, RegistryPublicationRevision, RegistryRegistration, WatchError } from './registry.js'
 import { filterTags, forceTagKey, tagKey } from './routing.js'
 import { RegistrySelector } from './registry-selector.js'
 import type { RegistryZone } from './registry-selector.js'
@@ -180,278 +78,11 @@ import type { PendingRouteSelection, RoutingContext } from './route-rules.js'
 import { createTripleSecureServer } from './tls-server.js'
 import type { TlsIdentity } from './tls-server.js'
 import { protocolLimits } from './protocol-limits.js'
-import type { TripleConfig } from './protocol-limits.js'
 import { compareJavaStrings } from './java-interop.js'
 import { mediaParameters, createMediaMatcher, http1Directory, advertisedHttp1Port } from './media-capabilities.js'
 import { isServicePath, javaServicePath, serviceInterface, servicePath } from './service-path.js'
-
-export interface ProtocolConfig {
-  contentType?: IdlContentType
-  contentTypes?: readonly ProviderContentType[]
-  name?: 'tri'
-  /** Registration default for this listener. An explicit publish option wins. */
-  register?: boolean
-  /** Public service metadata shared by this listener's exports. */
-  parameters?: Readonly<Record<string, string>>
-  /** Maximum accepted TCP connections per listener. Zero leaves the Node default. */
-  accepts?: number
-  triple?: TripleConfig
-  /** Prefix for exported business services. Metadata keeps its standard path. */
-  contextPath?: string
-  host?: string
-  port?: number
-  advertisedHost?: string
-  advertisedPort?: number
-  advertisedTls?: boolean
-  httpJson?: { port?: number; advertisedPort?: number } | false
-  tls?: SecureServerOptions
-  router?: DubboRouterOptions
-}
-
-export interface ServiceMethodConfig {
-  /** Each service and method can narrow the protocol's set of accepted wire formats. */
-  contentTypes?: readonly ProviderContentType[]
-  /** Ordered request filters, with optional reverse-order completion callbacks. */
-  filters?: readonly RpcFilter[]
-  /** Append handler observers after the application and broader provider scopes. */
-  rpcObservers?: readonly RpcObserver[]
-  /** Synchronous validation for unary inputs, after authorization. */
-  validate?: UnaryValidator
-  deprecated?: boolean
-  timeoutMs?: number
-  maxTimeoutMs?: number
-  /** Default retry count advertised to consumers. */
-  retries?: number
-  /** Maximum concurrent executions. Zero leaves execution unlimited. */
-  executes?: number
-  weight?: number
-  /** Default load balancer advertised to consumers for this service or method. */
-  loadbalance?: string
-  parameters?: Readonly<Record<string, string>>
-}
-
-export interface ServiceConfig extends ServiceMethodConfig {
-  /** Follow group, version and route changes from Dubbo properties after startup. */
-  refreshExport?: boolean
-  /** Basic credentials or a named local authenticator. Use a protected transport. */
-  auth?: RpcAuth
-  /** By default executes caps the entire service. In method mode it supplies each method's default. */
-  executesScope?: 'service' | 'method'
-  /** Select a named provider template from DubboOptions.provider. */
-  provider?: string
-  /** Require a service token, published in Dubbo metadata. True generates a UUID per export. */
-  token?: string | boolean
-  /** Discovery interface, for example the Java name when java_package differs. */
-  interfaceName?: string
-  /** Wire service path, relative to the protocol context. Defaults to the IDL name. */
-  path?: string
-  /** Use interfaceName instead of the IDL name as the default wire path. */
-  useJavaPackageAsPath?: boolean
-  /** Also serve and advertise the unprefixed interface route for Java 3.3 discovery. */
-  javaDiscoveryAlias?: boolean
-  group?: string
-  version?: string
-  registryIds?: readonly string[]
-  protocol?: string
-  /** Set false to omit both the RPC route and its registry metadata. */
-  export?: boolean
-  /** Set false to keep the RPC route private to direct callers. */
-  register?: boolean
-  /** A positive delay in milliseconds. Zero and -1 export during startup after binding. */
-  delayMs?: number
-  warmupMs?: number
-  tag?: string
-  methods?: Readonly<Record<string, ServiceMethodConfig>>
-}
-
-export interface ReferenceMethodConfig {
-  /** Non-default IDL formats require a direct URL with a compatible provider. */
-  contentType?: IdlContentType | WrapperContentType
-  /** Report the resolved, redacted policy once per logical call, before dispatch. */
-  onSelection?: SelectionListener
-  onPolicy?: CallPolicyListener
-  /** Ordered request filters, with optional reverse-order completion callbacks. */
-  filters?: readonly RpcFilter[]
-  /** Append call and attempt observers after the application and broader consumer scopes. */
-  rpcObservers?: readonly RpcObserver[]
-  /** Validate a unary invocation once, before admission and dispatch. */
-  validate?: UnaryValidator
-  /** Cache successful, idempotent Protobuf unary responses within this reference. */
-  cache?: UnaryCacheOptions | false
-  /** Synchronous fallback for idempotent unary calls ending in Unavailable. */
-  fallback?: UnaryFallback | false
-  /** Target registry zone and optional strict matching for zone-aware references. */
-  registryZone?: string
-  registryZoneForce?: boolean
-  timeoutMs?: number
-  retries?: number
-  /** Delay before configured retries of dispatched calls, with up to 20% jitter. */
-  retryBackoffMs?: number
-  idempotent?: boolean
-  loadbalance?: LoadBalance | LoadBalanceSelector
-  /** Extract a stable key from unary arguments once per logical RPC. */
-  hashKeySelector?: (args: readonly unknown[]) => string | undefined
-  /** Without a usable key, emit hashFallback and use weighted random, or reject before dispatch. */
-  missingHashKey?: 'random' | 'reject'
-  /** Result returned when a failback invocation has been queued. */
-  failbackResult?: () => unknown
-  failbackDelayMs?: number
-  merger?: ResultMerger
-  mergeErrors?: MergeErrors
-  cluster?: ClusterStrategy
-  /** Parallel origins for idempotent unary forking. Defaults to two, zero selects all. */
-  forks?: number
-  /** Stop a sequential broadcast after this percentage of failures (0–100). */
-  broadcastFailPercent?: number
-  sticky?: boolean
-  /** Prefer endpoints that have an open connection with available capacity. */
-  preferReady?: boolean
-  /** Origins to exclude from selection, in addition to exclusions from broader scopes. */
-  excludedEndpoints?: readonly string[]
-  tag?: string
-  forceTag?: boolean
-  /** Wait within the call deadline for an eligible address and dispatch capacity. */
-  waitForReady?: boolean
-  headers?: HeadersInit
-  /** Additional consumer parameters for routing rules and load balancing. */
-  parameters?: Readonly<Record<string, string>>
-  /** Concurrent logical calls. Zero leaves the limit disabled. */
-  actives?: number
-}
-
-export interface DubboCallOptions extends Omit<CallOptions, 'contentType'>, Omit<ReferenceMethodConfig, 'actives' | 'validate' | 'cache' | 'fallback'> {
-  /** Pin the call to an origin within the current eligible service directory. */
-  endpoint?: string
-  /** Routing key for consistent hashing. */
-  hashKey?: string
-}
-
-interface DirectoryPolicy {
-  identity: ServiceIdentity
-  selector?: RegistrySelector
-  overrides?: ConfiguratorBinding
-}
-
-export interface ReferenceConfig extends ReferenceMethodConfig {
-  protocol?: string
-  /** HTTP/1.1 is limited to explicit unary application/json or application/proto. */
-  httpVersion?: '1.1' | '2'
-  failbackTasks?: number
-  /** Basic credentials or a named local authenticator. Use a protected transport. */
-  auth?: RpcAuth
-  /** Positive values give this reference a private Triple pool per address. Zero shares by default. */
-  connections?: number
-  /** Use a private Triple pool or HTTP JSON agent, even with application defaults. */
-  isolateConnections?: boolean
-  /** Rebind discovered references when configuration center identity or registry settings change. */
-  refreshSubscription?: boolean
-  /** Merge addresses by default, or select a registry before selecting an address. */
-  registryStrategy?: 'merge' | 'zone-aware'
-  /** Override the interface used for discovery without changing the IDL descriptor. */
-  interfaceName?: string
-  /** Explicit wire path without the method. Overrides metadata and direct URL paths. */
-  path?: string
-  /** In endpoint mode actives applies per provider address and method across references in this app. */
-  activesScope?: 'reference' | 'endpoint'
-  /** Select a named consumer template from DubboOptions.consumer. */
-  consumer?: string
-  group?: string
-  version?: string
-  registryIds?: readonly string[]
-  application?: string | readonly string[]
-  /** Dubbo's provided-by option for selecting provider applications directly. */
-  providedBy?: string | readonly string[]
-  /** TLS overrides for this reference, applied over the application's connection TLS settings. */
-  tls?: ClientTlsOptions
-  /** Direct HTTP(S) origins or tri:// service URLs, as a list or a semicolon-delimited string. */
-  url?: string | readonly string[]
-  /** Require direct URLs and bypass service registry subscriptions. */
-  subscribe?: boolean
-  check?: boolean
-  /** Startup reachability budget in milliseconds, independent of the RPC timeout. */
-  checkTimeoutMs?: number
-  /** Initialize the subscription during startup. */
-  init?: boolean
-  /** Defer dialing until the first call. Without init, false also subscribes at startup. */
-  lazy?: boolean
-  /** Maximum calls waiting for consumer admission or endpoint readiness. Defaults to 64. */
-  maxPendingCalls?: number
-  methods?: Readonly<Record<string, ReferenceMethodConfig>>
-}
-
-export type JavaReferenceConfig = ReferenceConfig & {
-  readMaxBytes?: number
-  writeMaxBytes?: number
-} & (
-    | ({ encoding: 'wrapper' } | { encoding?: 'wrapper'; contentType: WrapperContentType | 'application/grpc' | 'application/grpc+proto' }
-      | { encoding?: 'grpc-json'; contentType: 'application/grpc+json' }) &
-      { serialization?: 'hessian2'; hessian?: HessianDecodeLimits }
-    | ({ encoding: 'http-json' } | { encoding?: never; contentType: 'application/json' }) & {
-        httpOptions?: Extract<
-          JavaInterfaceClientOptions,
-          { encoding: 'http-json' }
-        >['nodeOptions']
-      }
-  )
-
-export type ProviderConfig = Omit<ServiceConfig, 'provider'>
-export type ConsumerConfig = Omit<ReferenceConfig, 'consumer'>
-
-export interface DubboOptions {
-  application: {
-    name: string
-    metadataType?: 'local' | 'remote'
-    parameters?: Readonly<Record<string, string>>
-    /** Delay registry publication of delayMs=-1 services until register(). */
-    manualRegister?: boolean
-  }
-  module?: {
-    checkReferenceTimeoutMs?: number
-    /** Bind and publish providers before checking references. Defaults to javaReferenceStartup. */
-    exportBeforeCheck?: boolean
-  }
-  compatibility?: {
-    /** Opt into Java startup, unary defaults and method/endpoint limits. Explicit options still win. */
-    javaDefaults?: boolean
-    /** Default to eager checked references with a separate 30 s check budget. */
-    javaReferenceStartup?: boolean
-    /** Use 3000 ms as the fallback unary RPC timeout. */
-    javaUnaryTimeout?: boolean
-    /** Default to two failover retries for eligible idempotent unary calls. */
-    javaFailoverRetries?: boolean
-  }
-  codecs?: readonly TripleCodec[]
-  authenticators?: Readonly<Record<string, RpcAuthenticator>>
-  provider?: Readonly<Record<string, ProviderConfig>>
-  consumer?: Readonly<Record<string, ConsumerConfig>>
-  registry?: Readonly<Record<string, RegistryConfig>>
-  metadataReport?: MetadataReportConfig
-  configCenter?: ConfigCenterOptions
-  protocol?: Readonly<Record<string, ProtocolConfig>>
-  service?: ServiceConfig
-  reference?: ReferenceConfig
-  discovery?: Partial<Omit<DiscoveryOptions, 'onError'>> & { cache?: DiscoveryCacheOptions }
-  connection?: ConnectionOptions
-  shutdownTimeoutMs?: number
-  /** Opt in to OpenTelemetry metrics for complete consumer calls. */
-  observableOptions?: CommonTransportOptions['observableOptions']
-  /** Completion-aware instrumentation for logical calls, wire attempts and handler execution. */
-  rpcObservers?: readonly RpcObserver[]
-  onSelection?: SelectionListener
-  onPolicy?: CallPolicyListener
-  onError?: WatchError
-  onEvent?: (event: DubboEvent) => void
-}
-
-export interface DubboAddress {
-  host: string
-  port: number
-  advertisedHost: string
-  advertisedPort: number
-  httpJsonPort?: number
-  secure: boolean
-  advertisedSecure: boolean
-}
+import type { ProtocolConfig, ServiceMethodConfig, ServiceConfig, ReferenceMethodConfig, DubboCallOptions, ReferenceConfig, JavaReferenceConfig, DubboOptions, DubboAddress } from './runtime-options.js'
+import { bindIdl, bindJava, backgroundRetry, type RetryOptions, type Invocation, type CallAttempt, type AdaptiveResponse } from './client-binding.js'
 
 type Server = HttpServer | Http2Server | Http2SecureServer
 interface Published {
@@ -470,6 +101,8 @@ interface Published {
   route: (router: DubboRouter, overrides?: Readonly<Record<string, string>>) => void
 }
 type PendingPublication = Pick<Published, 'identity' | 'config'> & {
+  rebind?: () => void
+  entry?: Published
   prepare(): Published
 }
 interface Publication {
@@ -497,46 +130,13 @@ interface Listener {
   closePending?: () => void
 }
 
-const backgroundRetry = Symbol('failback retry')
-type RetryOptions = DubboCallOptions & { [backgroundRetry]?: { lastOrigin?: string; job?: string } }
-
-interface Invocation {
-  method: string
-  wireMethod?: string
-  timeoutMs?: number
-  signal?: AbortSignal
-  options?: DubboCallOptions
-  arguments?: readonly unknown[]
-  unary: boolean
-  snapshotReplay?: () => (options: RetryOptions) => Promise<unknown>
-  protobuf?: {
-    request(): Uint8Array
-    reply(value: unknown, binary: boolean): unknown
-    encode(response: unknown): Uint8Array
-  }
-  hold?: boolean
-  declaredIdempotent?: boolean
+interface DirectoryPolicy {
+  identity: ServiceIdentity
+  selector?: RegistrySelector
+  overrides?: ConfiguratorBinding
 }
 
-interface CallAttempt {
-  contentType?: IdlContentType
-  javaWrapper?: ReturnType<typeof wrapperMedia>
-  endpoint: ServiceEndpoint
-  path: string
-  connection: Connection
-  signal: AbortSignal
-  timeoutMs: number
-  headers: Headers
-  dispatch: ClientRequestDispatch
-  onStreamComplete?: CallCompletion
-  feedback?: AdaptiveResponse
-}
-
-export function createDubbo(options: DubboOptions): DubboApplication {
-  return new DubboApplication(options)
-}
-
-export class DubboApplication {
+export class ApplicationRuntime {
   private state: DubboApplicationState = 'new'
   private readonly app: string
   private readonly codecs: ReturnType<typeof registerTripleCodecs>
@@ -572,7 +172,7 @@ export class DubboApplication {
   private readonly refreshRoutes = new Map<string, () => void>()
   private readonly registrations = new Set<RegistryRegistration>()
   private readonly subscriptions = new Set<ServiceSubscription>()
-  private readonly referenceReleases = new WeakMap<object, () => void>()
+  private readonly releases = new Set<() => void>()
   private readonly retryPauses = new Set<AbortController>()
   private readonly checks = new Set<() => Promise<unknown>>()
   private readonly readinessChecks = new Set<() => DubboReferenceStatus>()
@@ -656,11 +256,17 @@ export class DubboApplication {
     )
   }
 
+  setListener(settings: ProtocolConfig) {
+    const listeners = this.protocols as Record<string, ProtocolConfig>
+    listeners.tri = settings
+    for (const publication of this.published) publication.rebind?.()
+  }
+
   publish<T extends ServiceType>(
     service: T,
     implementation: Partial<ServiceImpl<T>>,
     config?: ServiceConfig
-  ): this {
+  ) {
     if (this.state !== 'new')
       throw new Error('publish services before starting the Dubbo application')
     const publication = this.publication(service, implementation, config)
@@ -671,8 +277,13 @@ export class DubboApplication {
     ) {
       throw new Error(`duplicate Triple service ${serviceKey(publication.identity)}`)
     }
+    publication.rebind = () => Object.assign(publication, this.publication(service, implementation, config))
     this.published.push(publication)
-    return this
+    return {
+      current: () => publication.entry && this.serviceHandles.get(publication.entry),
+      identity: () => publication.entry?.identity ?? publication.identity,
+      protocol: publication.config.protocol
+    }
   }
 
   private publication<T extends ServiceType>(
@@ -690,7 +301,7 @@ export class DubboApplication {
       version: resolved.version
     }
     const spec = createServiceImplSpec(service, implementation)
-    const entries = Object.entries(spec.methods)
+    const entries = Object.entries(spec.methods).filter(([key]) => typeof implementation[key] === "function")
     const names = new Set(
       entries.flatMap(([key, entry]) => [key, entry.method.name])
     )
@@ -855,7 +466,7 @@ export class DubboApplication {
           }).prepare(),
           paths,
           config,
-          methods: Object.keys(service.methods).sort(compareJavaStrings).join(','),
+          methods: entries.map(([key]) => key).sort(compareJavaStrings).join(','),
           media: new Map(configuredMethods.map(({ method, options }) =>
             [method.method.name, methodContentTypes(options.contentTypes, method.kind === MethodKind.Unary)])),
           methodConfigs,
@@ -889,206 +500,22 @@ export class DubboApplication {
     }
   }
 
-  reference<T extends ServiceType>(
+  bindIdl<T extends ServiceType>(
     service: T,
-    options?: ReferenceConfig
-  ): PromiseClient<T, DubboCallOptions> {
-    const reference = this.routing(service.typeName, options)
-    const methodNames = new Map(
-      Object.entries(service.methods).map(([name, method]) => [
-        method.name,
-        name
-      ])
-    )
-    const transport: Transport = {
-      unary: (descriptor, method, signal, timeout, _header, input, _service, call) =>
-        reference.invoke(
-          {
-            method: methodNames.get(method.name) ?? method.name,
-            wireMethod: method.name,
-            timeoutMs: timeout,
-            signal,
-            options: call as DubboCallOptions | undefined,
-            arguments: [input],
-            snapshotReplay: () => {
-              const bytes = (input instanceof method.I ? input : new method.I(input)).toBinary()
-              return next => transport.unary(descriptor, method, next.signal, next.timeoutMs, next.headers,
-                method.I.fromBinary(bytes) as typeof input, _service, next)
-            },
-            unary: true,
-            protobuf: {
-              request: () => (input instanceof method.I ? input : new method.I(input)).toBinary(),
-              reply: (value, binary) => ({
-                service: descriptor, method, stream: false, header: new Headers(), trailer: new Headers(),
-                message: binary ? method.O.fromBinary(value as Uint8Array) : new method.O(value as ConstructorParameters<typeof method.O>[0])
-              }),
-              encode: response => (response as { message: { toBinary(): Uint8Array } }).message.toBinary()
-            },
-            declaredIdempotent:
-              method.idempotency === MethodIdempotency.NoSideEffects ||
-              method.idempotency === MethodIdempotency.Idempotent
-          },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback, contentType }) => {
-            const routed = {
-              ...descriptor,
-              typeName: path
-            }
-            return captureAdaptiveFeedback(connection.transportFor(contentType, this.codecs).unary(
-              routed,
-              method,
-              signal,
-              timeoutMs,
-              headers,
-              input,
-              {
-                serviceGroup: endpoint.service.group,
-                serviceVersion: endpoint.service.version,
-                dispatch
-              }
-            ), feedback)
-          }
-        ),
-      stream: (descriptor, method, signal, timeout, _header, input, _service, call) =>
-        reference.invoke(
-          {
-            method: methodNames.get(method.name) ?? method.name,
-            wireMethod: method.name,
-            timeoutMs: timeout,
-            signal,
-            options: call as DubboCallOptions | undefined,
-            unary: false,
-            hold: true
-          },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, onStreamComplete, feedback, contentType }) => {
-            const routed = {
-              ...descriptor,
-              typeName: path
-            }
-            return captureAdaptiveFeedback(connection.transportFor(contentType).stream(
-              routed,
-              method,
-              signal,
-              timeoutMs,
-              headers,
-              input,
-              {
-                serviceGroup: endpoint.service.group,
-                serviceVersion: endpoint.service.version,
-                dispatch,
-                onStreamComplete
-              }
-            ), feedback)
-          }
-        )
-    }
-    const client = createPromiseClient<T, DubboCallOptions>(service, transport)
-    this.referenceReleases.set(client, reference.release)
-    return client
+    options: ReferenceConfig,
+    adapt: CallAdapter
+  ) {
+    return bindIdl(service, options, adapt, this.routing.bind(this), this.codecs)
   }
 
-  referenceJava<
+  bindJava<
     M extends Record<string, JavaUnaryMethod<readonly unknown[], unknown>>
   >(
     service: JavaInterface<M>,
-    options: JavaReferenceConfig
-  ): JavaInterfaceClient<M, DubboCallOptions> {
-    const encoding = javaEncoding(options)
-    if (options.httpVersion && (options.httpVersion === '1.1') !== (encoding === 'http-json'))
-      throw new DubboError('Java encoding conflicts with httpVersion', Code.InvalidArgument)
-    if ('hessian' in options && options.hessian) hessianLimits(options.hessian)
-    const reference = this.routing(service.name, { ...options, encoding } as JavaReferenceConfig)
-    const client: Record<string, (...args: unknown[]) => Promise<unknown>> =
-      Object.create(null)
-    for (const [name, method] of Object.entries(service.methods)) {
-      client[name] = (...args) => {
-        const count = method.parameterTypes.length
-        if (args.length < count || args.length > count + 1) {
-          throw new DubboError(
-            `expected ${count} Java arguments`,
-            Code.InvalidArgument
-          )
-        }
-        const call = args[count] as DubboCallOptions | undefined
-        const values = args.slice(0, count)
-        return reference.invoke(
-          {
-            method: method.method,
-            timeoutMs: call?.timeoutMs,
-            signal: call?.signal,
-            options: call,
-            arguments: values,
-            snapshotReplay: () => {
-              const bytes = serialize(values)
-              return next => client[name](...deserialize(bytes), next)
-            },
-            unary: true
-          },
-          ({ endpoint, path, connection, signal, timeoutMs, headers, dispatch, feedback, javaWrapper, contentType }) => {
-            const common = {
-              baseUrl: endpoint.url,
-              group: endpoint.service.group,
-              version: endpoint.service.version,
-              dispatch,
-              readMaxBytes:
-                options.readMaxBytes ?? this.options.connection?.readMaxBytes,
-              writeMaxBytes:
-                options.writeMaxBytes ?? this.options.connection?.writeMaxBytes
-            }
-            const route = {
-              ...service,
-              name: path
-            }
-            let clientOptions: JavaInterfaceClientOptions
-            if (encoding === 'http-json') {
-              clientOptions = {
-                ...common,
-                encoding: 'http-json',
-                nodeOptions: connection.httpOptions
-              }
-            } else {
-              clientOptions = {
-                ...common,
-                encoding: 'wrapper',
-                contentType: javaWrapper,
-                serialization: 'serialization' in options ? options.serialization : undefined,
-                hessian: 'hessian' in options ? options.hessian : undefined,
-                sessionManager: connection.manager
-              }
-            }
-            const remote = createJavaInterfaceClient(route, clientOptions)
-            const rpc = remote[name] as (
-              ...values: unknown[]
-            ) => Promise<unknown>
-            return rpc(...values, {
-              ...call, signal, headers, timeoutMs, contentType: javaWrapper ?? contentType,
-              ...(feedback && {
-                onHeader: (header: Headers) => {
-                  const received = adaptiveHeaderFeedback(header)
-                  feedback.read = () => received
-                  call?.onHeader?.(header)
-                },
-                onTrailer: (trailer: Headers) => {
-                  const received = trailer.get(adaptiveLoadHeader)
-                  if (received !== null) feedback.read = () => received
-                  call?.onTrailer?.(trailer)
-                }
-              })
-            })
-          }
-        )
-      }
-    }
-    this.referenceReleases.set(client, reference.release)
-    return client as JavaInterfaceClient<M, DubboCallOptions>
-  }
-
-  /** Release the discovery and rule listeners held by a client created by this application. */
-  releaseReference(client: object): boolean {
-    const release = this.referenceReleases.get(client)
-    if (!release) return false
-    this.referenceReleases.delete(client)
-    release()
-    return true
+    options: JavaReferenceConfig,
+    adapt: CallAdapter
+  ) {
+    return bindJava(service, options, adapt, this.routing.bind(this), this.options.connection)
   }
 
   subscribe(
@@ -1298,7 +725,7 @@ export class DubboApplication {
     )
       return this.starting
     if (this.state !== 'new')
-      return Promise.reject(new Error('Dubbo application is closed'))
+      return Promise.reject(new DubboStateError('start', 'Dubbo application is closed'))
     this.setState('starting')
     this.starting = this.initialize()
       .then(() => {
@@ -1336,26 +763,6 @@ export class DubboApplication {
   /** Show the winning scalar properties key and layer. No values or per-call settings are returned. */
   propertySource(prefixes: readonly string[], property: string) {
     return this.properties.source(prefixes, property)
-  }
-
-  /** Select an enabled service by its resolved identity after start(). */
-  service(
-    service: ServiceType | ServiceIdentity,
-    options: Pick<ServiceConfig, 'group' | 'version' | 'protocol' | 'interfaceName'> = {}
-  ): ServiceHandle {
-    this.assertRunning()
-    const identity = 'typeName' in service ? { name: service.typeName } : service
-    const key = serviceKey({
-      ...identity, name: options.interfaceName ?? identity.name,
-      group: options.group ?? identity.group, version: options.version ?? identity.version
-    })
-    const matches = [...this.serviceHandles].filter(([entry]) =>
-      serviceKey(entry.identity) === key &&
-      (options.protocol === undefined || entry.config.protocol === options.protocol))
-    if (!matches.length) throw new DubboError(`unknown service ${key}`, Code.NotFound)
-    if (matches.length !== 1)
-      throw new DubboError(`specify the protocol for service ${key}`, Code.InvalidArgument)
-    return matches[0][1]
   }
 
   /** Publish manually held services. Repeated calls share any registration in progress. */
@@ -1486,10 +893,6 @@ export class DubboApplication {
       assertPositive(config.connections, 'connections')
     const referencePrefixes = interfacePropertyPrefixes('reference', name, config.consumer)
     const referenceParameterPrefixes = [...referencePrefixes, 'dubbo.application']
-    const metrics = createConsumerCallMetrics(
-      this.options.observableOptions,
-      http1 ? 'connect' : 'grpc'
-    )
     let subscription: ServiceSubscription | undefined
     let overrides: ConfiguratorBinding | undefined
     let selector: RegistrySelector | undefined
@@ -1698,7 +1101,7 @@ export class DubboApplication {
     const readyForFormat = (endpoints: readonly ServiceEndpoint[]) => {
       if (direct || referenceFormat === undefined) return endpoints
       const media = wrapperMedia(referenceFormat) ?? normalizeContentType(referenceFormat)
-      return endpoints.filter(createMediaMatcher('', '', media, http1, false))
+      return endpoints.filter(createMediaMatcher('', '', media, http1, !!json))
     }
     const eligibleEndpoints = (endpoints: readonly ServiceEndpoint[]) => {
       if (direct) return endpoints
@@ -1729,11 +1132,10 @@ export class DubboApplication {
         state
       }
     }
-    const checkReference = async (timeout: number) => {
+    const checkReference = async (timeout: number, signal = this.startupSignal.signal) => {
       if (releaseError) return
       assertPositive(timeout, 'checkTimeoutMs')
       const deadline = performance.now() + timeout
-      const { signal } = this.startupSignal
       const active = getSubscription()
       await waitForAddresses(active, signal, timeout)
       const unavailable = (cause?: unknown) =>
@@ -1868,8 +1270,8 @@ export class DubboApplication {
       if (config.check) this.readinessChecks.add(readiness)
     } else if (this.state === 'running')
       void initializeReference(false).catch(this.report)
-    return {
-      release: () => {
+    const release = () => {
+        if (!this.releases.delete(release)) return
         releaseError = new DubboError(
           `reference for ${name} was released`,
           Code.FailedPrecondition
@@ -1884,6 +1286,27 @@ export class DubboApplication {
         stickyEndpoints.clear()
         caches.clear()
         warned.clear()
+    }
+    this.releases.add(release)
+    const directory = () => {
+      assertReference()
+      this.assertRunning()
+      return getSubscription()
+    }
+    return {
+      release,
+      limits: config.readMaxBytes !== undefined || config.writeMaxBytes !== undefined ? config : undefined,
+      endpoints: () => directory().current(),
+      watch: (listener: Parameters<ServiceSubscription['watch']>[0]) => directory().watch(listener),
+      ready: async ({ timeoutMs = config.checkTimeoutMs ?? 5000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}) => {
+        assertReference()
+        this.assertRunning()
+        const waiting = createLinkedAbortController(signal, this.startupSignal.signal)
+        try {
+          checkCallSignal(waiting.signal)
+          await checkReference(timeoutMs, waiting.signal)
+          assertReference()
+        } finally { waiting.abort() }
       },
       invoke: async <T>(
         invocation: Invocation,
@@ -1902,12 +1325,9 @@ export class DubboApplication {
         let filterChain: RpcFilterChain | undefined
         let filterSignal: AbortController | undefined
         const logical = observers?.length ? observeRpc(observers, {
-          scope: 'call', service: name, method: invocation.wireMethod ?? method
+          scope: 'call', service: name, method: invocation.wireMethod ?? method,
+          protocol: http1 ? 'connect' : 'grpc', serviceGroup: selection.group, serviceVersion: selection.version
         }) : undefined
-        const record = metrics?.(name, invocation.wireMethod ?? method, {
-          serviceGroup: selection.group,
-          serviceVersion: selection.version
-        })
         const selections = callOptions?.onSelection ?? methodConfig.onSelection ?? config.onSelection ?? this.options.onSelection
         const callId = selections ? randomUUID() : undefined
         let selectionCount = 0
@@ -1937,7 +1357,6 @@ export class DubboApplication {
           deadlineSignal?.cleanup()
           releaseEndpoint?.()
           releaseAdmission?.()
-          record?.(code)
           filterChain?.end(code)
           filterSignal?.abort()
           logical?.end(code)
@@ -1974,7 +1393,7 @@ export class DubboApplication {
           }
           const media = javaWrapper ?? contentType
           const matchesMedia = direct ? undefined :
-            createMediaMatcher(wireMethod, method, media, http1, !!json && media === undefined)
+            createMediaMatcher(wireMethod, method, media, http1, !!json && (media === undefined || media === "application/json"))
           if (!java && http1 && !bare)
             throw new DubboError('HTTP/1.1 requires a unary HTTP contentType', Code.InvalidArgument)
           if (authorization && !headers.has('authorization')) headers.set('authorization', authorization)
@@ -2193,7 +1612,7 @@ export class DubboApplication {
             try { replay = invocation.snapshotReplay!() }
             catch { throw new DubboError('failback cannot snapshot these RPC arguments', Code.InvalidArgument) }
             const cursor: NonNullable<RetryOptions[typeof backgroundRetry]> = {}
-            const next: RetryOptions = { ...callOptions, contentType: media, headers: new Headers(callOptions?.headers),
+            const next: RetryOptions = { ...callOptions, contentType: media, headers: new LocalHeaders(callOptions?.headers),
               parameters: { ...callOptions?.parameters }, excludedEndpoints: [...callOptions?.excludedEndpoints ?? []],
               filters: [...callOptions?.filters ?? []], rpcObservers: [...callOptions?.rpcObservers ?? []],
               onHeader: undefined, onTrailer: undefined, cluster: 'failfast', retries: 0, waitForReady: false,
@@ -2604,7 +2023,7 @@ export class DubboApplication {
                         : undefined
                     // Never mutate logical-call headers. A retry can target a different provider.
                     const token = endpoint.service.params?.token
-                    const requestHeaders = sign || feedback || token || logical ? new Headers(headers) : headers
+                    const requestHeaders = sign || feedback || token || logical ? new LocalHeaders(headers) : headers
                     logical?.inject(requestHeaders)
                     if (token && !requestHeaders.has('token')) {
                       validateToken(token)
@@ -2974,7 +2393,7 @@ export class DubboApplication {
           ) ??
           true
       )
-      .map((entry) => entry.prepare())
+      .map((entry) => entry.entry = entry.prepare())
     if (this.closing || !enabled.length) return
     const waves = new Map<number, Published[]>()
     const serviceKeys = new Set<string>()
@@ -3092,7 +2511,7 @@ export class DubboApplication {
     const manual = this.options.application.manualRegister ??
       this.properties.boolean(['dubbo.application'], 'manual-register') ?? false
     const held = new Set(enabled.filter(entry =>
-      manual && entry.config.delayMs === -1 && entry.config.register !== false))
+      (entry.config.manual ?? (manual && entry.config.delayMs === -1)) && entry.config.register !== false))
     const withdrawn = new Set<Published>()
     this.serviceStatus = () => enabled.map(entry => {
       const targets = [...publications.values()].filter(p => p.services.has(entry))
@@ -3826,6 +3245,7 @@ export class DubboApplication {
     )
     for (const pause of this.retryPauses)
       abortWithReason(pause, new DubboError('Dubbo application is closed', Code.FailedPrecondition))
+    for (const release of this.releases) release()
     for (const subscription of this.subscriptions) subscription.close()
     this.checks.clear()
     this.readinessChecks.clear()
@@ -3887,24 +3307,6 @@ function executionLimit(max: number | undefined) {
   if (max === undefined || max === 0) return undefined
   assertPositive(max, 'executes')
   return { max, active: 0 }
-}
-
-interface AdaptiveResponse {
-  read?: () => string | null
-}
-
-function adaptiveHeaderFeedback(header: Pick<Headers, 'get'>): string | null {
-  return header.get(`trailer-${adaptiveLoadHeader}`) ?? header.get(adaptiveLoadHeader)
-}
-
-function captureAdaptiveFeedback<T extends { header: Pick<Headers, 'get'>; trailer: Pick<Headers, 'get'> }>(
-  pending: Promise<T>, feedback: AdaptiveResponse | undefined
-): Promise<T> {
-  if (!feedback) return pending
-  return pending.then((response) => {
-    feedback.read = () => response.trailer.get(adaptiveLoadHeader) ?? adaptiveHeaderFeedback(response.header)
-    return response
-  })
 }
 
 function validateToken(token: string): void {

@@ -22,3 +22,4 @@ export type { MeterCollectorOptions, MetricOptions } from "./meter-collector.js"
 export { MeterCollector, ProviderMeterCollector, ConsumerMeterCollector, ValueType  } from "./meter-collector.js";
 
 export { createRpcTelemetry } from "./rpc-telemetry.js";
+export { createRpcMetrics } from "./rpc-metrics.js";

@@ -12,16 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createEcmaScriptPlugin } from "@bufbuild/protoplugin";
-import { generateTs } from "./typescript.js";
-import { generateJs } from "./javascript.js";
-import { generateDts } from "./declaration.js";
-import { version } from "../package.json";
+import { descriptorPlugin } from "@apachedubbo/protoc-gen-apache-dubbo-es";
 
-export const protocGenDubboWeb = createEcmaScriptPlugin({
-  name: "@apachedubbo/protoc-gen-apache-dubbo-web",
-  version: `v${String(version)}`,
-  generateTs,
-  generateJs,
-  generateDts,
-});
+export const protocGenDubboWeb = descriptorPlugin("web");

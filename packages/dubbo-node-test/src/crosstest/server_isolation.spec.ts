@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Code, DubboError, createPromiseClient } from "@apachedubbo/dubbo";
+import { Code, DubboError, createClient } from "@apachedubbo/dubbo";
 import type { TripleClientServiceOptions } from '@apachedubbo/dubbo/protocol-triple';
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { Empty } from "../gen/grpc/testing/empty_pb.js";
@@ -41,12 +41,12 @@ describe("server_isolation", function () {
     const empty = new Empty();
     describe("with promise client", function () {
       it("correct triple option", async function () {
-        const client = createPromiseClient(TestService, transport(), tripleOption);
+        const client = createClient(TestService, transport(), tripleOption);
         const response = await client.emptyCall(empty);
         expect(response).toEqual(empty);
       });
       it("triple option with error group", async function () {
-        const client = createPromiseClient(TestService, transport(), tripleOptionErrorGroup);
+        const client = createClient(TestService, transport(), tripleOptionErrorGroup);
         try {
           await client.emptyCall(empty);
           fail("expected to catch an error");
@@ -55,7 +55,7 @@ describe("server_isolation", function () {
         }
       });
       it("triple option with error version", async function () {
-        const client = createPromiseClient(TestService, transport(), tripleOptionErrorVersion);
+        const client = createClient(TestService, transport(), tripleOptionErrorVersion);
         try {
           await client.emptyCall(empty);
           fail("expected to catch an error");
@@ -64,7 +64,7 @@ describe("server_isolation", function () {
         }
       });
       it("triple option with loss group", async function () {
-        const client = createPromiseClient(TestService, transport(), tripleOptionLossGroup);
+        const client = createClient(TestService, transport(), tripleOptionLossGroup);
         try {
           await client.emptyCall(empty);
           fail("expected to catch an error");
@@ -73,7 +73,7 @@ describe("server_isolation", function () {
         }
       });
       it("triple option with loss version", async function () {
-        const client = createPromiseClient(TestService, transport(), tripleOptionLossVersion);
+        const client = createClient(TestService, transport(), tripleOptionLossVersion);
         try {
           await client.emptyCall(empty);
           fail("expected to catch an error");

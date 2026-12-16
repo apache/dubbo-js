@@ -64,7 +64,7 @@ $(BUILD)/protoc-gen-apache-dubbo-es: node_modules tsconfig.base.json packages/pr
 	@mkdir -p $(@D)
 	@touch $(@)
 
-$(BUILD)/protoc-gen-apache-dubbo-web: node_modules tsconfig.base.json packages/protoc-gen-apache-dubbo-web/tsconfig.json $(shell find packages/protoc-gen-apache-dubbo-web/src -name '*.ts')
+$(BUILD)/protoc-gen-apache-dubbo-web: $(BUILD)/protoc-gen-apache-dubbo-es node_modules tsconfig.base.json packages/protoc-gen-apache-dubbo-web/tsconfig.json $(shell find packages/protoc-gen-apache-dubbo-web/src -name '*.ts')
 	npm run -w packages/protoc-gen-apache-dubbo-web clean
 	npm run -w packages/protoc-gen-apache-dubbo-web build
 	@mkdir -p $(@D)

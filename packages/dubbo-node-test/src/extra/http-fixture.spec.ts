@@ -14,7 +14,7 @@
 
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
 import { Empty } from "../gen/grpc/testing/empty_pb.js";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { createTestServers } from "../helpers/testserver.js";
@@ -57,7 +57,7 @@ describe("HTTP/1.1 cross-test listeners", function () {
         "@apachedubbo/dubbo-node (gRPC-web, JSON, https) against @apachedubbo/dubbo-node (h1 + tls)",
         "@apachedubbo/dubbo-node (gRPC-web, binary, https) against @apachedubbo/dubbo-node (h1 + tls)",
       ] as const) {
-        const client = createPromiseClient(TestService, transports[name]());
+        const client = createClient(TestService, transports[name]());
         expect((await client.emptyCall({})) instanceof Empty).toBeTrue();
       }
     } finally {

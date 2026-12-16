@@ -81,13 +81,20 @@ type NodeHttpClientOptions =
  * @private Internal code, does not follow semantic versioning.
  */
 export function createNodeHttpClient(options: NodeHttpClientOptions) {
+  return scopedHttpClient(options);
+}
+
+type RequestScope = Set<(reason: unknown) => void>;
+
+/** Track until the response body finishes, including queued and streaming calls. */
+export function scopedHttpClient(options: NodeHttpClientOptions, scope?: RequestScope) {
   if (options.httpVersion == "1.1") {
-    return createNodeHttp1Client(options.nodeOptions);
+    return createNodeHttp1Client(options.nodeOptions, scope);
   }
   const sessionProvider =
     options.sessionProvider ??
     ((authority: string) => new Http2SessionManager(authority));
-  return createNodeHttp2Client(sessionProvider);
+  return createNodeHttp2Client(sessionProvider, scope);
 }
 
 /**
@@ -129,12 +136,13 @@ function createNodeHttp1Client(
   httpOptions:
     | Omit<http.RequestOptions, "signal">
     | Omit<https.RequestOptions, "signal">
-    | undefined
+    | undefined,
+  scope?: RequestScope
 ): UniversalClientFn {
   return async function request(
     req: UniversalClientRequest
   ): Promise<UniversalClientResponse> {
-    const sentinel = createSentinel(req.signal);
+    const sentinel = createSentinel(req.signal, scope);
     const timeoutHeader = req.timeoutHeader;
     const timeout = timeoutHeader && prepareRequestTimeout(
       timeoutHeader, req.signal, req.header.get(timeoutHeader)
@@ -185,12 +193,13 @@ function createNodeHttp1Client(
  * an UniversalClientResponse.
  */
 function createNodeHttp2Client(
-  sessionProvider: (authority: string) => NodeHttp2ClientSessionManager
+  sessionProvider: (authority: string) => NodeHttp2ClientSessionManager,
+  scope?: RequestScope
 ): UniversalClientFn {
   return function request(
     req: UniversalClientRequest
   ): Promise<UniversalClientResponse> {
-    const sentinel = createSentinel(req.signal);
+    const sentinel = createSentinel(req.signal, scope);
     const sessionManager = sessionProvider(req.url);
     return new Promise<UniversalClientResponse>((resolve, reject) => {
       sentinel.catch((e) => {
@@ -622,7 +631,7 @@ type Sentinel = Promise<void> & {
   waitForRead<T>(read: Promise<T>): Promise<T>;
 };
 
-function createSentinel(signal?: AbortSignal): Sentinel {
+function createSentinel(signal?: AbortSignal, active?: RequestScope): Sentinel {
   let res: (() => void) | undefined;
   let rej: ((reason: DubboError | unknown) => void) | undefined;
   let resolved = false;
@@ -638,6 +647,7 @@ function createSentinel(signal?: AbortSignal): Sentinel {
   > = {
     resolve(): void {
       if (!resolved && !failure) {
+        active?.delete(c.reject);
         resolved = true;
         res?.();
       }
@@ -647,6 +657,7 @@ function createSentinel(signal?: AbortSignal): Sentinel {
     },
     reject(reason): void {
       if (!resolved && !failure) {
+        active?.delete(c.reject);
         failure = s.mapError?.(reason) ?? dubboErrorFromNodeReason(reason);
         rej?.(failure);
         for (const reject of pendingReads) reject(failure);
@@ -680,6 +691,9 @@ function createSentinel(signal?: AbortSignal): Sentinel {
     },
   };
   const s: Sentinel = Object.assign(p, c);
+  // The sentinel already spans admission, headers and response consumption.
+  // Reuse it without creating a second AbortController on every HTTP call.
+  active?.add(c.reject);
 
   function onSignalAbort(this: AbortSignal) {
     c.reject(abortSignalError(this));

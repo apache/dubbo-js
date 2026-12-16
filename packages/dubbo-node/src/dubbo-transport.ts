@@ -13,12 +13,13 @@
 // limitations under the License.
 
 import type {
+  MethodKind,
   BinaryReadOptions,
   BinaryWriteOptions,
   JsonReadOptions,
   JsonWriteOptions,
 } from "@bufbuild/protobuf";
-import type { Interceptor, Transport } from "@apachedubbo/dubbo";
+import type { Interceptor } from "@apachedubbo/dubbo";
 import {
   type Compression,
   type UnaryContentType,
@@ -27,7 +28,7 @@ import {
 } from "@apachedubbo/dubbo/protocol";
 import { createTransport } from "@apachedubbo/dubbo/protocol-triple";
 import {
-  type DeprecatedNodeTransportOptions,
+  type NodeTransport,
   type NodeTransportOptions,
   validateNodeTransportOptions,
 } from "./node-transport-options.js";
@@ -35,10 +36,9 @@ import {
 /**
  * Options used to configure the Dubbo transport.
  *
- * See createDubboTransport().
+ * See createHttpTransport().
  */
-type DubboTransportOptions = NodeTransportOptions &
-  DeprecatedNodeTransportOptions & {
+export type HttpTransportOptions = NodeTransportOptions & {
     /**
      * Base URI for all HTTP requests.
      *
@@ -138,9 +138,17 @@ type DubboTransportOptions = NodeTransportOptions &
  * Create a Transport for the Dubbo protocol using the Node.js `http`, `http2`,
  * or `http2` module.
  */
-export function createDubboTransport(
-  options: DubboTransportOptions
-): Transport {
+export function createHttpTransport(
+  options: HttpTransportOptions & { contentType: UnaryContentType }
+): NodeTransport<UnaryContentType, never, MethodKind.Unary>;
+export function createHttpTransport(
+  options: HttpTransportOptions
+): NodeTransport<UnaryContentType, never>;
+export function createHttpTransport(
+  options: HttpTransportOptions
+): NodeTransport<UnaryContentType, never> {
   const format = resolveTransportFormat("http", options, true);
-  return createTransport({ ...validateNodeTransportOptions(options), codecs: options.codecs, ...format });
+  const settings = validateNodeTransportOptions(options);
+  const { unary, stream } = createTransport({ ...settings, codecs: options.codecs, ...format });
+  return { unary, stream, close: settings.close };
 }

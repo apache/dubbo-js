@@ -25,7 +25,7 @@ import type {
 import type { Compression } from "./compression.js";
 import { contentTypeMatcher } from "./content-type-matcher.js";
 import { Headers } from "undici";
-import { ProviderMeterCollector } from "@apachedubbo/dubbo-observable";
+import { createRpcMetrics, ProviderMeterCollector } from "@apachedubbo/dubbo-observable";
 import { Code } from "../code.js";
 import { DubboError } from "../dubbo-error.js";
 import { createDubboRouter } from "../router.js";
@@ -262,7 +262,7 @@ describe("negotiateProtocol()", function () {
           ...testService.methods.foo,
           kind: MethodKind.ServerStreaming,
         } as const;
-        const router = createDubboRouter().rpc(
+        const router = createDubboRouter({metrics:createRpcMetrics()}).rpc(
           testService,
           method,
           async function* () {
@@ -327,7 +327,7 @@ describe("negotiateProtocol()", function () {
         "providerRequestFailed"
       );
       const method = testService.methods.foo;
-      const router = createDubboRouter().rpc(testService, method, () => {
+      const router = createDubboRouter({metrics:createRpcMetrics()}).rpc(testService, method, () => {
         throw new DubboError("quota exhausted", Code.ResourceExhausted);
       });
       const response = await createUniversalHandlerClient(router.handlers)({
@@ -356,7 +356,7 @@ describe("negotiateProtocol()", function () {
         ...testService.methods.foo,
         kind: MethodKind.ServerStreaming,
       } as const;
-      const router = createDubboRouter().rpc(
+      const router = createDubboRouter({metrics:createRpcMetrics()}).rpc(
         testService,
         method,
         async function* () {

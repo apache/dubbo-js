@@ -174,8 +174,8 @@ export class ProviderMeterCollector extends MeterCollector {
    */
   private qpsCounter: QpsCounter | undefined;
 
-  constructor(options?: MeterCollectorOptions) {
-    super(options)
+  constructor(options?: MeterCollectorOptions, provider?: MeterProvider) {
+    super(options, provider)
     this.providerRequestTotal = this.getCounter("dubbo_provider_requests_total", {
       description: `The total number of received requests by the provider`,
       valueType: ValueType.INT

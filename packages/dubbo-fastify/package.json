@@ -32,7 +32,6 @@
   },
   "dependencies": {
     "@apachedubbo/dubbo": "3.0.0",
-    "@apachedubbo/dubbo-observable": "3.0.0",
     "@apachedubbo/dubbo-node": "3.0.0",
     "fastify": "^4.17.0"
   },

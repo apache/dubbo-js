@@ -7,6 +7,7 @@
     "generate": "protoc -I proto --es_out gen --es_opt target=ts,import_extension=.js --apache-dubbo-es_out gen --apache-dubbo-es_opt target=ts,import_extension=.js example.proto",
     "build": "tsc",
     "server": "node dist/server.js",
+    "direct": "node dist/direct.js",
     "client": "node dist/client.js",
     "client:java": "node dist/java-client.js",
     "policies": "node dist/policies.js"

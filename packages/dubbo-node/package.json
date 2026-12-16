@@ -18,13 +18,45 @@
   "type": "module",
   "types": "./dist/types/index.d.ts",
   "exports": {
-    "import": {
-      "types": "./dist/types/index.d.ts",
-      "default": "./dist/esm/index.js"
+    ".": {
+      "import": {
+        "types": "./dist/types/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     },
-    "require": {
-      "types": "./dist/cjs/index.d.ts",
-      "default": "./dist/cjs/index.js"
+    "./java": {
+      "import": {
+        "types": "./dist/types/java.d.ts",
+        "default": "./dist/esm/java.js"
+      },
+      "require": {
+        "types": "./dist/cjs/java.d.ts",
+        "default": "./dist/cjs/java.js"
+      }
+    },
+    "./nacos": {
+      "import": {
+        "types": "./dist/types/nacos.d.ts",
+        "default": "./dist/esm/nacos.js"
+      },
+      "require": {
+        "types": "./dist/cjs/nacos.d.ts",
+        "default": "./dist/cjs/nacos.js"
+      }
+    },
+    "./zookeeper": {
+      "import": {
+        "types": "./dist/types/zookeeper.d.ts",
+        "default": "./dist/esm/zookeeper.js"
+      },
+      "require": {
+        "types": "./dist/cjs/zookeeper.d.ts",
+        "default": "./dist/cjs/zookeeper.js"
+      }
     }
   },
   "engines": {
@@ -50,5 +82,18 @@
   "files": [
     "dist/**",
     "!dist/**/*.spec.*"
-  ]
+  ],
+  "typesVersions": {
+    "*": {
+      "java": [
+        "dist/types/java.d.ts"
+      ],
+      "nacos": [
+        "dist/types/nacos.d.ts"
+      ],
+      "zookeeper": [
+        "dist/types/zookeeper.d.ts"
+      ]
+    }
+  }
 }

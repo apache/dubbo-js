@@ -15,7 +15,7 @@
 
 import type { Settings } from 'node:http2'
 import { Code, DubboError } from '@apachedubbo/dubbo'
-import type { ProtocolConfig } from './application.js'
+import type { ProtocolConfig } from './runtime-options.js'
 import type { ApplicationProperties } from './config-center.js'
 
 export interface TripleConfig {

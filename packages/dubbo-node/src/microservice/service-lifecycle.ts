@@ -15,7 +15,7 @@
 
 import { Code, DubboError } from '@apachedubbo/dubbo'
 
-import type { ServiceConfig } from './application.js'
+import type { ServiceConfig } from './runtime-options.js'
 
 const reexportKeys = ['contentTypes', 'group', 'version', 'path', 'javaDiscoveryAlias', 'useJavaPackageAsPath', 'token', 'auth',
   'filters', 'rpcObservers', 'timeoutMs', 'maxTimeoutMs', 'retries', 'weight', 'executes', 'executesScope',

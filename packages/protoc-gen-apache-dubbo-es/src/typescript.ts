@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { methodNames } from "./method-names.js";
 import type { DescService } from "@bufbuild/protobuf";
 import { MethodIdempotency, MethodKind } from "@bufbuild/protobuf";
 import type { GeneratedFile, Schema } from "@bufbuild/protoplugin/ecmascript";
@@ -21,9 +22,10 @@ import {
   localName,
 } from "@bufbuild/protoplugin/ecmascript";
 
-export function generateTs(schema: Schema) {
+export function generateTs(schema: Schema, suffix: string) {
   for (const protoFile of schema.files) {
-    const file = schema.generateFile(protoFile.name + "_dubbo.ts");
+    if (!protoFile.services.length) continue;
+    const file = schema.generateFile(protoFile.name + suffix + ".ts");
     file.preamble(protoFile);
     for (const service of protoFile.services) {
       generateService(schema, file, service);
@@ -43,9 +45,9 @@ function generateService(
   f.print("export const ", localName(service), " = {");
   f.print(`  typeName: `, literalString(service.typeName), `,`);
   f.print("  methods: {");
-  for (const method of service.methods) {
+  for (const { method, key } of methodNames(service)) {
     f.print(makeJsDoc(method, "    "));
-    f.print("    ", localName(method), ": {");
+    f.print("    ", key, ": {");
     f.print(`      name: `, literalString(method.name), `,`);
     f.print("      I: ", method.input, ",");
     f.print("      O: ", method.output, ",");

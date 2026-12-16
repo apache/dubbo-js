@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { defineJavaInterface, java, createJavaTransport } from "@apachedubbo/dubbo-node/java";
+import { createRpcMetrics } from "@apachedubbo/dubbo-observable";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -31,7 +33,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { after, before, test } from "node:test";
 import { promisify } from "node:util";
 import {
-  Code, DubboError, createDubboRouter, createPromiseClient,
+  Code, DubboError, createDubboRouter, createClient,
 } from "@apachedubbo/dubbo";
 import {
   createAsyncIterable, createFetchHandler, encodeEnvelope,
@@ -41,15 +43,12 @@ import {
   compressionBrotli,
   compressionGzip,
   createDubbo,
-  createDubboTransport,
-  createJavaInterfaceClient,
+  createHttpTransport,
   createNodeHttpClient,
   createTripleTransport,
-  defineJavaInterface,
   dubboNodeAdapter,
-  javaUnary,
 } from "@apachedubbo/dubbo-node";
-import { createDubboTransport as createWebTransport } from "@apachedubbo/dubbo-web";
+import { createTripleTransport as createWebTransport } from "@apachedubbo/dubbo-web";
 import grpc from "@grpc/grpc-js";
 import {
   buildJavaFixture, fixtureVersion, runtimeVersion, dubboVersion as version,
@@ -73,52 +72,17 @@ const scopeHeaders = {
 };
 
 const javaMethods = defineJavaInterface(legacyName, {
-  describe: javaUnary({
-    method: "describe",
-    parameterTypes: ["java.lang.String", "int"],
-    returnType: "java.lang.String",
-  }),
-  identifyText: javaUnary({
-    method: "identify",
-    parameterTypes: ["java.lang.String"],
-    returnType: "java.lang.String",
-  }),
-  identifyLong: javaUnary({
-    method: "identify",
-    parameterTypes: ["long"],
-    returnType: "java.lang.String",
-  }),
-  echoLong: javaUnary({
-    method: "echoLong",
-    parameterTypes: ["long"],
-    returnType: "long",
-  }),
-  echoUser: javaUnary({
-    method: "echoUser",
-    parameterTypes: [`${legacyName}$User`],
-    returnType: `${legacyName}$User`,
-  }),
-  echoList: javaUnary({
-    method: "echoList",
-    parameterTypes: ["java.util.List"],
-    returnType: "java.util.List",
-  }),
-  echoMap: javaUnary({
-    method: "echoMap",
-    parameterTypes: ["java.util.Map"],
-    returnType: "java.util.Map",
-  }),
-  echoInts: javaUnary({
-    method: "echoInts",
-    parameterTypes: ["[I"],
-    returnType: "[I",
-  }),
-  echoStrings: javaUnary({
-    method: "echoStrings",
-    parameterTypes: ["[Ljava.lang.String;"],
-    returnType: "[Ljava.lang.String;",
-  }),
-  ping: javaUnary({ method: "ping", parameterTypes: [], returnType: "void" }),
+  describe: java.method({ name:"describe", args:[java.string(), java.int()], returns:java.string() }),
+  identifyText: java.method({ name:"identify", args:[java.string()], returns:java.string() }),
+  identifyLong: java.method({ name:"identify", args:[java.long()], returns:java.string() }),
+  echoLong: java.method({ name:"echoLong", args:[java.long()], returns:java.long() }),
+  echoUser: java.method({args:[java.custom(legacyName+"$User")],returns:java.custom(legacyName+"$User")}),
+  echoList: java.method({ name:"echoList", args:[java.custom("java.util.List")], returns:java.custom("java.util.List") }),
+  stringMap: java.method({name:"echoMap", args:[java.map(java.string(),java.string())],returns:java.map(java.string(),java.string())}),
+  echoMap: java.method({ name:"echoMap", args:[java.custom("java.util.Map")], returns:java.custom("java.util.Map") }),
+  echoInts: java.method({ name:"echoInts", args:[java.array(java.int())], returns:java.array(java.int()) }),
+  echoStrings: java.method({ name:"echoStrings", args:[java.array(java.string())], returns:java.array(java.string()) }),
+  ping: java.method({ name:"ping", args:[], returns:java.void() }),
 });
 
 let Payload;
@@ -173,7 +137,7 @@ before(
     FormatSample = fixture.FormatSample;
 
     javaPort = await freePort();
-    javaProvider = java("provider", javaPort);
+    javaProvider = fixtureProcess("provider", javaPort);
     await javaProvider.waitFor("JAVA_READY");
     assert.equal(javaProvider.line("DUBBO_VERSION"), version);
     hessianVersion = fixture.hessian;
@@ -236,7 +200,7 @@ if (processEnv.DUBBO_TEST_TRIPLE_BROWSER === "1") {
   test("Triple browser CORS with Java and Node providers", { timeout: 120000 }, async () => {
     assert.equal(processEnv.DUBBO_TEST_TRIPLE_CODECS, "1", "Browser interop needs the TripleCodec fixture");
     const { verifyBrowser } = await import("./browser-cors.mjs");
-    await verifyBrowser({ java, listen, close, freePort, TripleInterop, buildDirectory, options });
+    await verifyBrowser({ java:fixtureProcess, listen, close, freePort, TripleInterop, buildDirectory, options });
   });
 }
 
@@ -257,7 +221,7 @@ test(
   { timeout: 35_000 },
   async () => {
     const listenPort = await freePort();
-    const registry = java("registry", listenPort);
+    const registry = fixtureProcess("registry", listenPort);
     try {
       await registry.waitFor("JAVA_REGISTRY_OK");
       assert.equal(await registry.exit, 0, registry.output());
@@ -317,7 +281,7 @@ function javaIdlClient(json, sessionManager = javaSession) {
     baseUrl: `http://${host}:${javaPort}`,
     sessionManager,
   };
-  return createPromiseClient(
+  return createClient(
     TripleInterop,
     createTripleTransport(json ? { ...transport, contentType: "application/grpc+json" } : transport),
     options
@@ -357,15 +321,16 @@ test("Content-Type: managed provider intersects policies, isolates routes and ro
   let calls = 0;
   const impl = { unary(input) { calls++; return input; } };
   const app = createDubbo({
-    application: { name: "format-provider" },
-    protocol: { tri: { host, port: 0, contentTypes: [json, grpc, proto] } },
-  }).publish(unary, impl, { register: false, group: "first", contentTypes: [json, proto],
-      methods: { unary: { contentTypes: [json, grpc] } } })
-    .publish(unary, impl, { register: false, group: "second", contentTypes: [grpc] });
+    name: "format-provider",
+    listeners: { tri: { host, port: 0, accept: [json, grpc, proto] } },
+  });
+  const handle = app.publish(unary, impl, { registration:"private", group: "first", accept: [json, proto],
+      methods: { unary: { accept: [json, grpc] } } })
+  app.publish(unary, impl, { registration:"private", group: "second", accept: [grpc] });
   try {
     await app.start();
     const url = `http://${host}:${app.address().port}`;
-    const client = group => app.reference(unary, { url, group, retries: 0 });
+    const client = group => app.reference(unary, {target:{url},group,cluster:{strategy:"failover",retries:0}});
     const first = client("first"), second = client("second");
     const invoke = (client, contentType) => client.unary({ text: "ok" }, { ...call, contentType });
     assert.equal((await invoke(first, json)).text, "ok");
@@ -374,10 +339,9 @@ test("Content-Type: managed provider intersects policies, isolates routes and ro
     await assert.rejects(invoke(second, json));
     assert.equal((await invoke(second, grpc)).text, "ok");
     assert.equal(calls, 2);
-    const handle = app.service(unary, { group: "first" });
-    await assert.rejects(handle.reexport({ contentTypes: [proto] }), { code: Code.InvalidArgument });
+    await assert.rejects(handle.reexport({ accept: [proto] }), { code: Code.InvalidArgument });
     assert.equal((await invoke(first, json)).text, "ok");
-    await handle.reexport({ contentTypes: [grpc] });
+    await handle.reexport({ accept: [grpc] });
     await assert.rejects(invoke(first, json));
     assert.equal((await invoke(first, grpc)).text, "ok");
     assert.equal(calls, 4);
@@ -389,17 +353,17 @@ test("Content-Type: managed provider intersects policies, isolates routes and ro
 if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
   for (const httpVersion of ["2", "1.1"]) {
     test(`Content-Type HTTP/${httpVersion} managed Node switches formats without leaking call settings`, async () => {
-      const app = createDubbo({ application: { name: "managed-http" },
-        protocol: { tri: { contentType: "application/json" } } });
+      const app = createDubbo({ name: "managed-http",
+        defaults: { client: { contentType: "application/json" } } });
       const policies = [];
-      const client = app.reference(TripleInterop, { url: `http://${host}:${javaPort}`, httpVersion,
-        group: options.serviceGroup, version: options.serviceVersion, onPolicy: p => policies.push(p.contentType) });
+      const client = app.reference({...TripleInterop,methods:{unary:TripleInterop.methods.unary}}, { target:{url:`http://${host}:${javaPort}`}, transport:{httpVersion},
+        group: options.serviceGroup, version: options.serviceVersion, diagnostics:{onPolicy: p => policies.push(p.contentType)} });
       try {
         await app.start();
         for (const contentType of [undefined, "application/proto", undefined]) {
           assertPayload(await client.unary({ text: "混合", count }, { ...call, contentType }), "java:混合", count);
         }
-        assert.deepEqual(policies.map(p => p.source), ["protocol", "call", "protocol"]);
+        assert.deepEqual(policies.map(p => p.source), ["referenceDefault", "call", "referenceDefault"]);
         const binary = client.unary({ text: "grpc", count }, { ...call, contentType: "application/grpc" });
         if (httpVersion === "2") assertPayload(await binary, "java:grpc", count);
         else await assert.rejects(binary, { code: Code.InvalidArgument });
@@ -410,21 +374,21 @@ if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
     for (const type of ["json", "proto"]) {
       const contentType = "application/" + type;
       test(`Content-Type HTTP/${httpVersion} Node calls Java with ${type}`, async () => {
-        const transport = createDubboTransport({
+        const transport = createHttpTransport({
           baseUrl: `http://${host}:${javaPort}`, httpVersion, contentType,
           ...(httpVersion === "2" ? { sessionManager: javaSession } : {}),
         });
-        const client = createPromiseClient(TripleInterop, transport, options);
+        const client = createClient(TripleInterop, transport, options);
         assertPayload(await client.unary({ text: "你好", count }, call), "java:你好", count);
         assertPayload(await client.unary({}, call), "java:", 0n);
         const sample = FormatSample.fromJson({
           data: "AAH/", state: "READY", id: count.toString(), time: "2023-11-14T22:13:20.123456789Z",
         });
-        const echo = createPromiseClient(FormatInterop, transport, options);
+        const echo = createClient(FormatInterop, transport, options);
         assert.ok(FormatSample.equals(await echo.echo(sample, call), sample));
         if (httpVersion === "1.1") {
           const web = createWebTransport({ baseUrl: `http://${host}:${javaPort}` });
-          const browser = createPromiseClient(FormatInterop, web, options);
+          const browser = createClient(FormatInterop, web, options);
           assert.ok(FormatSample.equals(await browser.echo(sample, { ...call, contentType }), sample));
         }
       });
@@ -478,15 +442,15 @@ if (process.env.DUBBO_TEST_GRPC_JSON === "1") {
     }
   });
   test("Content-Type: managed direct IDL calls honor the method and per-call format", async () => {
-    const app = createDubbo({ application: { name: "format-consumer" } });
+    const app = createDubbo({ name: "format-consumer" });
     const policies = [];
     const reference = app.reference(TripleInterop, {
-      url: `http://${host}:${javaPort}`,
+      target:{url:`http://${host}:${javaPort}`},
       group: options.serviceGroup,
       version: options.serviceVersion,
       contentType: "application/grpc+json",
       methods: { unary: { contentType: "application/grpc+proto" } },
-      onPolicy: policy => policies.push(policy.contentType),
+      diagnostics:{ onPolicy: policy => policies.push(policy.contentType) },
     });
     try {
       await app.start();
@@ -522,7 +486,7 @@ if (process.env.DUBBO_TEST_GRPC_JSON === "1") {
       const clients = [javaIdlClient(false, manager), javaIdlClient(true, manager)];
       if (process.env.DUBBO_TEST_TRIPLE_HTTP === "1") {
         for (const contentType of ["application/proto", "application/json"]) {
-          clients.push(createPromiseClient(TripleInterop, createDubboTransport({
+          clients.push(createClient(TripleInterop, createHttpTransport({
             baseUrl: `http://${host}:${javaPort}`, httpVersion: "2", sessionManager: manager, contentType,
           }), options));
         }
@@ -582,8 +546,8 @@ test("Node reads a fragmented Java response and enforces its message limit", asy
   const baseUrl = `http://${host}:${javaPort}`;
   const transport = (readMaxBytes) =>
     createTripleTransport({ baseUrl, sessionManager: javaSession, readMaxBytes });
-  const client = createPromiseClient(TripleInterop, transport(), options);
-  const constrained = createPromiseClient(
+  const client = createClient(TripleInterop, transport(), options);
+  const constrained = createClient(
     TripleInterop,
     transport(64 * 1024),
     options
@@ -612,7 +576,7 @@ test(
       "3.3.0 does not register the fixture's IDL HTTP/1.1 mapping",
   },
   async () => {
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createWebTransport({
         baseUrl: `http://${host}:${javaPort}`,
@@ -662,7 +626,7 @@ test(
       openedStreams++;
       return stream;
     };
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({ baseUrl, sessionManager }),
       options
@@ -713,7 +677,7 @@ for (const [scenario, failOnHeader] of [
         firstSession ??= lastSession;
         return stream;
       };
-      const client = createPromiseClient(
+      const client = createClient(
         TripleInterop,
         createTripleTransport({ baseUrl, sessionManager }),
         options
@@ -796,7 +760,7 @@ for (const completeEarly of [true, false]) {
         firstStream ??= stream;
         return stream;
       };
-      const client = createPromiseClient(
+      const client = createClient(
         TripleInterop,
         createTripleTransport({ baseUrl, sessionManager }),
         options
@@ -905,7 +869,7 @@ test(
       opened(stream);
       return stream;
     };
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({ baseUrl, sessionManager }),
       options
@@ -981,7 +945,7 @@ test("canceled HTTP/2 admission leaves one shared Java handshake and preserves t
   });
   const baseUrl = `http://${host}:${await listen(relay)}`;
   const manager = new Http2SessionManager(baseUrl, { connectTimeoutMs: 5000 });
-  const client = createPromiseClient(TripleInterop, createTripleTransport({
+  const client = createClient(TripleInterop, createTripleTransport({
     baseUrl, sessionManager: manager,
   }), options);
   const controller = new AbortController();
@@ -1024,9 +988,9 @@ test("canceled HTTP/2 admission leaves one shared Java handshake and preserves t
 
 test("Node waits for Java's stream capacity without reading queued RPC input", async () => {
   const port = await freePort();
-  const provider = java("provider-limited", port);
+  const provider = fixtureProcess("provider-limited", port);
   const baseUrl = `http://${host}:${port}`;
-  const client = createPromiseClient(
+  const client = createClient(
     TripleInterop,
     createTripleTransport({ baseUrl, maxPendingRequests: 1 }),
     options
@@ -1077,7 +1041,7 @@ test("Node waits for Java's stream capacity without reading queued RPC input", a
 });
 
 test("a Triple gateway propagates the inbound deadline to Java through the handler signal", async () => {
-  const downstream = createPromiseClient(
+  const downstream = createClient(
     TripleInterop,
     createTripleTransport({
       baseUrl: `http://${host}:${javaPort}`,
@@ -1105,7 +1069,7 @@ test("a Triple gateway propagates the inbound deadline to Java through the handl
   const baseUrl = `http://${host}:${port}`;
   const sessionManager = new Http2SessionManager(baseUrl);
   try {
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({ baseUrl, sessionManager }),
       options
@@ -1157,9 +1121,9 @@ test("HTTP/1.1 advertises the remaining deadline after waiting for an Agent sock
     })
   );
   const port = await listen(peer);
-  const client = createPromiseClient(
+  const client = createClient(
     TripleInterop,
-    createDubboTransport({
+    createHttpTransport({
       baseUrl: `http://${host}:${port}`,
       httpVersion: "1.1",
       nodeOptions: { agent },
@@ -1278,9 +1242,9 @@ for (const [scenario, uploadHeaders, bytes, httpStatus, code, legacyReader] of [
       assert.equal(JSON.parse(decoded.slice(separator + 4)).status, code);
       assert.equal(handled, 0);
 
-      const client = createPromiseClient(
+      const client = createClient(
         TripleInterop,
-        createDubboTransport({
+        createHttpTransport({
           baseUrl: `http://${host}:${port}`,
           httpVersion: "1.1",
           nodeOptions: { agent },
@@ -1409,9 +1373,9 @@ test("HTTP/1.1 handlers remain active after request EOF and cancel on peer disco
     })
   );
   const port = await listen(peer);
-  const client = createPromiseClient(
+  const client = createClient(
     TripleInterop,
-    createDubboTransport({
+    createHttpTransport({
       baseUrl: `http://${host}:${port}`,
       httpVersion: "1.1",
       nodeOptions: { agent: false },
@@ -1929,7 +1893,7 @@ test("Node returns the RPC size limit error and serves a follow-up on the same H
   const port = await listen(peer);
   const baseUrl = `http://${host}:${port}`;
   const sessionManager = new Http2SessionManager(baseUrl);
-  const client = createPromiseClient(
+  const client = createClient(
     TripleInterop,
     createTripleTransport({ baseUrl, sessionManager }),
     options
@@ -1939,7 +1903,7 @@ test("Node returns the RPC size limit error and serves a follow-up on the same H
       code: Code.ResourceExhausted,
     });
     for (const sendCompression of [compressionGzip, compressionBrotli]) {
-      const compressed = createPromiseClient(
+      const compressed = createClient(
         TripleInterop,
         createTripleTransport({
           baseUrl,
@@ -1980,7 +1944,7 @@ test("Java and Node discard reserved gRPC flags on live HTTP/2 requests", async 
       httpVersion: "2",
       sessionProvider: () => sessionManager,
     });
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({ baseUrl: authority, sessionManager }),
       options
@@ -2059,7 +2023,7 @@ test("Node reports a live gRPC response that ends without grpc-status as Unknown
   const baseUrl = `http://${host}:${port}`;
   const sessionManager = new Http2SessionManager(baseUrl);
   try {
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({ baseUrl, sessionManager }),
       options
@@ -2077,6 +2041,11 @@ test("Node reports a live gRPC response that ends without grpc-status as Unknown
 test("Node invokes a Java interface over plain JSON and preserves long precision", async () => {
   const client = legacyClient("http-json");
   assert.equal(await client.describe("alice", 2, call), "alice:2");
+  const entries = new Map([["owner", "Ada"]]);
+  assert.deepEqual(await client.stringMap(entries, call), entries);
+  const cycle = {};
+  cycle.owner = cycle;
+  await assert.rejects(client.echoUser(cycle, call), {code: Code.InvalidArgument});
   assert.equal(await client.echoLong(count, call), count);
   assert.deepEqual(await client.echoUser({ id: count, name: "Ada" }, call), {
     id: count,
@@ -2113,23 +2082,24 @@ test("Java-interface calls share one deadline across request encoding and respon
   };
   let conversions = 0;
   const contract = defineJavaInterface(legacyName, {
-    echoUser: javaMethods.methods.echoUser,
-    convertUser: javaUnary({
-      ...javaMethods.methods.echoUser,
+    echoUser: java.method({args:[java.custom(legacyName+"$User")], returns:java.custom(legacyName+"$User")}),
+    convertUser: java.method({
+      name:"echoUser", args:[java.custom(legacyName+"$User")],
+      returns: java.custom(legacyName+"$User", {
       decode(value) {
         conversions++;
         blockPastDeadline();
         return value;
-      },
+      } }),
     }),
   });
   const dispatches = [];
   const managed = createDubbo({
-    application: { name: "java-codec-deadline" },
-    onEvent(event) {
+    name: "java-codec-deadline",
+    diagnostics: { onEvent(event) {
       if (event.type === "rpc" && event.phase === "complete")
         dispatches.push(event.attempts);
-    },
+    } },
   });
   const baseUrl = `http://${host}:${javaPort}`;
   const scope = { group: options.serviceGroup, version: options.serviceVersion };
@@ -2139,17 +2109,17 @@ test("Java-interface calls share one deadline across request encoding and respon
       for (const mode of ["standalone", "managed"]) {
         await t.test(`${mode} ${encoding}`, async () => {
           const client = mode === "managed"
-            ? managed.referenceJava(contract, { ...scope, url: baseUrl, encoding })
-            : createJavaInterfaceClient(contract, {
+            ? managed.reference(contract, { ...scope, target:{url:baseUrl}, contentType: encoding === "wrapper" ? undefined : "application/json" })
+            : createClient(contract, createJavaTransport({
                 ...scope,
                 baseUrl,
-                encoding,
+                contentType: encoding === "wrapper" ? undefined : "application/json",
                 ...(encoding === "wrapper" ? { sessionManager: javaSession } : {}),
                 dispatch: {
                   beforeDispatch() {},
                   onDispatch() { dispatches.push(1); },
                 },
-              });
+              }));
           const user = { id: count, name: "Ada" };
           assert.deepEqual(await client.echoUser(user, call), user);
           dispatches.length = 0;
@@ -2205,11 +2175,11 @@ test("Hessian2 sends the timeout remaining after synchronous request encoding", 
   const sessionManager = new Http2SessionManager(baseUrl);
   try {
     assert.equal(await sessionManager.connect(), "idle");
-    const client = createJavaInterfaceClient(javaMethods, {
+    const client = createClient(javaMethods, createJavaTransport({
       baseUrl,
-      encoding: "wrapper",
+
       sessionManager,
-    });
+    }));
     const user = {
       id: count,
       get name() {
@@ -2233,6 +2203,8 @@ test("Hessian2 sends the timeout remaining after synchronous request encoding", 
 test("Node invokes a Java interface with Triple Wrapper and Hessian2", async () => {
   const client = legacyClient("wrapper");
   assert.equal(await client.describe("alice", 2, call), "alice:2");
+  const entries = new Map([["owner", "Ada"]]);
+  assert.deepEqual(await client.stringMap(entries, call), entries);
   assert.equal(await client.identifyText("value", call), "string:value");
   assert.equal(await client.identifyLong(count, call), `long:${count}`);
   assert.equal(await client.echoLong(count, call), count);
@@ -2265,7 +2237,7 @@ registerHessianTypeTests(hessianConnection);
 
 if (version !== "3.3.0") {
   registerHessianWireTests(async (fixture) => {
-    const process = java("hessian-wire", 0, fixture);
+    const process = fixtureProcess("hessian-wire", 0, fixture);
     try {
       await process.waitFor("JAVA_HESSIAN_WIRE_OK");
       assert.equal(await process.exit, 0, process.output());
@@ -2335,7 +2307,7 @@ test("an independent grpc-js client calls the same Node IDL endpoint", async () 
 });
 
 test("Node and Java exchange compressed Protobuf and propagate cancel and deadline", async () => {
-  const client = createPromiseClient(
+  const client = createClient(
     TripleInterop,
     createTripleTransport({
       baseUrl: `http://${host}:${javaPort}`,
@@ -2401,8 +2373,8 @@ test(
         readFile(certPath),
       ]);
       app = createDubbo({
-        application: { name: "wire-interop-tls" },
-        protocol: { tri: { host: "::1", port: 0, tls: { key, cert } } },
+        name: "wire-interop-tls",
+        listeners: { tri: { host: "::1", port: 0, tls: { key, cert } } },
       });
       app.publish(TripleInterop, nodeImplementation, {
         group: options.serviceGroup,
@@ -2412,7 +2384,7 @@ test(
       const jsTlsPort = app.address().port;
       assert.equal(app.address().httpJsonPort, jsTlsPort);
       const javaTlsPort = await freePort();
-      provider = java("provider-tls", javaTlsPort, certPath, keyPath);
+      provider = fixtureProcess("provider-tls", javaTlsPort, certPath, keyPath);
 
       await provider.waitFor("JAVA_READY");
       const baseUrl = `https://${host}:${javaTlsPort}`;
@@ -2421,7 +2393,7 @@ test(
         {},
         { ca: cert, servername: "localhost" }
       );
-      const client = createPromiseClient(
+      const client = createClient(
         TripleInterop,
         createTripleTransport({ baseUrl, sessionManager: javaTlsSession }),
         options
@@ -2438,7 +2410,7 @@ test(
         {},
         { ca: cert, servername: "localhost" }
       );
-      const jsClient = createPromiseClient(
+      const jsClient = createClient(
         TripleInterop,
         createTripleTransport({
           baseUrl: jsBaseUrl,
@@ -2498,46 +2470,39 @@ test(
   { timeout: 15_000 },
   async () => {
     const metricReader = createManualMetricReader();
-    const observableOptions = { enable: true, configuration: { metricReader } };
+    const rpcMetrics = createRpcMetrics({metricReader});
     const baseUrl = `http://${host}:${javaPort}`;
-    const client = createPromiseClient(
+    const client = createClient(
       TripleInterop,
       createTripleTransport({
         baseUrl,
         sessionManager: javaSession,
-        observableOptions,
+        metrics:rpcMetrics,
       }),
       options
     );
-    const wrapper = createJavaInterfaceClient(
-      defineJavaInterface(legacyName, {
-        fail: javaUnary({
-          method: "fail",
-          parameterTypes: [],
-          returnType: "java.lang.String",
-        }),
-      }),
-      {
+    const wrapper = createClient(defineJavaInterface(legacyName, {
+        fail: java.method({ name:"fail", args:[], returns:java.string() }),
+      }), createJavaTransport({
         baseUrl,
         group: options.serviceGroup,
         version: options.serviceVersion,
-        encoding: "wrapper",
+
         sessionManager: javaSession,
-        observableOptions,
-      }
-    );
-    const json = createJavaInterfaceClient(javaMethods, {
+        metrics:rpcMetrics,
+      }));
+    const json = createClient(javaMethods, createJavaTransport({
       baseUrl,
       group: options.serviceGroup,
       version: options.serviceVersion,
-      encoding: "http-json",
-      observableOptions,
-    });
-    const web = createPromiseClient(
+      contentType: "application/json",
+      metrics:rpcMetrics,
+    }));
+    const web = createClient(
       TripleInterop,
       createWebTransport({
         baseUrl: `http://${host}:${nodeHttp.address().port}`,
-        observableOptions,
+        metrics:rpcMetrics,
       }),
       options
     );
@@ -2631,17 +2596,14 @@ test(
 test("managed references keep explicit readers isolated and reuse shared readers", async () => {
   const readers = [createManualMetricReader(), createManualMetricReader()];
   const apps = [0, 0, 1].map((index, app) => createDubbo({
-    application: { name: `metric-consumer-${app}` },
-    observableOptions: {
-      enable: true,
-      configuration: {
+    name: `metric-consumer-${app}`,
+    observers:[createRpcMetrics({
         metricReader: readers[index],
         serviceName: `consumer-reader-${index}`,
-      },
-    },
+    })],
   }));
   const references = apps.map((app) => app.reference(TripleInterop, {
-    url: `http://${host}:${javaPort}`,
+    target:{url:`http://${host}:${javaPort}`},
     group: options.serviceGroup,
     version: options.serviceVersion,
   }));
@@ -2676,7 +2638,7 @@ test("managed references keep explicit readers isolated and reuse shared readers
 });
 
 async function assertJavaConsumer(mode, port, ...args) {
-  const consumer = java(mode, port, ...args);
+  const consumer = fixtureProcess(mode, port, ...args);
   try {
     await consumer.waitFor("JAVA_CONSUMER_OK");
     assert.equal(await consumer.exit, 0, consumer.output());
@@ -2686,7 +2648,7 @@ async function assertJavaConsumer(mode, port, ...args) {
   }
 }
 
-function java(mode, port, ...args) {
+function fixtureProcess(mode, port, ...args) {
   return launchJava(classpath, mode, port, ...args);
 }
 
@@ -2775,14 +2737,14 @@ function launchJava(classpath, mode, port, ...args) {
 }
 
 function legacyClient(encoding) {
-  return createJavaInterfaceClient(javaMethods, {
+  return createClient(javaMethods, createJavaTransport({
     baseUrl: `http://${host}:${javaPort}`,
     group: options.serviceGroup,
     version: options.serviceVersion,
     ...(encoding === "wrapper"
-      ? { encoding, sessionManager: javaSession }
-      : { encoding }),
-  });
+      ? { sessionManager: javaSession }
+      : { contentType: "application/json" }),
+  }));
 }
 
 function nodeReply(request) {

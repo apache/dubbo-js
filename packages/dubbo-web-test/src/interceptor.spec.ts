@@ -18,10 +18,10 @@ import type {
   StreamResponse,
 } from "@apachedubbo/dubbo";
 import {
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
   encodeBinaryHeader,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "./gen/grpc/testing/test_dubbo.js";
 import { StreamingOutputCallRequest } from "./gen/grpc/testing/messages_pb.js";
 import { describeTransports } from "./helpers/crosstestserver.js";
@@ -94,7 +94,7 @@ function makeLoggingInterceptor(name: string, log: string[]): Interceptor {
 }
 
 describe("unary interceptors", () => {
-  const options: CallOptions = {
+  const options: Omit<CallOptions, "contentType"> = {
     headers: {
       "x-grpc-test-echo-initial": "test_initial_metadata_value",
       "x-grpc-test-echo-trailing-bin": encodeBinaryHeader(
@@ -114,7 +114,7 @@ describe("unary interceptors", () => {
   describeTransports((transport) => {
     it("with promise client", async () => {
       const log: string[] = [];
-      const client = createPromiseClient(
+      const client = createClient(
         TestService,
         transport({
           interceptors: [
@@ -170,7 +170,7 @@ describe("server stream interceptors", () => {
       intervalUs: index * 10,
     })),
   });
-  const options: CallOptions = {
+  const options: Omit<CallOptions, "contentType"> = {
     headers: {
       "x-grpc-test-echo-initial": "test_initial_metadata_value",
       "x-grpc-test-echo-trailing-bin": encodeBinaryHeader(
@@ -205,7 +205,7 @@ describe("server stream interceptors", () => {
           makeLoggingInterceptor("inner", log),
         ],
       });
-      const client = createPromiseClient(TestService, t);
+      const client = createClient(TestService, t);
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       for await (const _response of client.streamingOutputCall(
         request,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { PayloadType } from "../gen/grpc/testing/messages_pb.js";
 import { createTestServers } from "../helpers/testserver.js";
@@ -53,7 +53,7 @@ describe("ping_pong", () => {
     ],
     (transport) => {
       it("with promise client", async function () {
-        const client = createPromiseClient(TestService, transport());
+        const client = createClient(TestService, transport());
 
         // eslint-disable-next-line @typescript-eslint/require-await
         async function* input() {

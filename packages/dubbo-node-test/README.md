@@ -372,8 +372,8 @@ The `protocol` label names the negotiated protocol, such as `grpc`,
 `grpc-web`, or `connect` for Triple JSON and Connect-style streams.
 
 The Java wire suite also exercises client metrics from the native Triple
-transport, the Java-interface client, and the Web Fetch transport. When
-`observableOptions.enable` is true, `dubbo_consumer_request_duration` and
+transport, the Java-interface client, and the Web Fetch transport. With
+`createRpcMetrics()` attached, `dubbo_consumer_request_duration` and
 the consumer outcome counters use the same status labels as the server.
 The managed reference cases also run three applications in one process to
 verify reader isolation, reuse of a shared reader, and metric collection after
@@ -704,3 +704,27 @@ done
 
 The Java fixture includes a test-only `Authenticator` SPI. It exercises signing in both directions, managed Java Hessian and HTTP JSON, a group merge across JS and Java, deferred Java invocation and rediscovery after changing the JS group. Separate cases check queue capacity, payload snapshots, cancellation, per-selection events, drain timeouts, lost registry acknowledgements and rejected property changes.
 The Nacos cluster command above accepts `--test-name-pattern='Nacos 3.2 provider governance'` to verify a group change across Nacos and ZooKeeper.
+
+
+## SDK contracts and integrations
+
+From the workspace root, build the packages and both code generators. The SDK tests need Node 22, the locked TypeScript compiler and local loopback sockets. No registry is needed for the following commands.
+
+```sh
+npm run build
+npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-es
+npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-web
+npm run test:sdk --workspace=@apachedubbo/dubbo-node-test
+npm run test:frameworks --workspace=@apachedubbo/dubbo-node-test
+npm run test:docs --workspace=@apachedubbo/dubbo-node-test
+```
+
+`test:sdk` runs the public application, service and reference lifecycles, middleware and close semantics. It also checks strict declarations, invalid inputs, JS with `checkJs` and TypeScript editor completions. Node consumer tests omit DOM declarations. Browser tests use bundler resolution. `test:frameworks` starts local Express, Fastify and Next Pages API handlers. `test:docs` type-checks the Node package README. To include both website locales, run `node packages/dubbo-node-test/documentation.mjs ../dubbo-website`.
+
+`test:package` runs against installed tarballs, including framework requests, ESM and CommonJS, generated code, a browser bundle and real JVM calls. It additionally requires the Java interop prerequisites above. `java/runtime-fixture.mjs` is private to tests for fault injection and normalized runtime policies. Public interop scenarios use the package entry points.
+
+To measure natural variation, add `DUBBO_TEST_PROFILE_CONTROL=1` to the existing `DUBBO_TEST_TRIPLE_PROFILE=1` command with an installed baseline. That run compares two clients built from the same baseline. Remove this flag to compare the candidate with the baseline.
+
+For a separate compiler and an installed consumer, set `DUBBO_TEST_TYPESCRIPT` to the absolute path of the TypeScript package and pass the consumer root to `node packages/dubbo-node-test/type-contracts.mjs`. The suite includes a service with 500 methods and a nested DTO. It reports elapsed time and instantiation counts for each program.
+
+Run `npm run test:profile --workspace=@apachedubbo/dubbo-node-test` separately from other tests to measure managed RPCs on loopback. It rotates the order of four clients over four rounds, covering a single endpoint, middleware, metrics and two endpoints with round-robin selection. Separate samples check 256 KiB messages, streams of 256 responses and reconnection after a lost request. Each retry must reach the test peer exactly twice. The output includes both the local server and the client in process CPU and memory figures. Compare matching workloads on the same host.

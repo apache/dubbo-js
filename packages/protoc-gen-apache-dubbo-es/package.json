@@ -16,7 +16,7 @@
   },
   "scripts": {
     "clean": "rm -rf ./dist/cjs/*",
-    "build": "tsc --project tsconfig.json --module commonjs --outDir ./dist/cjs"
+    "build": "tsc --project tsconfig.json --module commonjs --outDir ./dist/cjs --declaration"
   },
   "preferUnplugged": true,
   "dependencies": {
@@ -37,5 +37,6 @@
   },
   "files": [
     "dist/**"
-  ]
+  ],
+  "main": "./dist/cjs/src/protoc-gen-apache-dubbo-es-plugin.js"
 }

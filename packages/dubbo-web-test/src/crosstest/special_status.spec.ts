@@ -14,10 +14,10 @@
 
 import {
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
   Code,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { describeTransports } from "../helpers/crosstestserver.js";
 import { SimpleRequest } from "../gen/grpc/testing/messages_pb.js";
@@ -39,7 +39,7 @@ describe("special_status", function () {
       }
     }
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       try {
         await client.unaryCall(request);
         fail("expected to catch an error");

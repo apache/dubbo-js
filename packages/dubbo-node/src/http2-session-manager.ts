@@ -23,8 +23,6 @@ import {
 } from "./node-error.js";
 import { waitForConnection } from "./wait-for-connection.js";
 
-const deferSingleStreamReuse = process.versions.node.startsWith("26.");
-
 export interface Http2SessionOptions {
   /** Time to establish the connection and receive the peer's first SETTINGS. */
   connectTimeoutMs?: number;
@@ -852,12 +850,15 @@ function ready(
             setImmediate(confirmResetSlots);
           }
         } else {
-          // With a one-stream peer and an early response, Node 26 can emit
-          // close before native stream accounting settles. If another call
-          // immediately needs this slot, confirm peer progress before sending
-          // HEADERS. An idle connection does not need an extra PING.
-          if (deferSingleStreamReuse && maxConcurrentStreams === 1 &&
-              stream.rstCode === http2.constants.NGHTTP2_NO_ERROR && isAccepting()) {
+          // A stream can close locally before the peer has accounted for an
+          // early response. Fence immediate reuse of the only slot, even on
+          // older Node lines with newer HTTP/2 implementations. An idle
+          // connection does not need an extra PING.
+          if (
+            maxConcurrentStreams === 1 &&
+            stream.rstCode === http2.constants.NGHTTP2_NO_ERROR &&
+            isAccepting()
+          ) {
             state.reuseBarrier = new Promise<void>((resolve) => {
               const finish = () => {
                 state.reuseBarrier = undefined;

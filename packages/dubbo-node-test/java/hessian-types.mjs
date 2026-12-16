@@ -13,14 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { defineJavaInterface, java, createJavaTransport } from "@apachedubbo/dubbo-node/java";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Code } from "@apachedubbo/dubbo";
-import {
-  createJavaInterfaceClient,
-  defineJavaInterface,
-  javaUnary,
-} from "@apachedubbo/dubbo-node";
+import { createClient, Code } from "@apachedubbo/dubbo";
 
 const serviceName = "org.apache.dubbo.js.interop.HessianTypesService";
 const statusType = serviceName + "$Status";
@@ -77,30 +73,23 @@ const valuesSchema = {
 const service = defineJavaInterface(serviceName, {
   echoStatus: echo("echoStatus", statusType, statusSchema),
   echoDecimal: echo("echoDecimal", decimalType),
-  echoDecimalLegacy: javaUnary({
-    method: "echoDecimal",
-    parameterTypes: [decimalType],
-    returnType: decimalType,
+  echoDecimalLegacy: java.method({
+    name:"echoDecimal", args:[java.custom(decimalType)], returns:java.custom(decimalType,{schema:"java.lang.Object"})
   }),
   echoInteger: echo("echoInteger", integerType),
   echoInstant: echo("echoInstant", instantType),
   echoInts: echo("echoInts", "[[I"),
   echoValues: echo("echoValues", valuesType, valuesSchema),
-  javaValues: javaUnary({
-    method: "javaValues",
-    parameterTypes: [],
-    returnType: valuesType,
-    returnSchema: valuesSchema,
-  }),
+  javaValues: java.method({ args:[], returns:java.custom(valuesType,{schema:valuesSchema}) }),
 });
 
 export function registerHessianTypeTests(connection) {
   const client = () =>
-    createJavaInterfaceClient(service, {
+    createClient(service, createJavaTransport({
       ...connection(),
-      encoding: "wrapper",
+
       timeoutMs: 5000,
-    });
+    }));
 
   test("Hessian2 Java types round-trip enums by constant name", async () => {
     const sdk = client();
@@ -210,13 +199,8 @@ function values() {
 }
 
 function echo(method, type, schema = type) {
-  return javaUnary({
-    method,
-    parameterTypes: [type],
-    parameterSchemas: [schema],
-    returnType: type,
-    returnSchema: schema,
-  });
+  const value = java.custom(type,{schema});
+  return java.method({name:method,args:[value],returns:value});
 }
 
 function assertGraph(result) {

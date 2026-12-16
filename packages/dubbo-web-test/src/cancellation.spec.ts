@@ -16,21 +16,21 @@ import type { CallOptions } from "@apachedubbo/dubbo";
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { describeTransports } from "./helpers/crosstestserver.js";
 import { TestService } from "./gen/grpc/testing/test_dubbo.js";
 
 describe("explicit cancellation with AbortController", function () {
   const abort = new AbortController();
   abort.abort();
-  const options: Readonly<CallOptions> = {
+  const options: Readonly<Omit<CallOptions, "contentType">> = {
     signal: abort.signal,
   };
   describeTransports((transport) => {
     describe("with promise client", () => {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       it("works for unary method", async () => {
         let caughtError = false;
         try {

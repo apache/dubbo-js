@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { Code, DubboError, type Transport } from "@apachedubbo/dubbo";
+import type { MethodKind } from "@bufbuild/protobuf";
 import type {
+  GrpcWebContentType,
+  IdlContentType,
   CommonTransportOptions,
   UniversalClientFn,
 } from "@apachedubbo/dubbo/protocol";
 import { validateReadWriteMaxBytes } from "@apachedubbo/dubbo/protocol";
 import { compressionBrotli, compressionGzip } from "./compression.js";
 import {
-  createNodeHttpClient,
+  scopedHttpClient,
   type NodeHttp2ClientSessionManager,
 } from "./node-universal-client.js";
 import {
@@ -30,23 +34,18 @@ import * as http2 from "http2";
 import * as http from "http";
 import * as https from "https";
 
-export type DeprecatedNodeTransportOptions = {
-  /**
-   * @deprecated use the Http2SessionManager instead for fine-grained control over sessions and keep-alive
-   *
-   * By default, HTTP/2 sessions are terminated after each request.
-   * Set this option to true to keep sessions alive across multiple
-   * requests.
-   */
-  keepSessionAlive?: boolean;
-};
+export type NodeTransport<
+  Unary extends IdlContentType | GrpcWebContentType = IdlContentType | GrpcWebContentType,
+  Streaming extends IdlContentType | GrpcWebContentType = Unary,
+  Kinds extends MethodKind = MethodKind,
+> = Transport<Unary, Streaming, Kinds> & { close(): Promise<void> };
 
 /**
  * Options specific to Node.js client transports.
  */
 export type NodeTransportOptions = {
   /** Opt in to OpenTelemetry measurements for completed calls. */
-  observableOptions?: CommonTransportOptions["observableOptions"];
+  metrics?: CommonTransportOptions["metrics"];
 } & (
   | {
       httpVersion: "1.1";
@@ -90,31 +89,52 @@ export function validateNodeTransportOptions(
     Partial<Omit<CommonTransportOptions, "baseUrl">> &
     Pick<CommonTransportOptions, "baseUrl">
 ) {
-  let httpClient: UniversalClientFn;
+  let owned: Http2SessionManager | undefined;
+  const active = new Set<(reason: unknown) => void>();
+  let closing: Promise<void> | undefined;
+  let client: UniversalClientFn;
   if (options.httpVersion == "2") {
     let sessionManager: NodeHttp2ClientSessionManager;
     if (options.sessionManager) {
       sessionManager = options.sessionManager;
     } else {
-      sessionManager = new Http2SessionManager(
+      sessionManager = owned = new Http2SessionManager(
         options.baseUrl,
         options,
         options.nodeOptions
       );
     }
-    httpClient = createNodeHttpClient({
+    client = scopedHttpClient({
       httpVersion: "2",
       sessionProvider: () => sessionManager,
-    });
+    }, active);
   } else {
-    httpClient = createNodeHttpClient({
+    client = scopedHttpClient({
       httpVersion: "1.1",
       nodeOptions: options.nodeOptions,
-    });
+    }, active);
   }
   return {
     ...options,
-    httpClient,
+    httpClient(request: Parameters<UniversalClientFn>[0]) {
+      if (closing) return Promise.reject(new DubboError("Transport closed", Code.FailedPrecondition));
+      return client(request);
+    },
+    close() {
+      if (closing) return closing;
+      const reason = new DubboError("Transport closed", Code.Canceled);
+      // Let streams flush RST_STREAM before retiring the owned session.
+      // Never close a session or agent supplied by the caller.
+      closing = owned && active.size > 0
+        ? new Promise<void>((resolve) => setImmediate(() => {
+            owned?.abort(reason);
+            resolve();
+          }))
+        : Promise.resolve();
+      if (active.size === 0) owned?.abort(reason);
+      for (const cancel of active) cancel(reason);
+      return closing;
+    },
     useBinaryFormat: options.useBinaryFormat ?? true,
     interceptors: options.interceptors ?? [],
     sendCompression: options.sendCompression ?? null,
