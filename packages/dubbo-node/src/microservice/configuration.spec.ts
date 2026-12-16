@@ -18,7 +18,7 @@ import {
   callDefaults, interfacePropertyPrefixes, referenceStartup, resolveReferenceConfig, resolveServiceConfig
 } from './configuration.js'
 import { ApplicationProperties } from './config-center.js'
-import type { DubboOptions } from './application.js'
+import type { DubboOptions } from './runtime-options.js'
 
 describe('Dubbo configuration layers', () => {
   const application = { name: 'shop', parameters: { region: 'east', owner: 'app' } }
@@ -63,13 +63,13 @@ describe('Dubbo configuration layers', () => {
         normal: { weight: 10 },
         fast: {
           register: false, weight: 20, parameters: { owner: 'template' },
-          methods: { Say: { timeoutMs: 200 }, say: { timeoutMs: 300, executes: 2 } }
+          methods: { say: { timeoutMs: 300, executes: 2 } }
         }
       }
     }
     const resolved = resolveServiceConfig(options, {
       provider: 'fast', weight: 0, register: undefined,
-      methods: { Say: { timeoutMs: 400 }, say: { executes: 0, parameters: { owner: 'method' } } }
+      methods: { say: { timeoutMs: 400, executes: 0, parameters: { owner: 'method' } } }
     })
     expect(resolved.config.weight).toBe(0)
     expect(resolved.config.register).toBeFalse()
@@ -92,7 +92,7 @@ describe('Dubbo configuration layers', () => {
         reads: {
           application: 'store', headers: { 'X-Mode': 'read' }, excludedEndpoints: ['b'],
           parameters: { owner: 'reader' },
-          methods: { Say: { headers: { 'x-flag': 'on' }, excludedEndpoints: ['c'] } }
+          methods: { say: { headers: { 'x-flag': 'on' }, excludedEndpoints: ['c'] } }
         }
       }
     }

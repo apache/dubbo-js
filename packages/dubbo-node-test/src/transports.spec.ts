@@ -14,20 +14,20 @@
 
 import { createServer } from "node:http2";
 import {
-  createDubboTransport,
+  createHttpTransport,
   Http2SessionManager,
 } from "@apachedubbo/dubbo-node";
 
-describe("createDubboTransport()", function () {
+describe("createHttpTransport()", function () {
   it("should take just httpVersion and baseUrl", function () {
-    const t = createDubboTransport({
+    const t = createHttpTransport({
       httpVersion: "2",
       baseUrl: "https://example.com",
     });
     expect(t).toBeDefined();
   });
   it("should take session options", function () {
-    const t = createDubboTransport({
+    const t = createHttpTransport({
       httpVersion: "2",
       baseUrl: "https://example.com",
       pingIntervalMs: 1000 * 30,
@@ -38,7 +38,7 @@ describe("createDubboTransport()", function () {
     expect(t).toBeDefined();
   });
   it("should take node options", function () {
-    const t = createDubboTransport({
+    const t = createHttpTransport({
       httpVersion: "2",
       baseUrl: "https://example.com",
       nodeOptions: {
@@ -57,7 +57,7 @@ describe("createDubboTransport()", function () {
         maxSessionMemory: 1024 * 1024 * 4,
       }
     );
-    const t = createDubboTransport({
+    const t = createHttpTransport({
       httpVersion: "2",
       baseUrl: "https://example.com",
       sessionManager: sm,
@@ -90,12 +90,12 @@ describe("using a session manager to explicitly close all connections", function
     const sessionManager = new Http2SessionManager(
       "https://demo.connect.build"
     );
-    createDubboTransport({
+    createHttpTransport({
       httpVersion: "2",
       baseUrl: "https://demo.connect.build",
       sessionManager,
     });
-    // const client = createPromiseClient(..., transport);
+    // const client = createClient(..., transport);
 
     // make calls with the client
 

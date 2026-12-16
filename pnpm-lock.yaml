@@ -146,13 +146,13 @@ importers:
 
   packages/dubbo:
     dependencies:
-      '@apachedubbo/dubbo-observable':
-        specifier: 3.0.0-alpha
-        version: link:../dubbo-observable
       '@bufbuild/protobuf':
         specifier: ^1.2.1
         version: 1.8.0
     devDependencies:
+      '@apachedubbo/dubbo-observable':
+        specifier: 3.0.0-alpha
+        version: link:../dubbo-observable
       '@bufbuild/protoc-gen-es':
         specifier: ^1.2.1
         version: 1.8.0(@bufbuild/protobuf@1.8.0)
@@ -189,9 +189,6 @@ importers:
       '@apachedubbo/dubbo-node':
         specifier: 3.0.0-alpha
         version: link:../dubbo-node
-      '@apachedubbo/dubbo-observable':
-        specifier: 3.0.0-alpha
-        version: link:../dubbo-observable
       '@bufbuild/protobuf':
         specifier: ^1.2.1
         version: 1.8.0
@@ -265,6 +262,9 @@ importers:
       '@apachedubbo/dubbo-node':
         specifier: 3.0.0-alpha
         version: link:../dubbo-node
+      '@apachedubbo/dubbo-observable':
+        specifier: 3.0.0-alpha
+        version: link:../dubbo-observable
       '@apachedubbo/dubbo-web':
         specifier: 3.0.0-alpha
         version: link:../dubbo-web
@@ -416,6 +416,9 @@ importers:
       '@apachedubbo/dubbo':
         specifier: 3.0.0-alpha
         version: link:../dubbo
+      '@apachedubbo/protoc-gen-apache-dubbo-es':
+        specifier: 3.0.0-alpha
+        version: link:../protoc-gen-apache-dubbo-es
       '@bufbuild/protobuf':
         specifier: ^1.2.1
         version: 1.8.0

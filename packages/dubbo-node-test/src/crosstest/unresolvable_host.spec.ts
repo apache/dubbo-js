@@ -15,11 +15,11 @@
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import {
-  createDubboTransport,
+  createHttpTransport,
   createGrpcTransport,
   createGrpcWebTransport,
 } from "@apachedubbo/dubbo-node";
@@ -49,11 +49,11 @@ describe("unresolvable_host", function () {
     ],
     [
       "@apachedubbo/dubbo-node (Triple, http2)",
-      createDubboTransport(optionsHttp2),
+      createHttpTransport(optionsHttp2),
     ],
     [
       "@apachedubbo/dubbo-node (Triple, http)",
-      createDubboTransport(optionsHttp1),
+      createHttpTransport(optionsHttp1),
     ],
     ["@apachedubbo/dubbo-node (gRPC, http2)", createGrpcTransport(optionsHttp2)],
     ["@apachedubbo/dubbo-node (gRPC, http)", createGrpcTransport(optionsHttp1)],
@@ -61,7 +61,7 @@ describe("unresolvable_host", function () {
   for (const [name, transport] of transports) {
     describe(`${name} against unresolvable domain`, function () {
       describe("with promise client", function () {
-        const client = createPromiseClient(TestService, transport);
+        const client = createClient(TestService, transport);
         describe("for unary", function () {
           it("should raise code unavailable", async function () {
             try {

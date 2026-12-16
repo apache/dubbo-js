@@ -20,6 +20,9 @@ export interface RpcOperation {
   readonly scope: 'call' | 'attempt' | 'execution'
   readonly service: string
   readonly method: string
+  readonly protocol?: string
+  readonly serviceGroup?: string
+  readonly serviceVersion?: string
   readonly attempt?: number
 }
 

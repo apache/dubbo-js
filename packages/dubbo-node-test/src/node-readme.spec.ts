@@ -15,13 +15,13 @@
 import * as http from "node:http";
 import * as http2 from "node:http2";
 import { Message, MethodKind, proto3 } from "@bufbuild/protobuf";
-import { createPromiseClient, createRouterTransport } from "@apachedubbo/dubbo";
+import { createClient, createRouterTransport } from "@apachedubbo/dubbo";
 import type { DubboRouter } from "@apachedubbo/dubbo";
 import {
   dubboNodeAdapter,
   createGrpcTransport,
   createGrpcWebTransport,
-  createDubboTransport,
+  createHttpTransport,
 } from "@apachedubbo/dubbo-node";
 
 /* eslint-disable @typescript-eslint/require-await */
@@ -96,13 +96,13 @@ describe("node readme", function () {
     return `http://127.0.0.1:${address.port}`;
   }
 
-  it("createDubboTransport()", async function () {
+  it("createHttpTransport()", async function () {
     // A transport for clients using the gRPC protocol with Node.js `http` module
-    const transport = createDubboTransport({
+    const transport = createHttpTransport({
       baseUrl: baseUrl(h1),
       httpVersion: "1.1",
     });
-    const client = createPromiseClient(ElizaService, transport);
+    const client = createClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
     expect(sentence).toBe("you said: I feel happy.");
   });
@@ -113,7 +113,7 @@ describe("node readme", function () {
       baseUrl: baseUrl(h2),
       httpVersion: "2",
     });
-    const client = createPromiseClient(ElizaService, transport);
+    const client = createClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
     expect(sentence).toBe("you said: I feel happy.");
   });
@@ -124,7 +124,7 @@ describe("node readme", function () {
       baseUrl: baseUrl(h1),
       httpVersion: "1.1",
     });
-    const client = createPromiseClient(ElizaService, transport);
+    const client = createClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
     expect(sentence).toBe("you said: I feel happy.");
   });
@@ -143,7 +143,7 @@ describe("node readme", function () {
         transport: { baseUrl: baseUrl(h1) },
       }
     );
-    const client = createPromiseClient(ElizaService, transport);
+    const client = createClient(ElizaService, transport);
     const { sentence } = await client.say({ sentence: "I feel happy." });
     expect(sentence).toBeDefined();
   });
@@ -169,7 +169,7 @@ describe("node readme", function () {
         baseUrl: `http://localhost:${port}`,
         httpVersion: "2",
       });
-      const client = createPromiseClient(ElizaService, transport);
+      const client = createClient(ElizaService, transport);
       const res = await client.say({ sentence: "I feel happy." });
       // console.log(res.sentence) // you said: I feel happy.
       expect(res.sentence).toBe("you said: I feel happy.");

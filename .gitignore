@@ -72,3 +72,7 @@ docs/.vitepress/cache
 
 # example data
 example/dubbo-observable-example/docker/*-data
+
+# Local Web interoperability server
+/packages/dubbo-node-test/.dubbo-node-h1-server.lock
+/packages/dubbo-node-test/.dubbo-node-h1-server.out

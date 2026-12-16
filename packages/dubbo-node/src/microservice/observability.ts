@@ -14,7 +14,7 @@
 // limitations under the License.
 
 import type { Code } from '@apachedubbo/dubbo'
-import type { DubboAddress } from './application.js'
+import type { DubboAddress } from './runtime-options.js'
 import type { ConnectionStatus } from './connections.js'
 import type { MetadataReportStatus } from './metadata-report.js'
 import type { FailbackPhase } from './failback.js'

@@ -34,8 +34,8 @@ export function validateUnary(validate: UnaryValidator | undefined, args: readon
   if (!validate) return
   try {
     const result: unknown = validate(args)
-    if (result instanceof Promise) {
-      void result.catch(() => undefined)
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch(() => undefined)
       throw new TypeError('validate must be synchronous')
     }
   } catch (reason) {

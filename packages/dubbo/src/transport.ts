@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "./call-options.js";
 import type {
   AnyMessage,
   Message,
   MethodInfo,
+  MethodKind,
   PartialMessage,
   ServiceType,
 } from "@bufbuild/protobuf";
 import type { StreamResponse, UnaryResponse } from "./interceptor.js";
+import type { IdlContentType, GrpcWebContentType } from "./protocol/content-type.js";
 import type { CallOptions } from "./call-options.js";
 import type { TripleClientServiceOptions } from './protocol-triple/client-service-options.js';
 
@@ -28,7 +31,14 @@ import type { TripleClientServiceOptions } from './protocol-triple/client-servic
  * A transport implements a protocol, such as Triple or gRPC-web, and allows
  * for the concrete clients to be independent of the protocol.
  */
-export interface Transport {
+export interface Transport<
+  Unary extends IdlContentType | GrpcWebContentType = IdlContentType | GrpcWebContentType,
+  Streaming extends IdlContentType | GrpcWebContentType = IdlContentType | GrpcWebContentType,
+  Kinds extends MethodKind = MethodKind,
+> {
+  /** Type information for createClient. No extra work is needed by custom transports. */
+  readonly capabilities?: { unary: Unary; streaming: Streaming; kinds: Kinds };
+
   /**
    * Call a unary RPC - a method that takes a single input message, and
    * responds with a single output message.

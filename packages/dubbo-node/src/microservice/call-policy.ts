@@ -15,7 +15,7 @@
 
 import type { IdlContentType, WrapperContentType } from '@apachedubbo/dubbo/protocol'
 import type { PropertySource } from './config-center.js'
-import type { ReferenceConfig } from './application.js'
+import type { ReferenceConfig } from './runtime-options.js'
 import type { ClusterStrategy } from './cluster.js'
 
 export type PolicySource = PropertySource['source'] | 'call' | 'reference' | 'consumer' | 'protocol' |

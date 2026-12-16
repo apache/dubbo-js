@@ -115,6 +115,7 @@ class Registration {
   private timer?: NodeJS.Timeout
   private renewal?: AbortController
   private previous?: RegistryInstance
+  private remainingChecks = 0
   private verification?: AbortController
 
   constructor(client: RegistrationClient, private readonly forget: () => void) {
@@ -232,6 +233,7 @@ class Registration {
       try {
         await write
         this.previous = ordered && client.stillPublished ? previous : undefined
+        this.remainingChecks = this.previous ? 3 : 0
         this.current = payload(client)
         this.confirmed = true
         owner.client = client
@@ -245,7 +247,7 @@ class Registration {
     } finally {
       this.updating = undefined
       // Give Nacos Distro a replication window before reading back this change.
-      this.schedule(this.previous ? 2500 : 5000)
+      this.schedule(this.previous ? 1500 : 5000)
     }
   }
 
@@ -307,7 +309,6 @@ class Registration {
       const next = await client.renew(this.renewal?.signal, this.current.instance)
       this.renewal = undefined
       const previous = this.previous
-      this.previous = undefined
       let repair = false
       if (next && previous && client.stillPublished && !this.updating && this.owners.has(client.owner)) {
         // An acknowledged v3 update can leave the old revision on every member.
@@ -315,14 +316,19 @@ class Registration {
         this.verification = new AbortController()
         try {
           repair = await client.stillPublished(previous, this.verification.signal)
+          if (!repair) this.previous = undefined
         } finally {
           this.verification = undefined
+          if (--this.remainingChecks <= 0) this.previous = undefined
         }
-      }
+      } else if (!next) this.previous = undefined
       if (next && (!repair || this.updating)) interval = next
       else if (this.owners.has(client.owner)) {
         await this.publish(client, 'reregister')
         this.confirmed = true
+        // Distro can also acknowledge a repair before it is visible. Verify
+        // again only after a positive stale read and only for this generation.
+        if (this.previous) interval = 1500
       } else interval = 0
     } catch {
       const owner = this.owners.get(client.owner)

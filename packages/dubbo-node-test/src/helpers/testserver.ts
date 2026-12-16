@@ -24,7 +24,7 @@ import { cors, createRouterTransport, type Transport } from "@apachedubbo/dubbo"
 import {
   compressionGzip,
   dubboNodeAdapter,
-  createDubboTransport,
+  createHttpTransport,
   createGrpcTransport,
   createGrpcWebTransport,
 } from "@apachedubbo/dubbo-node";
@@ -591,7 +591,7 @@ export function createTestServers() {
     // Triple
     "@apachedubbo/dubbo-node (Triple, binary, http2, gzip) against @apachedubbo/dubbo-node (h2c)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h2c)"].getUrl(),
           httpVersion: "2",
@@ -601,7 +601,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http2, gzip) against @apachedubbo/dubbo-node (h2c)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h2c)"].getUrl(),
           httpVersion: "2",
@@ -611,7 +611,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http) against @apachedubbo/dubbo-node (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -619,7 +619,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, binary, http) against @apachedubbo/dubbo-node (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -627,7 +627,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, binary, https) against @apachedubbo/dubbo-node (h1 + tls)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1 + tls)"].getUrl(),
           httpVersion: "1.1",
@@ -638,7 +638,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, https) against @apachedubbo/dubbo-node (h1 + tls)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1 + tls)"].getUrl(),
           httpVersion: "1.1",
@@ -649,7 +649,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http, gzip) against @apachedubbo/dubbo-node (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -661,7 +661,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, binary, http, gzip) against @apachedubbo/dubbo-node (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -673,7 +673,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http, gzip) against @apachedubbo/dubbo-fastify (h2c)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-fastify (h2c)"].getUrl(),
           httpVersion: "2",
@@ -683,7 +683,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, binary, http, gzip) against @apachedubbo/dubbo-fastify (h2c)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-fastify (h2c)"].getUrl(),
           httpVersion: "2",
@@ -694,7 +694,7 @@ export function createTestServers() {
 
     "@apachedubbo/dubbo-node (Triple, JSON, http, gzip) against @apachedubbo/dubbo-express (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-express (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -703,7 +703,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, binary, http, gzip) against @apachedubbo/dubbo-express (h1)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-express (h1)"].getUrl(),
           httpVersion: "1.1",
@@ -879,7 +879,7 @@ export function createTestServers() {
   const transportsWithIsolation = {
     "@apachedubbo/dubbo-node (Triple, JSON, http) against @apachedubbo/dubbo-node (h1 + Service Isolation)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-node (h1 + Service Isolation)"].getUrl(),
           httpVersion: "1.1",
@@ -887,7 +887,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http) against @apachedubbo/dubbo-express (h1 + Service Isolation)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-express (h1 + Service Isolation)"].getUrl(),
           httpVersion: "1.1",
@@ -895,7 +895,7 @@ export function createTestServers() {
         }),
     "@apachedubbo/dubbo-node (Triple, JSON, http) against @apachedubbo/dubbo-fastify (h1 + Service Isolation)":
       (options?: Record<string, unknown>) =>
-        createDubboTransport({
+        createHttpTransport({
           ...options,
           baseUrl: servers["@apachedubbo/dubbo-fastify (h1 + Service Isolation)"].getUrl(),
           httpVersion: "1.1",

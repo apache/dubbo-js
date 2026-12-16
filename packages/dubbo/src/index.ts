@@ -18,18 +18,17 @@ export {
   dubboErrorFromReason,
 } from "./dubbo-error.js";
 export type { TripleCodec } from "./protocol/triple-codec.js";
-export type { CustomContentType } from "./protocol/content-type.js";
+export type { CustomContentType, IdlContentType, GrpcContentType, GrpcWebContentType, UnaryContentType, WrapperContentType } from "./protocol/content-type.js";
 export { Code } from "./code.js";
 export {
   encodeBinaryHeader,
   decodeBinaryHeader,
   appendHeaders,
 } from "./http-headers.js";
-export { createCallbackClient } from "./callback-client.js";
-export type { CallbackClient } from "./callback-client.js";
-export { createPromiseClient } from "./promise-client.js";
-export type { PromiseClient } from "./promise-client.js";
-export type { CallOptions } from "./call-options.js";
+export { createClient } from "./promise-client.js";
+export type { Client, ClientMethod } from "./promise-client.js";
+export type { CallOptions, HeadersInit } from "./call-options.js";
+export type { RpcMetrics } from "./protocol/rpc-metrics.js";
 export type { Transport } from "./transport.js";
 export type {
   Interceptor,
@@ -49,17 +48,4 @@ export type { DubboRouter, DubboRouterOptions } from "./router.js";
 export { createHandlerContext } from "./implementation.js";
 export { cors } from "./cors.js";
 
-// TODO(TCN-1261)
-
-// Symbols above should be relevant to end users.
-// Symbols below should only be relevant for other libraries.
-export { runUnary, runStreaming } from "./legacy-interceptor.js";
-export { makeAnyClient } from "./any-client.js";
-export type { AnyClient } from "./any-client.js";
-
-export {
-  createServiceImplSpec,
-  createMethodImplSpec,
-} from "./implementation.js";
-export type { ServiceImplSpec, MethodImplSpec } from "./implementation.js";
 export { createRouterTransport } from "./router-transport.js";

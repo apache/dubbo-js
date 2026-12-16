@@ -69,6 +69,16 @@
         "types": "./dist/cjs/protocol-grpc-web/index.d.ts",
         "default": "./dist/cjs/protocol-grpc-web/index.js"
       }
+    },
+    "./callback": {
+      "import": {
+        "types": "./dist/types/callback-client.d.ts",
+        "default": "./dist/esm/callback-client.js"
+      },
+      "require": {
+        "types": "./dist/cjs/callback-client.d.ts",
+        "default": "./dist/cjs/callback-client.js"
+      }
     }
   },
   "typesVersions": {
@@ -84,18 +94,21 @@
       ],
       "protocol-grpc-web": [
         "./dist/types/protocol-grpc-web/index.d.ts"
+      ],
+      "callback": [
+        "./dist/types/callback-client.d.ts"
       ]
     }
   },
   "peerDependencies": {
-    "@apachedubbo/dubbo-observable": "3.0.0-alpha",
     "@bufbuild/protobuf": "^1.2.1"
   },
   "devDependencies": {
     "@bufbuild/protoc-gen-es": "^1.2.1",
     "@types/jasmine": "^4.3.0",
     "jasmine": "^5.0.0",
-    "undici": "^5.22.0"
+    "undici": "^5.22.0",
+    "@apachedubbo/dubbo-observable": "3.0.0-alpha"
   },
   "files": [
     "dist/**",

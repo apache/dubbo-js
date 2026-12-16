@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { methodNames } from "./method-names.js";
 import type { DescService } from "@bufbuild/protobuf";
 import { MethodIdempotency, MethodKind } from "@bufbuild/protobuf";
 import type { GeneratedFile, Schema } from "@bufbuild/protoplugin/ecmascript";
@@ -21,9 +22,10 @@ import {
   localName,
 } from "@bufbuild/protoplugin/ecmascript";
 
-export function generateDts(schema: Schema) {
+export function generateDts(schema: Schema, suffix: string) {
   for (const protoFile of schema.files) {
-    const file = schema.generateFile(protoFile.name + "_dubbo.d.ts");
+    if (!protoFile.services.length) continue;
+    const file = schema.generateFile(protoFile.name + suffix + ".d.ts");
     file.preamble(protoFile);
     for (const service of protoFile.services) {
       generateService(schema, file, service);
@@ -38,9 +40,9 @@ function generateService(schema: Schema, f: GeneratedFile, service: DescService)
   f.print("export declare const ", localName(service), ": {");
   f.print(`  readonly typeName: `, literalString(service.typeName), `,`);
   f.print("  readonly methods: {");
-  for (const method of service.methods) {
+  for (const { method, key } of methodNames(service)) {
     f.print(makeJsDoc(method, "    "));
-    f.print("    readonly ", localName(method), ": {");
+    f.print("    readonly ", key, ": {");
     f.print(`      readonly name: `, literalString(method.name), `,`);
     f.print("      readonly I: typeof ", method.input, ",");
     f.print("      readonly O: typeof ", method.output, ",");

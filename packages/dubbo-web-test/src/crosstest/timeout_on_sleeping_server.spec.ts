@@ -16,9 +16,9 @@ import type { CallOptions } from "@apachedubbo/dubbo";
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { describeTransports } from "../helpers/crosstestserver.js";
 import { StreamingOutputCallRequest } from "../gen/grpc/testing/messages_pb.js";
@@ -35,12 +35,12 @@ describe("timeout_on_sleeping_server", function () {
       },
     ],
   });
-  const options: CallOptions = {
+  const options: Omit<CallOptions, "contentType"> = {
     timeoutMs: 5,
   };
   describeTransports((transport) => {
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       try {
         for await (const response of client.streamingOutputCall(
           request,

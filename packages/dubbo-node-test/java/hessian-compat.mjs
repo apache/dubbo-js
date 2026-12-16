@@ -13,13 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { defineJavaInterface, java, createJavaTransport } from "@apachedubbo/dubbo-node/java";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Code, DubboError } from "@apachedubbo/dubbo";
+import { createClient, Code, DubboError } from "@apachedubbo/dubbo";
 import {
   createDubbo,
-  createJavaInterfaceClient,
-  defineJavaInterface,
 } from "@apachedubbo/dubbo-node";
 
 const serviceName = "org.apache.dubbo.js.interop.LegacyService";
@@ -107,20 +106,20 @@ const service = defineJavaInterface(serviceName, {
 
 export function registerHessianCompatibilityTests(getConnection) {
   const client = (hessian) =>
-    createJavaInterfaceClient(service, {
+    createClient(service, createJavaTransport({
       ...getConnection(),
-      encoding: "wrapper",
+
       hessian,
       timeoutMs,
-    });
+    }));
 
   if (process.env.DUBBO_TEST_TRIPLE_MEDIA === "1") {
     test("Content-Type: explicit Wrapper preserves aliases, cyclic graphs, exceptions and limits", async () => {
       const options = { ...getConnection(), contentType: "application/triple+wrapper", timeoutMs };
-      const sdk = createJavaInterfaceClient(service, options);
-      const strict = createJavaInterfaceClient(service, {
+      const sdk = createClient(service, createJavaTransport(options));
+      const strict = createClient(service, createJavaTransport({
         ...options, hessian: { allowedTypes: [userType] },
-      });
+      }));
       assertProfile(await sdk.javaProfile());
       const graph = new Map();
       graph.set("self", graph);
@@ -158,14 +157,55 @@ export function registerHessianCompatibilityTests(getConnection) {
     assertProfile(await client().javaProfile());
   });
 
+  test("Java overloads keep distinct JS policies and recursive schema identities", async () => {
+    const { baseUrl, group, version } = getConnection()
+    const app = createDubbo({name:"java-schema"})
+    const policies = []
+    const node = java.object(linkType, {
+      name:java.string(), next:java.lazy(() => java.nullable(node)), alias:java.lazy(() => java.nullable(node))
+    })
+    const dto = java.object(userType, {id:java.long(),name:java.string()})
+    const contract = defineJavaInterface(serviceName, {
+      byId: java.method({name:"identify",args:[java.long()],returns:java.string()}),
+      byName: java.method({name:"identify",args:[java.string()],returns:java.string()}),
+      javaLink: java.method({args:[],returns:node}),
+      linkShape: java.method({args:[node],returns:java.string()}),
+      echoUsers: java.method({args:[java.list(dto)],returns:java.list(dto)}),
+      echoSet: java.method({args:[java.set(dto)],returns:java.set(dto)}),
+      echoAnyMap: java.method({args:[java.map(java.string(),java.string())],returns:java.map(java.string(),java.string())})
+    })
+    try {
+      const ref = app.createReference(contract, {
+        target:{url:baseUrl},group,version,timeoutMs:1700,
+        diagnostics:{onPolicy: policy => policies.push(policy.timeoutMs)},
+        methods:{byId:{timeoutMs:350}, byName:{timeoutMs:490}}
+      })
+      await app.start()
+      await ref.ready({timeoutMs})
+      const sdk = ref.client
+      assert.equal(await sdk.byId(user.id), "long:"+user.id)
+      assert.equal(await sdk.byName(user.name),"string:"+user.name)
+      assert.deepEqual(policies.map(p=>[p.value,p.source]),[[350,"method"],[490,"method"]])
+      await assert.rejects(sdk.byId(),{code:Code.InvalidArgument})
+      const graph = await sdk.javaLink()
+      assert.equal(graph.next,graph)
+      assert.equal(graph.alias,graph)
+      assert.equal(typeof await sdk.linkShape(graph),"string")
+      assert.deepEqual(await sdk.echoUsers([user]),[user])
+      assert.deepEqual(await sdk.echoSet(new Set([user])),new Set([user]))
+      const map = new Map([["one","1"]])
+      assert.deepEqual(await sdk.echoAnyMap(map),map)
+    } finally { await app.close() }
+  })
+
   test("Hessian2 managed references enforce independent decode budgets on one connection", async () => {
-    const app = createDubbo({ application: { name: "hessian-budget-consumer" } });
+    const app = createDubbo({ name: "hessian-budget-consumer" });
     const { baseUrl: url, group, version } = getConnection();
-    const params = { url, group, version, encoding: "wrapper" };
+    const params = { target:{url}, group, version };
     try {
       await app.start();
-      const strict = app.referenceJava(service, { ...params, hessian: { allowedTypes: [] } });
-      const normal = app.referenceJava(service, params);
+      const strict = app.reference(service, { ...params, transport: { hessian: { allowedTypes: [] } } });
+      const normal = app.reference(service, params);
       await assert.rejects(strict.echoUser(user), { code: Code.PermissionDenied });
       assert.deepEqual(await normal.echoUser(user), user);
       assert.equal(await strict.identifyString("plain"), "string:plain");
@@ -374,5 +414,9 @@ function unary(
   parameterSchemas,
   returnSchema
 ) {
-  return { method, parameterTypes, returnType, parameterSchemas, returnSchema };
+  return java.method({
+    name: method,
+    args: parameterTypes.map((type,i) => java.custom(type,{schema:parameterSchemas?.[i]})),
+    returns: java.custom(returnType,{schema:returnSchema})
+  });
 }

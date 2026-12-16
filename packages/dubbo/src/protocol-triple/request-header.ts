@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "../call-options.js";
 import { MethodKind } from "@bufbuild/protobuf";
 import {
   headerContentType,

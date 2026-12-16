@@ -18,8 +18,9 @@ import {
   SimpleResponse,
   StreamingOutputCallResponse,
 } from "./gen/grpc/testing/messages_pb.js";
-import { createDubboTransport, createGrpcWebTransport } from "@apachedubbo/dubbo-web";
-import { Code, createCallbackClient, createPromiseClient } from "@apachedubbo/dubbo";
+import { createTripleTransport, createGrpcWebTransport } from "@apachedubbo/dubbo-web";
+import { Code, createClient } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { encodeEnvelope, encodeEnvelopes } from "@apachedubbo/dubbo/protocol";
 import { trailerFlag, trailerSerialize } from "@apachedubbo/dubbo/protocol-grpc-web";
 import { endStreamFlag } from "@apachedubbo/dubbo/protocol-triple";
@@ -61,8 +62,8 @@ describe("custom fetch", function () {
       } satisfies Parameters<typeof createGrpcWebTransport>[0];
       const transport = web
         ? createGrpcWebTransport(options)
-        : createDubboTransport(options);
-      const client = createPromiseClient(TestService, transport);
+        : createTripleTransport(options);
+      const client = createClient(TestService, transport);
       expect((await client.unaryCall({}, { timeoutMs: 1000 })).username).toBe(
         "deadline"
       );
@@ -75,7 +76,7 @@ describe("custom fetch", function () {
   it("keeps custom codecs on POST even for cacheable methods and limits the encoded bytes", async () => {
     const contentType = "application/vnd.triple.reverse";
     let requests = 0;
-    const client = createPromiseClient(TestService, createDubboTransport({
+    const client = createClient(TestService, createTripleTransport({
       baseUrl: "https://example.com",
       contentType,
       codecs: [{
@@ -102,7 +103,7 @@ describe("custom fetch", function () {
 
   it("selects gRPC-Web JSON and validates the actual framed reply", async () => {
     const contentType = "application/grpc-web+json";
-    const client = createPromiseClient(TestService, createGrpcWebTransport({
+    const client = createClient(TestService, createGrpcWebTransport({
       baseUrl: "https://example.com",
       contentType,
       fetch: async (_url, init) => {
@@ -135,7 +136,7 @@ describe("custom fetch", function () {
       ["reserved flags", [{ flags: 0x02, data: payload }, trailer], Code.InvalidArgument],
     ] as const) {
       it(`should reject gRPC-Web ${name}`, async function () {
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createGrpcWebTransport({
             baseUrl: "https://example.com",
@@ -151,9 +152,9 @@ describe("custom fetch", function () {
     }
 
     it("should reject Connect data after EndStreamResponse", async function () {
-      const client = createPromiseClient(
+      const client = createClient(
         TestService,
-        createDubboTransport({
+        createTripleTransport({
           baseUrl: "https://example.com",
           useBinaryFormat: true,
           fetch: async () => new Response(
@@ -198,7 +199,7 @@ describe("custom fetch", function () {
           if (!cancel.calls.any()) source.close();
         }, 500);
         try {
-          const transport = createDubboTransport({
+          const transport = createTripleTransport({
             baseUrl,
             readMaxBytes,
             useBinaryFormat: contentType === "application/proto",
@@ -209,7 +210,7 @@ describe("custom fetch", function () {
               }),
           });
           await expectAsync(
-            createPromiseClient(TestService, transport).unaryCall({})
+            createClient(TestService, transport).unaryCall({})
           ).toBeRejectedWith(resourceExhausted);
           expect(cancel).toHaveBeenCalledTimes(1);
           expect(body.locked).toBeFalse();
@@ -227,7 +228,7 @@ describe("custom fetch", function () {
         const bytes = useBinaryFormat
           ? message.toBinary()
           : new TextEncoder().encode(message.toJsonString());
-        const transport = createDubboTransport({
+        const transport = createTripleTransport({
           baseUrl,
           useBinaryFormat,
           readMaxBytes: bytes.byteLength,
@@ -242,7 +243,7 @@ describe("custom fetch", function () {
               },
             }),
         });
-        const client = createPromiseClient(TestService, transport);
+        const client = createClient(TestService, transport);
         expect((await client.unaryCall({})).username).toBe(message.username);
       });
     }
@@ -251,7 +252,7 @@ describe("custom fetch", function () {
       const web = protocol === "grpc-web";
       const createTransport = web
         ? createGrpcWebTransport
-        : createDubboTransport;
+        : createTripleTransport;
       const responseHeaders = {
         "content-type": web
           ? "application/grpc-web+proto"
@@ -287,7 +288,7 @@ describe("custom fetch", function () {
               fetch: async () =>
                 new Response(body, { headers: responseHeaders }),
             });
-            const client = createPromiseClient(TestService, transport);
+            const client = createClient(TestService, transport);
             const call: Promise<unknown> = unary
               ? client.unaryCall({})
               : client.streamingOutputCall({})[Symbol.asyncIterator]().next();
@@ -312,7 +313,7 @@ describe("custom fetch", function () {
           },
           cancel,
         });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -353,7 +354,7 @@ describe("custom fetch", function () {
           },
           cancel,
         });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -374,7 +375,7 @@ describe("custom fetch", function () {
       it(`cancels the ${protocol} response when HTTP headers carry an error`, async function () {
         const cancel = jasmine.createSpy("cancel invalid response");
         const body = new ReadableStream<Uint8Array>({ cancel });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -396,7 +397,7 @@ describe("custom fetch", function () {
 
       it(`rejects oversized ${protocol} requests before calling Fetch`, async function () {
         const fetch = jasmine.createSpy<typeof globalThis.fetch>("fetch");
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -418,9 +419,9 @@ describe("custom fetch", function () {
 
     it("applies the Triple write limit before encoding a GET request", async function () {
       const fetch = jasmine.createSpy<typeof globalThis.fetch>("fetch");
-      const client = createPromiseClient(
+      const client = createClient(
         TestService,
-        createDubboTransport({
+        createTripleTransport({
           baseUrl,
           writeMaxBytes: 8,
           useHttpGet: true,
@@ -439,7 +440,7 @@ describe("custom fetch", function () {
       const web = protocol === "grpc-web";
       const createTransport = web
         ? createGrpcWebTransport
-        : createDubboTransport;
+        : createTripleTransport;
       const headers = {
         "content-type": web
           ? "application/grpc-web+proto"
@@ -450,7 +451,7 @@ describe("custom fetch", function () {
       it(`cancels the ${protocol} body when onHeader throws before reading it`, async () => {
         const cancel = jasmine.createSpy("cancel unread response");
         const body = new ReadableStream<Uint8Array>({ cancel });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -513,7 +514,7 @@ describe("custom fetch", function () {
       it(`cancels the ${protocol} body when an interceptor throws after Fetch`, async () => {
         const cancel = jasmine.createSpy("cancel intercepted response");
         const body = new ReadableStream<Uint8Array>({ cancel });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -552,7 +553,7 @@ describe("custom fetch", function () {
           },
           { highWaterMark: 0 }
         );
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -597,7 +598,7 @@ describe("custom fetch", function () {
         const response = new Promise<Response>((resolve) => {
           deliver = resolve;
         });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -641,7 +642,7 @@ describe("custom fetch", function () {
       ["gRPC-Web", "application/grpc-web+proto", true, undefined],
     ] as const) {
       const createTransport =
-        format === "gRPC-Web" ? createGrpcWebTransport : createDubboTransport;
+        format === "gRPC-Web" ? createGrpcWebTransport : createTripleTransport;
 
       it(`cancels a pending ${format} unary body with the caller's reason`, async () => {
         const controller = new AbortController();
@@ -661,7 +662,7 @@ describe("custom fetch", function () {
           },
           { highWaterMark: 0 }
         );
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -702,7 +703,7 @@ describe("custom fetch", function () {
     }
 
     for (const [format, createTransport, contentType] of [
-      ["Triple", createDubboTransport, "application/json"],
+      ["Triple", createTripleTransport, "application/json"],
       ["gRPC-Web", createGrpcWebTransport, "application/grpc-web+proto"],
     ] as const) {
       it(`finishes a canceled ${format} unary before Fetch returns and discards a late body`, async () => {
@@ -726,7 +727,7 @@ describe("custom fetch", function () {
         const startedFetch = new Promise<void>((resolve) => {
           started = resolve;
         });
-        const client = createPromiseClient(
+        const client = createClient(
           TestService,
           createTransport({
             baseUrl,
@@ -775,7 +776,7 @@ describe("custom fetch", function () {
       );
       spyOn(response, "arrayBuffer").and.callThrough();
       spyOn(response, "json").and.callThrough();
-      const transport = createDubboTransport({
+      const transport = createTripleTransport({
         baseUrl: "https://example.com",
         fetch: () => Promise.resolve(response),
       });
@@ -801,7 +802,7 @@ describe("custom fetch", function () {
       );
       spyOn(response, "arrayBuffer").and.callThrough();
       spyOn(response, "json").and.callThrough();
-      const transport = createDubboTransport({
+      const transport = createTripleTransport({
         fetch: () => Promise.resolve(response),
         baseUrl: "https://example.com",
         useBinaryFormat: true,
@@ -832,7 +833,7 @@ describe("custom fetch", function () {
       );
       spyOn(response, "arrayBuffer").and.callThrough();
       spyOn(response, "json").and.callThrough();
-      const transport = createDubboTransport({
+      const transport = createTripleTransport({
         fetch: () => Promise.resolve(response),
         baseUrl: "https://example.com",
         useBinaryFormat: true,

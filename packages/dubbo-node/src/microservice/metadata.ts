@@ -15,13 +15,8 @@
 
 import { MethodKind, ScalarType, proto3 } from '@bufbuild/protobuf'
 import type { Message } from '@bufbuild/protobuf'
-import { createPromiseClient } from '@apachedubbo/dubbo'
+import { createClient } from '@apachedubbo/dubbo'
 import type { RegistryInstance } from './registry.js'
-import {
-  createJavaInterfaceClient,
-  defineJavaInterface,
-  javaUnary
-} from '../java-interface-client.js'
 import { Connection } from './connections.js'
 import type { ConnectionOptions } from './connections.js'
 import { compareJavaStrings, javaInteropDigest } from './java-interop.js'
@@ -110,17 +105,6 @@ export const metadataService = {
     }
   }
 } as const
-
-const legacyMetadataService = defineJavaInterface(
-  'org.apache.dubbo.metadata.MetadataService',
-  {
-    getMetadataInfo: javaUnary<[string], unknown>({
-      method: 'getMetadataInfo',
-      parameterTypes: ['java.lang.String'],
-      returnType: 'org.apache.dubbo.metadata.MetadataInfo'
-    })
-  }
-)
 
 export function serviceKey(service: ServiceIdentity): string {
   return `${service.group ? `${service.group}/` : ''}${service.name}${
@@ -323,26 +307,31 @@ export async function fetchLocalMetadata(
 ): Promise<ApplicationMetadata> {
   const { baseUrl, version } = getLocalMetadataEndpoint(instance, requireTls)
   if (version === '1.0.0') {
-    const client = createJavaInterfaceClient(legacyMetadataService, {
+    const { defineJavaInterface, java, createJavaTransport } = await import('../java.js')
+    const service = defineJavaInterface('org.apache.dubbo.metadata.MetadataService', {
+      getMetadataInfo: java.method({
+        args: [java.string()], returns: java.custom('org.apache.dubbo.metadata.MetadataInfo')
+      })
+    })
+    const transport = createJavaTransport({
       baseUrl,
       group: instance.application,
       version,
-      encoding: 'http-json',
+      contentType: 'application/json',
       nodeOptions: { ...options?.tls, agent: false },
       timeoutMs
     })
-    return parseMetadata(
-      await client.getMetadataInfo(revision, { signal }),
-      instance.application,
-      revision
-    )
+    try {
+      const client = createClient(service, transport)
+      return parseMetadata(await client.getMetadataInfo(revision, { signal }), instance.application, revision)
+    } finally { await transport.close() }
   }
   const connection = new Connection(baseUrl, {
     ...options,
     connectTimeoutMs: Math.min(options?.connectTimeoutMs ?? 3000, timeoutMs)
   })
   try {
-    const client = createPromiseClient(metadataService, connection.transport, {
+    const client = createClient(metadataService, connection.transport, {
       serviceGroup: instance.application,
       serviceVersion: version
     })

@@ -14,7 +14,7 @@
 
 import * as http from "http";
 import { Message, MethodKind, proto3 } from "@bufbuild/protobuf";
-import { createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
 import type { DubboRouter } from "@apachedubbo/dubbo";
 import { expressDubboMiddleware } from "@apachedubbo/dubbo-express";
 import { createGrpcWebTransport } from "@apachedubbo/dubbo-node";
@@ -85,7 +85,7 @@ describe("express readme", function () {
         baseUrl: `http://localhost:${port}`,
         httpVersion: "1.1",
       });
-      const client = createPromiseClient(ElizaService, transport);
+      const client = createClient(ElizaService, transport);
       const res = await client.say({ sentence: "I feel happy." });
       // console.log(res.sentence) // you said: I feel happy.
       expect(res.sentence).toBe("you said: I feel happy.");

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { Int32Value, MethodKind, StringValue } from "@bufbuild/protobuf";
-import { createPromiseClient } from "./promise-client.js";
+import { createClient } from "./promise-client.js";
 import { createAsyncIterable } from "./protocol/async-iterable.js";
 import { createRouterTransport } from "./router-transport.js";
 import { DubboError } from "./dubbo-error.js";
@@ -73,7 +73,7 @@ describe("createRoutesTransport", function () {
       },
     });
   });
-  const client = createPromiseClient(testService, transport);
+  const client = createClient(testService, transport);
   it("should work for unary", async function () {
     const res = await client.unary({ value: 13 });
     expect(res.value).toBe("13");
@@ -107,7 +107,7 @@ describe("createRoutesTransport", function () {
     const transport = createRouterTransport(() => {
       // intentionally not registering any transports
     });
-    const client = createPromiseClient(testService, transport);
+    const client = createClient(testService, transport);
     try {
       await client.unary({});
       fail("expected error");

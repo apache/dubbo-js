@@ -13,43 +13,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createDubbo } from "@apachedubbo/dubbo-node";
-import { createObservable } from "@apachedubbo/dubbo-observable";
-import { PrometheusExporter } from "@opentelemetry/exporter-prometheus";
-import { implementation, scope } from "./dubbo.js";
-import { ExampleService } from "./gen/example_dubbo.js";
+import { createDubbo } from '@apachedubbo/dubbo-node'
+import { createObservable, createRpcMetrics } from '@apachedubbo/dubbo-observable'
+import { PrometheusExporter } from '@opentelemetry/exporter-prometheus'
+import { implementation, scope } from './dubbo.js'
+import { ExampleService } from './gen/example_dubbo.js'
 
-const metricReader = new PrometheusExporter({ port: 9464 });
+const metricReader = new PrometheusExporter({ port: 9464 })
 const telemetry = createObservable({
   enable: true,
-  configuration: { serviceName: "example-observable-provider", metricReader },
-});
+  configuration: { serviceName: 'example-observable-provider', metricReader }
+})
 const provider = createDubbo({
-  application: { name: "example-observable-provider" },
-  protocol: {
+  name: 'example-observable-provider',
+  observers: [createRpcMetrics({ metricReader })],
+  listeners: {
     tri: {
-      host: "127.0.0.1",
+      host: '127.0.0.1',
       port: 50051,
-      httpJson: { port: 8080 },
-    },
-  },
-});
-provider.publish(ExampleService, implementation, scope);
+      http1: { port: 8080 }
+    }
+  }
+})
+provider.publish(ExampleService, implementation, scope)
 
 try {
-  telemetry.start();
-  await provider.start();
-  console.log("Dubbo provider is listening", provider.address());
+  telemetry.start()
+  await provider.start()
+  console.log('Dubbo provider is listening', provider.address())
 } catch (error) {
-  await telemetry.shutdown();
-  throw error;
+  await telemetry.shutdown()
+  throw error
 }
 
 function stop() {
-  void provider.close().finally(() => telemetry.shutdown()).catch((error: unknown) => {
-    console.error(error);
-    process.exitCode = 1;
-  });
+  void provider
+    .close()
+    .finally(() => telemetry.shutdown())
+    .catch((error: unknown) => {
+      console.error(error)
+      process.exitCode = 1
+    })
 }
-process.once("SIGINT", stop);
-process.once("SIGTERM", stop);
+process.once('SIGINT', stop)
+process.once('SIGTERM', stop)

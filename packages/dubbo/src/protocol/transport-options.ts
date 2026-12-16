@@ -23,7 +23,7 @@ import type { CustomContentType } from "./content-type.js";
 import type { UniversalClientFn } from "./universal.js";
 import type { Interceptor } from "../interceptor.js";
 import type { Compression } from "./compression.js";
-import type { ObservableOptions } from '@apachedubbo/dubbo-observable';
+import type { RpcMetrics } from './rpc-metrics.js';
 
 /**
  * @private Internal code, does not follow semantic versioning.
@@ -128,11 +128,6 @@ export interface CommonTransportOptions {
    */
   useHttpGet?: boolean;
 
-  /**
-   * Configurations for the observable.
-   * @default {
-   *   enable: false
-   * }
-   */
-  observableOptions?: ObservableOptions;
+  /** Optional metrics sink supplied by the application. */
+  metrics?: RpcMetrics;
 }

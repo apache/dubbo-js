@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type { Interceptor, Transport } from "@apachedubbo/dubbo";
+import type { Interceptor } from "@apachedubbo/dubbo";
 import {
   type Compression,
   type GrpcWebContentType,
@@ -26,7 +26,7 @@ import type {
   JsonWriteOptions,
 } from "@bufbuild/protobuf";
 import {
-  type DeprecatedNodeTransportOptions,
+  type NodeTransport,
   type NodeTransportOptions,
   validateNodeTransportOptions,
 } from "./node-transport-options.js";
@@ -36,8 +36,7 @@ import {
  *
  * See createGrpcWebTransport().
  */
-type GrpcWebTransportOptions = NodeTransportOptions &
-  DeprecatedNodeTransportOptions & {
+export type GrpcWebTransportOptions = NodeTransportOptions & {
     /**
      * Base URI for all HTTP requests.
      *
@@ -132,7 +131,9 @@ type GrpcWebTransportOptions = NodeTransportOptions &
  */
 export function createGrpcWebTransport(
   options: GrpcWebTransportOptions
-): Transport {
+): NodeTransport<GrpcWebContentType> {
   const format = resolveTransportFormat("grpc-web", options, true);
-  return createTransport({ ...validateNodeTransportOptions(options), ...format });
+  const settings = validateNodeTransportOptions(options);
+  const { unary, stream } = createTransport({ ...settings, ...format });
+  return { unary, stream, close: settings.close };
 }

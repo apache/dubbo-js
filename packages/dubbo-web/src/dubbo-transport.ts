@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { MethodKind } from "@bufbuild/protobuf";
 import type {
   AnyMessage,
   BinaryReadOptions,
@@ -74,11 +75,11 @@ import type { TripleClientServiceOptions } from '@apachedubbo/dubbo/protocol-tri
 /**
  * Options used to configure the Dubbo transport.
  *
- * See createDubboTransport().
+ * See createTripleTransport().
  */
-export interface DubboTransportOptions {
+export interface TripleTransportOptions {
   /** Opt in to OpenTelemetry measurements for completed calls. */
-  observableOptions?: CommonTransportOptions["observableOptions"];
+  metrics?: CommonTransportOptions["metrics"];
 
   /**
    * Base URI for all HTTP requests.
@@ -158,11 +159,17 @@ export interface DubboTransportOptions {
  * server-streaming methods available to web browsers. It uses the fetch
  * API to make HTTP requests.
  */
-export function createDubboTransport(
-  options: DubboTransportOptions
-): Transport {
+export function createTripleTransport(
+  options: TripleTransportOptions & { contentType: UnaryContentType }
+): Transport<UnaryContentType, never, MethodKind.Unary>;
+export function createTripleTransport(
+  options: TripleTransportOptions
+): Transport<UnaryContentType, never, MethodKind.Unary | MethodKind.ServerStreaming>;
+export function createTripleTransport(
+  options: TripleTransportOptions
+): Transport<UnaryContentType, never, MethodKind.Unary | MethodKind.ServerStreaming> {
   assertFetchApi();
-  const metrics = createConsumerCallMetrics(options.observableOptions, "connect");
+  const metrics = createConsumerCallMetrics(options.metrics, "connect");
   const defaults = resolveTransportFormat(
     "http", options, false
   );
@@ -179,7 +186,7 @@ export function createDubboTransport(
   function readBody(response: Response, signal: AbortSignal): Promise<Uint8Array> {
     // Fetch exposes decoded bytes, so the wire Content-Length is not a hint.
     return readAllBytes(
-      iterateFetchBody(response.body, signal),
+      iterateFetchBody<Uint8Array>(response.body, signal),
       limits.readMaxBytes
     );
   }

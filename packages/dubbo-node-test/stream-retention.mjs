@@ -95,7 +95,7 @@ test('a stalled managed HTTP/2 handshake releases the signals of canceled calls'
     socket.resume()
   })
   const app = createDubbo({
-    application: { name: 'handshake-retention' },
+    name: 'handshake-retention',
     connection: { connectTimeoutMs: 30_000 }
   })
   const holding = new AbortController()
@@ -107,7 +107,7 @@ test('a stalled managed HTTP/2 handshake releases the signals of canceled calls'
     const probe = app.reference({
       typeName: 'retention.Probe',
       methods: { ping: { name: 'Ping', I: Empty, O: Empty, kind: MethodKind.Unary } }
-    }, { url: `http://127.0.0.1:${peer.address().port}` })
+    }, { target: { url: `http://127.0.0.1:${peer.address().port}` } })
     const accepted = once(peer, 'connection', { signal: t.signal })
     pending = probe.ping({}, { signal: holding.signal, timeoutMs: 18_000 })
       .catch((error) => error)

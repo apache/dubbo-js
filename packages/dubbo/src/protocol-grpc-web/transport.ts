@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "../call-options.js";
 import type {
   AnyMessage,
   Message,
@@ -59,7 +60,7 @@ import type { Transport } from "../transport.js";
  */
 export function createTransport(defaults: CommonTransportOptions): Transport {
   const serializers = createClientSerializationCache(defaults);
-  const metrics = createConsumerCallMetrics(defaults.observableOptions, "grpc-web");
+  const metrics = createConsumerCallMetrics(defaults.metrics, "grpc-web");
   return {
     async unary<
       I extends Message<I> = AnyMessage,

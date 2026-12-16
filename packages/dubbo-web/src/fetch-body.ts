@@ -19,6 +19,7 @@ import { Code, DubboError } from "@apachedubbo/dubbo";
 import {
   type CommonTransportOptions,
   createClientMethodSerializers,
+  type ReadableBody,
   createEnvelopeReadableStream,
   encodeEnvelope,
   getAbortSignalReason,
@@ -56,7 +57,7 @@ export function createServerStreamingCodec<I extends Message<I>, O extends Messa
 }
 
 export async function* iterateFetchBody<T>(
-  body: ReadableStream<T> | null,
+  body: ReadableBody<T> | null,
   signal: AbortSignal
 ): AsyncGenerator<T, void, undefined> {
   if (!body) return;
@@ -87,7 +88,7 @@ export function openFetchEnvelopeReader(
   );
 }
 
-function openFetchReader<T>(body: ReadableStream<T>, signal: AbortSignal) {
+function openFetchReader<T>(body: ReadableBody<T>, signal: AbortSignal) {
   const reader = body.getReader();
   let closed = false;
   function close() {

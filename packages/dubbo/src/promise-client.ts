@@ -34,30 +34,47 @@ import {
 import { notifyStreamHeader } from "./protocol/run-call.js";
 import type { TripleClientServiceOptions } from './protocol-triple/client-service-options.js';
 
-// prettier-ignore
-/**
- * PromiseClient is a simple client that supports unary and server-streaming
- * methods. Methods will produce a promise for the response message,
- * or an asynchronous iterable of response messages.
- */
-export type PromiseClient<T extends ServiceType, Options extends CallOptions = CallOptions> = {
-  [P in keyof T["methods"]]:
-    T["methods"][P] extends MethodInfoUnary<infer I, infer O>           ? (request: PartialMessage<I>, options?: Options) => Promise<O>
-  : T["methods"][P] extends MethodInfoServerStreaming<infer I, infer O> ? (request: PartialMessage<I>, options?: Options) => AsyncIterable<O>
-  : T["methods"][P] extends MethodInfoClientStreaming<infer I, infer O> ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => Promise<O>
-  : T["methods"][P] extends MethodInfoBiDiStreaming<infer I, infer O>   ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => AsyncIterable<O>
+/** A generated method, with its input, output and per-call policy. */
+export type ClientMethod<M, Options extends CallOptions> =
+  M extends MethodInfoUnary<infer I, infer O> ? (request: PartialMessage<I>, options?: Options) => Promise<O>
+  : M extends MethodInfoServerStreaming<infer I, infer O> ? (request: PartialMessage<I>, options?: Options) => AsyncIterable<O>
+  : M extends MethodInfoClientStreaming<infer I, infer O> ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => Promise<O>
+  : M extends MethodInfoBiDiStreaming<infer I, infer O> ? (request: AsyncIterable<PartialMessage<I>>, options?: Options) => AsyncIterable<O>
   : never;
+
+type Capabilities<T extends Transport> = "capabilities" extends keyof T
+  ? NonNullable<T["capabilities"]>
+  : NonNullable<Transport["capabilities"]>;
+
+/** Only expose methods and media supported by the selected transport. */
+export type Client<S extends ServiceType, T extends Transport = Transport> = {
+  [P in keyof S["methods"] as S["methods"][P]["kind"] extends Capabilities<T>["kinds"] ? P : never]:
+    ClientMethod<S["methods"][P], Omit<CallOptions, "contentType"> & {
+      contentType?: S["methods"][P]["kind"] extends MethodKind.Unary
+        ? Capabilities<T>["unary"] : Capabilities<T>["streaming"]
+    }>;
 };
 
-/**
- * Create a PromiseClient for the given service, invoking RPCs through the
- * given transport.
- */
-export function createPromiseClient<T extends ServiceType, Options extends CallOptions = CallOptions>(
-  service: T,
-  transport: Transport,
+/** Create a typed client. Multiple clients can share the same transport. */
+export function createClient<S extends ServiceType, T extends Transport>(
+  service: S,
+  transport: T,
   serviceOptions?: TripleClientServiceOptions
-) {
+): Client<S, T>;
+/** Non-IDL contracts supply their own binding without importing Node codecs into core. */
+export function createClient<T extends { protocol: string }, C>(
+  service: { bind(transport: T): C },
+  transport: T
+): C;
+export function createClient(
+  service: ServiceType | { bind(transport: { protocol: string }): unknown },
+  transport: Transport | { protocol: string },
+  serviceOptions?: TripleClientServiceOptions
+): unknown {
+  if ("bind" in service && "protocol" in transport) return service.bind(transport);
+  if (!("typeName" in service) || !("unary" in transport)) {
+    throw new DubboError("incompatible service and transport", Code.InvalidArgument);
+  }
   return makeAnyClient(service, (method) => {
     switch (method.kind) {
       case MethodKind.Unary:
@@ -71,11 +88,11 @@ export function createPromiseClient<T extends ServiceType, Options extends CallO
       default:
         return null;
     }
-  }) as PromiseClient<T, Options>;
+  });
 }
 
 /**
- * UnaryFn is the method signature for a unary method of a PromiseClient.
+ * UnaryFn is the method signature for a unary method of a Client.
  */
 type UnaryFn<I extends Message<I>, O extends Message<O>> = (
   request: PartialMessage<I>,
@@ -107,7 +124,7 @@ function createUnaryFn<I extends Message<I>, O extends Message<O>>(
 
 /**
  * ServerStreamingFn is the method signature for a server-streaming method of
- * a PromiseClient.
+ * a Client.
  */
 type ServerStreamingFn<I extends Message<I>, O extends Message<O>> = (
   request: PartialMessage<I>,
@@ -144,7 +161,7 @@ export function createServerStreamingFn<
 
 /**
  * ClientStreamFn is the method signature for a client streaming method of a
- * PromiseClient.
+ * Client.
  */
 type ClientStreamingFn<I extends Message<I>, O extends Message<O>> = (
   request: AsyncIterable<PartialMessage<I>>,
@@ -192,7 +209,7 @@ export function createClientStreamingFn<
 
 /**
  * BiDiStreamFn is the method signature for a bi-directional streaming method
- * of a PromiseClient.
+ * of a Client.
  */
 type BiDiStreamingFn<I extends Message<I>, O extends Message<O>> = (
   request: AsyncIterable<PartialMessage<I>>,

@@ -15,10 +15,10 @@
 
 import { MethodKind, proto3, ScalarType, StringValue } from "@bufbuild/protobuf";
 import { appendHeaders, Code, DubboError } from "@apachedubbo/dubbo";
+import { javaEncoding } from "./java-encoding.js";
 import type { CallOptions } from "@apachedubbo/dubbo";
 import {
   checkCallSignal,
-  isWrapperType,
   wrapperMedia,
   type WrapperContentType,
   createAsyncIterable,
@@ -46,22 +46,21 @@ import type { JavaTypeSchema } from "./java-hessian.js";
 import { hessianLimits } from "./hessian-limits.js";
 import type { HessianDecodeLimits } from "./hessian-options.js";
 import type { NodeTransportOptions } from "./node-transport-options.js";
-import { createNodeHttpClient } from "./node-universal-client.js";
+import { validateNodeTransportOptions } from "./node-transport-options.js";
 
 declare const javaSignature: unique symbol;
 
 export type JavaUnaryMethod<Args extends readonly unknown[], Result> = {
   readonly method: string;
   /** Java parameter names from Class.getName(), including array descriptors. */
-  readonly parameterTypes: { readonly [Index in keyof Args]: string };
+  readonly parameterTypes: readonly string[];
   /** Optional Hessian2 value schemas, in the same order as parameterTypes. */
-  readonly parameterSchemas?: {
-    readonly [Index in keyof Args]?: JavaTypeSchema;
-  };
+  readonly parameterSchemas?: readonly (JavaTypeSchema | undefined)[];
   readonly returnType: string;
   /** Optional Hessian2 reply schema. Use map and set schemas for native collections. */
   readonly returnSchema?: JavaTypeSchema;
   /** Convert the decoded reply to a domain type if additional mapping is needed. */
+  readonly encode?: (values: unknown[]) => unknown[];
   readonly decode?: (value: unknown) => Result;
   readonly [javaSignature]?: { args: Args; result: Result };
 };
@@ -71,6 +70,7 @@ type JavaMethods = Record<string, JavaUnaryMethod<readonly unknown[], unknown>>;
 export interface JavaInterface<Methods extends JavaMethods> {
   readonly name: string;
   readonly methods: Methods;
+  readonly open: typeof bindJavaClient;
 }
 
 export type JavaInterfaceClient<Methods extends JavaMethods, Options extends CallOptions = CallOptions> = {
@@ -89,7 +89,7 @@ export type JavaInterfaceClientOptions = {
   timeoutMs?: number;
   readMaxBytes?: number;
   writeMaxBytes?: number;
-  observableOptions?: CommonTransportOptions["observableOptions"];
+  metrics?: CommonTransportOptions["metrics"];
   /** @private Observe native transport dispatch for a managed reference. */
   dispatch?: ClientRequestDispatch;
 } & (
@@ -111,24 +111,6 @@ export type JavaInterfaceClientOptions = {
       hessian?: HessianDecodeLimits;
     })
 );
-
-/** Describe a unary Java method and its typed JS call signature. */
-export function javaUnary<Args extends readonly unknown[], Result>(
-  method: JavaUnaryMethod<Args, Result>
-): JavaUnaryMethod<Args, Result> {
-  return method;
-}
-
-/** Define a Java interface client contract without a Protobuf IDL. */
-export function defineJavaInterface<Methods extends JavaMethods>(
-  name: string,
-  methods: Methods
-): JavaInterface<Methods> {
-  if (!name || /[/?#\s]/.test(name)) {
-    throw new DubboError("invalid Java interface name", Code.InvalidArgument);
-  }
-  return { name, methods };
-}
 
 const RequestWrapper = proto3.makeMessageType(
   "org.apache.dubbo.triple.TripleRequestWrapper",
@@ -170,31 +152,36 @@ class JavaJson extends StringValue {
 }
 
 function javaJson(values: unknown[]) {
-  return JSON.stringify(values.length === 1 ? values[0] : values,
-    (_key: string, value: unknown) => typeof value === "bigint" ? toLong(value).toString() : value);
-}
-
-export function javaEncoding(options: { encoding?: string; contentType?: string }) {
-  const type = options.contentType;
-  const inferred = type === "application/json" ? "http-json"
-    : type === "application/grpc+json" ? "grpc-json"
-    : isWrapperType(type ?? null) || type === "application/grpc" || type === "application/grpc+proto"
-      ? "wrapper" : undefined;
-  if (type !== undefined && (!inferred || (options.encoding && options.encoding !== inferred)))
-    throw new DubboError("Java encoding conflicts with contentType", Code.InvalidArgument);
-  if (inferred) return inferred;
-  if (options.encoding === "wrapper" || options.encoding === "http-json") return options.encoding;
-  throw new DubboError("unsupported Java interface encoding", Code.InvalidArgument);
+  try {
+    const result = JSON.stringify(values.length === 1 ? values[0] : values,
+      (_key: string, value: unknown) => {
+        if (typeof value === "bigint") return String(toLong(value));
+        if (value instanceof Set) return Array.from(value);
+        if (value instanceof Map) {
+          for (const key of value.keys()) {
+            if (typeof key !== "string") throw new TypeError("JSON needs string map keys");
+          }
+          return Object.fromEntries(value);
+        }
+        if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("invalid JSON number");
+        return value;
+      });
+    if (result === undefined) throw new TypeError("missing JSON value");
+    return result;
+  } catch (cause) {
+    throw new DubboError("cannot represent Java arguments as JSON", Code.InvalidArgument, undefined, undefined, cause);
+  }
 }
 
 /** Create a direct Node.js client for a Dubbo Java interface. */
-export function createJavaInterfaceClient<Methods extends JavaMethods>(
+export function bindJavaClient<Methods extends JavaMethods>(
   service: JavaInterface<Methods>,
-  options: JavaInterfaceClientOptions
+  options: JavaInterfaceClientOptions,
+  own?: (close: () => Promise<void>) => void
 ): JavaInterfaceClient<Methods> {
   javaEncoding(options);
   if (options.encoding === undefined && options.contentType === "application/json")
-    return createJavaInterfaceClient(service, { ...options, encoding: "http-json" });
+    return bindJavaClient(service, { ...options, encoding: "http-json" });
   if (
     options.encoding !== "http-json" &&
     options.serialization !== undefined &&
@@ -208,7 +195,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
   if (options.encoding !== "http-json" && options.hessian) hessianLimits(options.hessian);
   const serviceType = { typeName: service.name, methods: {} };
   const metrics = createConsumerCallMetrics(
-    options.observableOptions,
+    options.metrics,
     options.encoding === "http-json" ? "connect" : "grpc"
   );
   const serviceOptions = {
@@ -226,18 +213,21 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
       ? createTripleTransport({
           ...options,
           contentType: undefined,
-          observableOptions: undefined,
+          metrics: undefined,
           readMaxBytes: limits.readMaxBytes,
           writeMaxBytes: limits.writeMaxBytes,
         })
       : undefined;
-  const http =
+  const settings =
     options.encoding === "http-json"
-      ? createNodeHttpClient({
+      ? validateNodeTransportOptions({
+          baseUrl: options.baseUrl,
           httpVersion: "1.1",
           nodeOptions: options.nodeOptions,
         })
       : undefined;
+  const http = settings?.httpClient;
+  if (own) own((transport ?? settings)!.close);
   const client = Object.create(null) as Record<
     string,
     (...args: unknown[]) => Promise<unknown>
@@ -270,7 +260,8 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
           Code.InvalidArgument
         );
       }
-      const values = args.slice(0, argumentCount);
+      const raw = args.slice(0, argumentCount);
+      const values = descriptor.encode ? descriptor.encode(raw) : raw;
       const call = args[argumentCount] as CallOptions | undefined;
       const timeoutMs = call?.timeoutMs ?? options.timeoutMs;
       const deadline = createCallDeadlineSignal(timeoutMs, call?.signal);
@@ -296,7 +287,7 @@ export function createJavaInterfaceClient<Methods extends JavaMethods>(
       if ((mode === "http-json") !== !!http)
         throw new DubboError("call contentType conflicts with Java HTTP version", Code.InvalidArgument);
       if (transport && mode === "grpc-json") {
-        if (Object.values(service.methods).filter(m => m.method === descriptor.method).length > 1)
+        if (Object.values(service.methods).some(m => m.method === descriptor.method && m.parameterTypes.join() !== descriptor.parameterTypes.join()))
           throw new DubboError("Java JSON requires a unique method", Code.InvalidArgument);
         const response = await transport.unary(
           serviceType, { ...method, I: JavaJson, O: JavaJson }, signal, timeoutMs, call?.headers,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { PayloadType } from "../gen/grpc/testing/messages_pb.js";
 import { createTestServers } from "../helpers/testserver.js";
@@ -36,7 +36,7 @@ describe("client_streaming", () => {
         }
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       const { aggregatedPayloadSize } = await client.streamingInputCall(
         input()
       );

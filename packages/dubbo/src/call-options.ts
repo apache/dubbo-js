@@ -14,6 +14,9 @@
 
 import type { IdlContentType, WrapperContentType, GrpcWebContentType } from "./protocol/content-type.js";
 
+/** Use the host's Fetch types without requiring the DOM library in Node. */
+export type HeadersInit = NonNullable<ConstructorParameters<typeof Headers>[0]>;
+
 /**
  * Options for a call. Every client should accept CallOptions as optional
  * argument in its RPC methods.
