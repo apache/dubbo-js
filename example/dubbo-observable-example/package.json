@@ -14,7 +14,7 @@
     "@apachedubbo/dubbo-node": "workspace:*",
     "@apachedubbo/dubbo-observable": "workspace:*",
     "@bufbuild/protobuf": "^1.2.1",
-    "@opentelemetry/exporter-prometheus": "^0.50.0"
+    "@opentelemetry/exporter-prometheus": "^0.217.0"
   },
   "devDependencies": {
     "@apachedubbo/protoc-gen-apache-dubbo-es": "workspace:*",
