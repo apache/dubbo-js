@@ -27,6 +27,7 @@ import {
   readdirSync,
   writeFileSync
 } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)))
@@ -88,6 +89,13 @@ if (command === 'set-version') {
 }
 
 const run = (bin, args) => execFileSync(bin, args, { stdio: 'inherit' })
+// Use the npm CLI shipped with the running Node installation for every step.
+const npmCli = join(
+  dirname(process.execPath),
+  process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : 'npm'
+)
+const runNpm = (args, options = { stdio: 'inherit' }) =>
+  execFileSync(process.execPath, [npmCli, ...args], options)
 const filename = (name) =>
   name.slice(1).replace('/', '-') + '-' + version + '.tgz'
 const hash = (file, format) =>
@@ -108,17 +116,16 @@ function build() {
     'HEAD'
   ])
   const selectors = packages.map((name) => '--workspace=' + name)
-  run('npm', ['run', 'clean', ...selectors])
+  runNpm(['run', 'clean', ...selectors])
   for (const name of packages) {
-    run('npm', ['run', 'build', '--workspace=' + name])
+    runNpm(['run', 'build', '--workspace=' + name])
     const { dir } = manifests.get(name)
     for (const file of ['LICENSE', 'NOTICE']) {
       copyFileSync(file, dir + '/dist/' + file)
     }
   }
   const packs = JSON.parse(
-    execFileSync(
-      'npm',
+    runNpm(
       [
         'pack',
         '--ignore-scripts',
@@ -189,7 +196,7 @@ async function publish() {
   assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch')
   assert.equal(process.env.GITHUB_ACTIONS, 'true')
   for (const file of pending) {
-    run('npm', [
+    runNpm([
       'publish',
       out + '/' + file,
       '--ignore-scripts',
