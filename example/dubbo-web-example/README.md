@@ -31,7 +31,7 @@ pnpm --filter dubbo-web-example dev --host 127.0.0.1
 
 浏览器访问同源 `/rpc`，Vite 去掉该前缀后转发到提供者的 HTTP 端口（默认 `http://127.0.0.1:8080`）。启动 Vite 时通过 `DUBBO_HTTP_ORIGIN` 覆盖上游地址。生产部署时为静态站点配置同源反向代理，并让上游接收原始的 Dubbo 请求头。
 
-两种传输都使用 `createPromiseClient()` 的 `serviceGroup` 和 `serviceVersion` 配置，生成 `tri-service-group` 和 `tri-service-version` 请求头。对应代码见 [App.tsx](src/App.tsx)。
+两种传输都使用 `createClient()` 的 `serviceGroup` 和 `serviceVersion` 配置，生成 `tri-service-group` 和 `tri-service-version` 请求头。对应代码见 [App.tsx](src/App.tsx)。
 
 ## 重新生成类型
 

@@ -15,9 +15,9 @@
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { createTestServers } from "../helpers/testserver.js";
 
@@ -27,7 +27,7 @@ describe("unimplemented_method", function () {
 
   servers.describeTransports((transport) => {
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       try {
         await client.unimplementedCall({});
         fail("expected to catch an error");

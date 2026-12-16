@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "../call-options.js";
 import type {
   AnyMessage,
   Message,
@@ -71,7 +72,7 @@ export function createTransport(defaults: CommonTransportOptions): Transport {
   const serializers = createClientSerializationCache(defaults);
   const codecs = registerTripleCodecs(defaults.codecs);
   if (defaults.customContentType) requireTripleCodec(codecs, defaults.customContentType);
-  const metrics = createConsumerCallMetrics(defaults.observableOptions, "connect");
+  const metrics = createConsumerCallMetrics(defaults.metrics, "connect");
   return {
     async unary<
       I extends Message<I> = AnyMessage,

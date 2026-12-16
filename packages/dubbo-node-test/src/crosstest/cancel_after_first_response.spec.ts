@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Code, DubboError, createPromiseClient } from "@apachedubbo/dubbo";
+import { Code, DubboError, createClient } from "@apachedubbo/dubbo";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import {
   PayloadType,
@@ -65,7 +65,7 @@ describe("cancel_after_first_response", function () {
       const servers = createTestServers();
       beforeAll(async () => await servers.start());
       it("with promise client", async function () {
-        const client = createPromiseClient(TestService, transport());
+        const client = createClient(TestService, transport());
         const ac = new AbortController();
 
         async function* input() {

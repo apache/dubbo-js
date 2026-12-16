@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "../call-options.js";
 import type {
   AnyMessage,
   Message,
@@ -59,7 +60,7 @@ import type { TripleClientServiceOptions } from "../protocol-triple/client-servi
  */
 export function createTransport(defaults: CommonTransportOptions): Transport {
   const serializers = createClientSerializationCache(defaults);
-  const metrics = createConsumerCallMetrics(defaults.observableOptions, "grpc");
+  const metrics = createConsumerCallMetrics(defaults.metrics, "grpc");
   return {
     async unary<
       I extends Message<I> = AnyMessage,

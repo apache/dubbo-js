@@ -15,9 +15,9 @@
 import {
   decodeBinaryHeader,
   encodeBinaryHeader,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { describeTransports } from "../helpers/crosstestserver.js";
 import {
@@ -55,7 +55,7 @@ describe("custom_metadata_server_streaming", function () {
       }
     }
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       let responseHeaders: Headers | undefined;
       let responseTrailers: Headers | undefined;
       for await (const response of client.streamingOutputCall(request, {

@@ -44,19 +44,19 @@ An example of using both in a Svelte server load function:
 
 ```ts
 import { toPlainMessage } from "@bufbuild/protobuf";
-import { createPromiseClient } from "@apachedubbo/dubbo";
-import { createConnectTransport } from "@apachedubbo/dubbo-web";
+import { createClient } from "@apachedubbo/dubbo";
+import { createTripleTransport } from "@apachedubbo/dubbo-web";
 import { ElizaService } from "./gen/eliza_dubbo.js";
 
 export const load = async ({ fetch, params }) => {
-    const transport = createDUbboTransport({
+    const transport = createTripleTransport({
         // All transports accept a custom fetch implementation.
         fetch,
         // With Svelte's custom fetch function, we could alternatively
         // use a relative base URL here.
         baseUrl: "http://localhost:8080",
     });
-    const client = createPromiseClient(ElizaService, transport);
+    const client = createClient(ElizaService, transport);
     const request = { sentence: "Hello from the server" };
     const response = await client.say(request);
 

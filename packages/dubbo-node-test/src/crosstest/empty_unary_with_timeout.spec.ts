@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createCallbackClient, createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { Empty } from "../gen/grpc/testing/empty_pb.js";
 import { createTestServers } from "../helpers/testserver.js";
@@ -25,7 +26,7 @@ describe("empty_unary_with_timeout", function () {
     const empty = new Empty();
     const deadlineMs = 1000; // 1 second
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       const response = await client.emptyCall(empty, { timeoutMs: deadlineMs });
       expect(response).toEqual(empty);
     });

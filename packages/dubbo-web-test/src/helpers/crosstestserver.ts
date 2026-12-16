@@ -14,7 +14,7 @@
 
 import { type Transport, createRouterTransport } from "@apachedubbo/dubbo";
 import {
-  createDubboTransport,
+  createTripleTransport,
   createGrpcWebTransport,
 } from "@apachedubbo/dubbo-web";
 import { testRoutes } from "./test-routes.js";
@@ -48,7 +48,7 @@ const crosstestTransports = {
   // Triple
   "@apachedubbo/dubbo-web (Triple, binary) against @apachedubbo/dubbo-node (h1)":
     (options?: Record<string, unknown>) =>
-      createDubboTransport({
+      createTripleTransport({
         ...options,
         baseUrl: connectNodeH1BaseUrl,
         useBinaryFormat: true,
@@ -56,7 +56,7 @@ const crosstestTransports = {
   "@apachedubbo/dubbo-web (Triple, JSON) against @apachedubbo/dubbo-node (h1)": (
     options?: Record<string, unknown>
   ) =>
-    createDubboTransport({
+    createTripleTransport({
       ...options,
       baseUrl: connectNodeH1BaseUrl,
       useBinaryFormat: false,

@@ -37,11 +37,10 @@ import type { ProtocolHandlerFactory } from './protocol-handler-factory.js'
 import { validateReadWriteMaxBytes } from './limit-io.js'
 import { DubboError } from '../dubbo-error.js'
 import { Code } from '../code.js'
-import type { ObservableOptions } from '@apachedubbo/dubbo-observable'
-import { ProviderMeterCollector } from '@apachedubbo/dubbo-observable'
+import type { RpcMetrics } from './rpc-metrics.js'
 import type { ExpandHandler } from '../protocol-triple/expand-handler.js'
 import { codeFromHttpStatus } from '../protocol-triple/http-status.js'
-import { rpcMetricStatus } from './rpc-metrics.js'
+import { measureRpc } from './rpc-metrics.js'
 
 /**
  * Common options for handlers.
@@ -134,13 +133,8 @@ export interface UniversalHandlerOptions {
    */
   requireConnectProtocolHeader: boolean;
 
-  /**
-   * Configurations for the observable.
-   * @default {
-   *   enable: false
-   * }
-   */
-  observableOptions?: ObservableOptions;
+  /** Optional metrics sink supplied by the application. */
+  metrics?: RpcMetrics;
 }
 
 /**
@@ -239,10 +233,11 @@ export function validateUniversalHandlerOptions(
 export function createUniversalServiceHandlers(
   spec: ServiceImplSpec,
   protocols: ProtocolHandlerFactory[],
-  contentTypes?: readonly ProviderContentType[]
+  contentTypes?: readonly ProviderContentType[],
+  metrics?: RpcMetrics
 ): UniversalHandler[] {
   return Object.entries(spec.methods).map(([, implSpec]) =>
-    createUniversalMethodHandler(implSpec, protocols, contentTypes)
+    createUniversalMethodHandler(implSpec, protocols, contentTypes, metrics)
   );
 }
 
@@ -257,9 +252,10 @@ export function createUniversalServiceHandlers(
 export function createUniversalMethodHandler(
   spec: MethodImplSpec,
   protocols: ProtocolHandlerFactory[],
-  contentTypes?: readonly ProviderContentType[]
+  contentTypes?: readonly ProviderContentType[],
+  metrics?: RpcMetrics
 ): UniversalHandler {
-  return negotiateProtocol(protocols.map((f) => f(spec)), contentTypes);
+  return negotiateProtocol(protocols.map((f) => f(spec)), contentTypes, metrics);
 }
 
 /**
@@ -277,7 +273,8 @@ export function createUniversalMethodHandler(
  */
 export function negotiateProtocol(
   protocolHandlers: UniversalHandler[],
-  contentTypes?: readonly ProviderContentType[]
+  contentTypes?: readonly ProviderContentType[],
+  metrics?: RpcMetrics
 ): UniversalHandler {
   if (protocolHandlers.length == 0) {
     throw new DubboError("at least one protocol is required", Code.Internal);
@@ -286,11 +283,6 @@ export function negotiateProtocol(
   const method = protocolHandlers[0].method;
   const requestPath = protocolHandlers[0].requestPath;
 
-  // Create a new metrics collector for service provider.
-  const meterCollector = new ProviderMeterCollector({
-    name: "DubboJS Provider Metrics Collector",
-    version: "v1.0.0"
-  });
   if (
     protocolHandlers.some((h) => h.service !== service || h.method !== method)
   ) {
@@ -312,7 +304,6 @@ export function negotiateProtocol(
   async function protocolNegotiatingHandler(
     request: UniversalServerRequest
   ): Promise<UniversalServerResponse> {
-    const startedAt = performance.now();
     const contentType = request.header.get("Content-Type") ?? "";
     const type = allowed && normalizeContentType(request.method === "GET"
       ? "application/" + new URL(request.url).searchParams.get("encoding")
@@ -324,7 +315,8 @@ export function negotiateProtocol(
       matchingMethod.length === 1 && contentType === ""
         ? matchingMethod[0]
         : matchingMethod.find((h) => h.supportedContentType(contentType));
-    const attributes = {
+    const complete = metrics && measureRpc(metrics, {
+      scope: "execution",
       service: service.typeName,
       method: method.name,
       serviceVersion: handler.serviceVersion ?? "",
@@ -332,23 +324,12 @@ export function negotiateProtocol(
       protocolVersion:
         request.header.get("tri-protocol-version") === "1" ? "1" : "",
       protocol: selected?.protocolNames[0] ?? "unknown",
-    };
-    meterCollector.providerRequest(attributes);
-
+    });
     let completed = false;
     function record(code: Code | 0) {
       if (completed) return;
       completed = true;
-      const outcome = { ...attributes, "rpc.status_code": rpcMetricStatus(code) };
-      meterCollector.providerRequestDuration(
-        performance.now() - startedAt,
-        outcome
-      );
-      if (code === 0) {
-        meterCollector.providerRequestSucceed(outcome);
-      } else {
-        meterCollector.providerRequestFailed(outcome);
-      }
+      complete?.(code);
     }
 
     let response: UniversalServerResponse;

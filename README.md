@@ -12,6 +12,8 @@ Dubbo-js is the TypeScript implementation of [Dubbo triple protocol (a fully gRP
 
 ## Get Started
 
+Use `createClient(Service, transport)` with a generated contract and `createDubbo({ name })` for service discovery, call policies and managed lifecycles. See the [3.0 API migration guide](docs/migration-3.md) for the nine npm packages, Java interoperability and upgrade instructions.
+
 The [Node.js example](./example/dubbo-node-example/) builds from this workspace. It publishes a Protobuf service and calls it over HTTP/2 Triple and HTTP/1.1 ProtoJSON. Use Node.js 22 and pnpm 8.15.9.
 
 ```sh
@@ -24,6 +26,7 @@ pnpm --filter dubbo-node-example server
 In another terminal, run the typed client or send a ProtoJSON request.
 
 ```sh
+pnpm --filter dubbo-node-example direct
 pnpm --filter dubbo-node-example client
 curl --fail --http1.1 \
   -H 'content-type: application/json' \

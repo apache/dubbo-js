@@ -18,6 +18,7 @@ import { once } from 'node:events'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
+import { RuntimeFixture } from './runtime-fixture.mjs'
 import { createDubbo } from '@apachedubbo/dubbo-node'
 
 // Start with a fresh module cache and independent process-wide OpenTelemetry providers.
@@ -29,14 +30,14 @@ const { TripleInterop: service } = await import(
 )
 if (scenario === 'cache') {
   const { registry, application, identity, cache } = options
-  const app = createDubbo({ application, registry, discovery: { cache } })
+  const app = new RuntimeFixture({ application, registry, discovery: { cache } })
   try {
     await app.start()
     const adapter = app.registries.get('main')
     const read = adapter.getMetadata.bind(adapter)
     let reads = 0
     adapter.getMetadata = async (...args) => { reads++; return read(...args) }
-    const result = await app.reference(service, { ...identity, waitForReady: true }).unary({})
+    const result = await app.idl(service, { ...identity, waitForReady: true }).unary({})
     assert.equal(result.text, 'cached')
     assert.equal(reads, 0, 'a new process should reuse metadata for a confirmed revision')
   } finally {
@@ -62,9 +63,10 @@ if (scenario === 'cache') {
   const rpcObservers = [createRpcTelemetry()]
   const active = []
   const provider = createDubbo({
-    application: { name: 'otel-provider' }, rpcObservers,
-    protocol: { tri: { host: '127.0.0.1', port: 0 } }
-  }).publish(service, {
+    name: 'otel-provider', observers:rpcObservers,
+    listeners: { tri: { host: '127.0.0.1', port: 0 } }
+  })
+  provider.publish(service, {
     async unary(input) {
       await delay(5)
       active.push(trace.getActiveSpan()?.spanContext())
@@ -76,12 +78,12 @@ if (scenario === 'cache') {
       yield input
       active.push(trace.getActiveSpan()?.spanContext())
     }
-  })
-  const app = createDubbo({ application: { name: 'otel-client' }, rpcObservers })
+  }, {partial:true})
+  const app = createDubbo({ name: 'otel-client', observers:rpcObservers })
   try {
     await Promise.all([provider.start(), app.start()])
     const client = app.reference(service, {
-      url: 'http://127.0.0.1:' + provider.address().port,
+      target:{url:'http://127.0.0.1:' + provider.address().port},
       headers: { authorization: 'sensitive-header' }
     })
     assert.equal((await client.unary({ text: 'sensitive-body' })).text, 'sensitive-body')

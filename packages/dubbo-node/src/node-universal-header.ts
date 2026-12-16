@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { HeadersInit } from "@apachedubbo/dubbo";
 import type * as http from "http";
 import type * as http2 from "http2";
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createDubboRouter } from "@apachedubbo/dubbo";
+import { Code, DubboError, createDubboRouter } from "@apachedubbo/dubbo";
 import type { DubboRouter, DubboRouterOptions } from "@apachedubbo/dubbo";
 import type { UniversalHandler } from "@apachedubbo/dubbo/protocol";
 import type { ExpandHandler } from "@apachedubbo/dubbo/protocol-triple";
@@ -62,10 +62,10 @@ interface NextJsApiRouterOptions extends DubboRouterOptions {
  * Provide your Dubbo RPCs via Next.js API routes.
  */
 export function nextJsApiRouter(options: NextJsApiRouterOptions): ApiRoute {
-  if (options.acceptCompression === undefined) {
-    options.acceptCompression = [compressionGzip, compressionBrotli];
-  }
-  const router = createDubboRouter(options);
+  const router = createDubboRouter({
+    ...options,
+    acceptCompression: options.acceptCompression ?? [compressionGzip, compressionBrotli],
+  });
   options.routes(router);
   const prefix = options.prefix ?? "/api";
   const paths = new Map<string, UniversalHandler & ExpandHandler>();
@@ -88,6 +88,8 @@ export function nextJsApiRouter(options: NextJsApiRouterOptions): ApiRoute {
       );
       await universalResponseToNodeResponse(uRes, res);
     } catch (e) {
+      const { code } = DubboError.from(e);
+      if (code === Code.Aborted || code === Code.Canceled || code === Code.DeadlineExceeded) return;
       // eslint-disable-next-line no-console
       console.error(
         `handler for rpc ${uHandler.method.name} of ${uHandler.service.typeName} failed`,

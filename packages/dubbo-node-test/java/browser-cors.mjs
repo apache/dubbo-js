@@ -22,13 +22,13 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { build } from 'esbuild'
-import { cors, createPromiseClient } from '@apachedubbo/dubbo'
+import { cors, createClient } from '@apachedubbo/dubbo'
 import { createTripleTransport, dubboNodeAdapter, Http2SessionManager } from '@apachedubbo/dubbo-node'
 import { codec } from './codec.mjs'
 
 // This function is bundled together with the generated stub and the actual Web SDK.
 // All requests use the browser's own Fetch and CORS implementation.
-async function browserMain({ TripleInterop, createPromiseClient, createDubboTransport, createGrpcWebTransport, endpoints, options, type, origin, webTypes }) {
+async function browserMain({ TripleInterop, createClient, createTripleTransport, createGrpcWebTransport, endpoints, options, type, origin, webTypes }) {
   const calls = []
   const codec = {
     contentType: type,
@@ -36,12 +36,12 @@ async function browserMain({ TripleInterop, createPromiseClient, createDubboTran
     parse: (message, bytes) => message.fromBinary(Uint8Array.from(atob(new TextDecoder().decode(bytes)), c => c.charCodeAt(0)))
   }
   for (const [peer, baseUrl] of Object.entries(endpoints)) {
-    const http = createDubboTransport({ baseUrl, codecs: [codec], contentType: type })
+    const http = createTripleTransport({ baseUrl, codecs: [codec], contentType: type })
     const types = [type, 'application/json', 'application/proto']
     if (peer === 'js') types.push(...webTypes)
     for (const contentType of types) {
       const transport = webTypes.includes(contentType) ? createGrpcWebTransport({ baseUrl, contentType }) : http
-      const client = createPromiseClient(TripleInterop, transport, options)
+      const client = createClient(TripleInterop, transport, options)
       const request = async (denied) => {
         let responseType
         const reply = await client.unary({ text: '跨域', count: 9007199254740993n }, {
@@ -147,10 +147,10 @@ export async function verifyBrowser({ java, listen, close, freePort, TripleInter
         resolveDir: join(buildDirectory, 'js'),
         contents: `
           import { TripleInterop } from './interop_dubbo.js'
-          import { createPromiseClient } from '@apachedubbo/dubbo'
-          import { createDubboTransport, createGrpcWebTransport } from '@apachedubbo/dubbo-web'
+          import { createClient } from '@apachedubbo/dubbo'
+          import { createTripleTransport, createGrpcWebTransport } from '@apachedubbo/dubbo-web'
           const send = data => fetch('/result', { method: 'POST', body: JSON.stringify(data) });
-          (${browserMain.toString()})({ TripleInterop, createPromiseClient, createDubboTransport, createGrpcWebTransport, ...${config} })
+          (${browserMain.toString()})({ TripleInterop, createClient, createTripleTransport, createGrpcWebTransport, ...${config} })
             .then(send, error => send({ error: String(error) }))
         `
       }
@@ -178,7 +178,7 @@ export async function verifyBrowser({ java, listen, close, freePort, TripleInter
     assert.ok(preflights.some(headers => headers.includes('tri-service-group') && headers.includes('content-type')))
     assert.equal(nodeCalls, 3 + webTypes.length)
     manager = new Http2SessionManager(endpoints.java)
-    const direct = createPromiseClient(TripleInterop, createTripleTransport({ baseUrl: endpoints.java, sessionManager: manager }), options)
+    const direct = createClient(TripleInterop, createTripleTransport({ baseUrl: endpoints.java, sessionManager: manager }), options)
     assert.equal((await direct.unary({ text: 'wire-calls' }, { timeoutMs: 5000 })).count, 3n)
   } finally {
     clearTimeout(timer)

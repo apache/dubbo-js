@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { MethodKind } from "@bufbuild/protobuf";
 import type {
   AnyMessage,
   BinaryReadOptions,
@@ -70,7 +71,7 @@ import {
  */
 export interface GrpcWebTransportOptions {
   /** Opt in to OpenTelemetry measurements for completed calls. */
-  observableOptions?: CommonTransportOptions["observableOptions"];
+  metrics?: CommonTransportOptions["metrics"];
 
   /**
    * Base URI for all HTTP requests.
@@ -150,9 +151,9 @@ export interface GrpcWebTransportOptions {
  */
 export function createGrpcWebTransport(
   options: GrpcWebTransportOptions
-): Transport {
+): Transport<GrpcWebContentType, GrpcWebContentType, MethodKind.Unary | MethodKind.ServerStreaming> {
   assertFetchApi();
-  const metrics = createConsumerCallMetrics(options.observableOptions, "grpc-web");
+  const metrics = createConsumerCallMetrics(options.metrics, "grpc-web");
   const defaults = resolveTransportFormat(
     "grpc-web", options, true
   );

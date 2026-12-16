@@ -126,7 +126,7 @@ export function createDubboRouter(
       handlers.push(
         ...(createUniversalServiceHandlers(
           createServiceImplSpec(service, implementation),
-          protocols, resolved.contentTypes
+          protocols, resolved.contentTypes, resolved.metrics
         )).map((item: UniversalHandler): UniversalHandler & ExpandHandler => {
             return Object.assign(item, {
               serviceVersion: options?.serviceVersion ?? '',
@@ -141,7 +141,7 @@ export function createDubboRouter(
       handlers.push(
         Object.assign(createUniversalMethodHandler(
           createMethodImplSpec(service, method, implementation),
-          protocols, resolved.contentTypes
+          protocols, resolved.contentTypes, resolved.metrics
         ), {
           serviceVersion: options?.serviceVersion ?? '',
           serviceGroup: options?.serviceGroup ?? ''

@@ -1,6 +1,6 @@
 # Dubbo 应用的 Prometheus 指标
 
-本示例使用 `createDubbo()` 发布服务和创建 Triple 客户端。提供者使用 `createObservable()` 启动 OpenTelemetry，消费者在应用的 `observableOptions` 上配置指标。两个进程各自持有一个 Prometheus reader。
+本示例使用 `createDubbo()` 发布服务和创建 Triple 客户端。提供者使用 `createObservable()` 启动 OpenTelemetry，两端都通过 `observers: [createRpcMetrics({ metricReader })]` 接入指标。两个进程各自持有一个 Prometheus reader。
 
 在仓库根目录执行：
 

@@ -16,36 +16,8 @@
 import { Code, DubboError } from '@apachedubbo/dubbo'
 import { DecoderV2 } from 'hessian.js'
 
-import type { HessianDecodeLimits } from "./hessian-options.js";
-
-export function hessianLimits(options?: HessianDecodeLimits) {
-  const limits = {
-    maxDepth: options?.maxDepth ?? 64,
-    maxCollectionSize: options?.maxCollectionSize ?? 65536,
-    maxReferences: options?.maxReferences ?? 65536
-  }
-  for (const [name, value] of Object.entries(limits)) {
-    if (
-      !Number.isSafeInteger(value) ||
-      value < 1 ||
-      value > (name === 'maxDepth' ? 256 : 0x7fffffff)
-    ) {
-      throw new DubboError('invalid Hessian2 ' + name, Code.InvalidArgument)
-    }
-  }
-  const names = options?.allowedTypes
-  if (
-    names !== undefined &&
-    (!Array.isArray(names) ||
-      names.some((name) => typeof name !== 'string' || !name.length))
-  ) {
-    throw new DubboError('invalid Hessian2 allowedTypes', Code.InvalidArgument)
-  }
-  return {
-    ...limits,
-    allowedTypes: names === undefined ? undefined : new Set(names)
-  }
-}
+import { hessianLimits } from './hessian-options.js'
+export { hessianLimits } from './hessian-options.js'
 
 function exceeded(name: string): never {
   throw new DubboError('Hessian2 reply exceeds ' + name, Code.ResourceExhausted)

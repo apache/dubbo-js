@@ -28,18 +28,18 @@ curl --fail --http1.1 \
 两个客户端都收到 `You said: Hello World`。服务端默认在 `50051` 提供明文 HTTP/2，在 `8080` 提供 HTTP/1.1。用 Ctrl+C 关闭服务并撤销注册。
 
 - [server.ts](server.ts) 用 `publish()` 发布服务，设置分组、版本、权重、扩展参数及方法级超时和并发上限。设置 `DUBBO_EXPORT_DELAY_MS` 可延迟导出。
-- [client.ts](client.ts) 通过 `reference()` 创建客户端，用 `subscribe().ready()` 查看解析出的地址，并演示启动检查、轮询、幂等重试、就绪等待和单次调用超时。用 `DUBBO_URL` 指定直连地址，多个地址用分号分隔。
+- [client.ts](client.ts) 通过 `createReference()` 创建引用，用 `ref.endpoints()` 查看解析出的地址，并演示启动检查、轮询、幂等重试、就绪等待和单次调用超时。用 `DUBBO_URL` 指定直连地址，多个地址用分号分隔。
 - [Proto](proto/example.proto) 和生成的 TypeScript 已随示例提供。修改 Proto 后安装 `protoc`，运行 `pnpm --filter @apachedubbo/protoc-gen-apache-dubbo-es build`，再运行 `pnpm --filter dubbo-node-example generate` 和 `pnpm --filter dubbo-node-example build`。
 
-示例服务端用 `executesScope: "method"` 分别限制各方法，客户端用 `activesScope: "endpoint"` 按提供方地址和方法计数。默认使用轮询。设置 `DUBBO_HASH_BY_SENTENCE=true` 后，客户端会用请求中的 `sentence` 作为一致性哈希键。可以把 `DUBBO_URL` 设为两个以分号分隔的服务地址，重复发送相同内容。实际业务中建议使用稳定的租户或订单标识。流式调用直接传入 `hashKey`。
+示例服务端用 `concurrency: { scope: "method" }` 分别限制各方法，客户端用 `concurrency: { scope: "endpoint" }` 按提供方地址和方法计数。默认使用轮询。设置 `DUBBO_HASH_BY_SENTENCE=true` 后，客户端会用请求中的 `sentence` 作为一致性哈希键。可以把 `DUBBO_URL` 设为两个以分号分隔的服务地址，重复发送相同内容。实际业务中建议使用稳定的租户或订单标识。需要手动指定哈希键时，在调用选项中传入 `routing.hashKey`。
 
 ## 复用服务和引用配置
 
-`server.ts` 在 `createDubbo()` 中定义了 `api` 模板，在 `publish()` 的第三个参数中选择 `provider: "api"`。给模板增加 `executes: 8` 后，示例里的 `methods.say.executes: 16` 仍会覆盖方法的默认上限。
+运行 `pnpm --filter dubbo-node-example direct` 可直接调用本地服务。[direct.ts](direct.ts) 只需要描述符和一个可以共享的 Transport，结束时由创建方关闭。
 
-在 `client.ts` 中，`check`、`checkTimeoutMs` 和 `activesScope` 位于 `reads` 模板。共享的 `reference` 配置对象指定 `consumer: "reads"`，让 `reference()` 和 `subscribe()` 使用同一套模板。模板名必须在本地声明。
+[server.ts](server.ts) 选择 `template: "api"`，用 `methods.say.concurrency.limit` 限制并发。若需要先预热，在第三个参数里加 `registration: "manual"`，启动后调用 `await route.register()`。`delayMs` 只接受非负毫秒数。
 
-若希望预热完成后再注册，在服务端的 `application` 中增加 `manualRegister: true`，设置 `DUBBO_EXPORT_DELAY_MS=-1`，在 `await app.start()` 后完成预热并调用 `await app.register()`。注册前仍可用直连地址测试该服务。通过 `app.status().services` 查看各服务的监听、导出和注册状态。
+[client.ts](client.ts) 选择 `template: "reads"`，由 `startup.mode` 和 `startup.timeoutMs` 控制启动检查。`ref.client` 提供类型化调用，`ref.ready()` 等待就绪，`ref.watch()` 返回取消监听函数。`app.close()` 统一释放受管引用。
 
 ## 切换单个服务和观察调用
 
@@ -52,7 +52,7 @@ read -r provider_pid
 kill -USR2 "$provider_pid"
 ```
 
-第一次发送信号后等待 `Service phase unexported`，此时前面的 HTTP JSON 请求返回 404。再次发送信号后等待 `Service phase serving` 并重试，HTTP JSON 和 Triple 都可以调用。生产代码可直接用 `app.service(ExampleService, scope)` 返回的句柄，不依赖信号。`DUBBO_ACCESS_LOG=1` 打印执行结果和耗时，不打印业务请求。`DUBBO_REFERENCE_CONNECTIONS=2` 为示例引用独立分配每地址最多两个会话，默认使用共享池。
+第一次发送信号后等待 `Service phase unexported`，此时前面的 HTTP JSON 请求返回 404。再次发送信号后等待 `Service phase serving` 并重试，HTTP JSON 和 Triple 都可以调用。生产代码可直接用 `app.publish()` 返回的句柄，不依赖信号。`DUBBO_ACCESS_LOG=1` 打印执行结果和耗时，不打印业务请求。`DUBBO_REFERENCE_CONNECTIONS=2` 为示例引用独立分配每地址最多两个会话，默认使用共享池。
 
 ## 自定义服务路径
 
@@ -75,7 +75,7 @@ HTTP JSON 的对应路径为 `/edge/orders/Say`。沿用前面的分组、版本
 
 在两个终端分别设置相同的 `DUBBO_RPC_USERNAME` 和 `DUBBO_RPC_PASSWORD`，再启动服务和客户端。两项必须同时提供。直连 HTTP JSON 时加上 `--user "$DUBBO_RPC_USERNAME"`，按 curl 提示输入密码。缺少或错误的 Basic 凭证会返回 401。若还配置了服务令牌，两项检查都要通过。明文示例只适合本机测试，请勿使用真实业务凭证。生产环境使用 TLS。
 
-客户端的 `filters` 在一次逻辑调用开始时写入 `x-demo-client`。设置 `DUBBO_SHOW_POLICY=1` 后，先查看发现的服务参数，再对照 `Call policy` 中的生效值和来源。例如本例的单次调用设置了 1000 毫秒，`timeoutMs.source` 为 `call`。
+客户端的 `middleware` 在一次逻辑调用开始时写入 `x-demo-client`。设置 `DUBBO_SHOW_POLICY=1` 后，先查看发现的服务参数，再对照 `Call policy` 中的生效值和来源。例如本例的单次调用设置了 1000 毫秒，`timeoutMs.source` 为 `call`。
 
 在第二个终端用 `DUBBO_TRIPLE_PORT=50052 DUBBO_JSON_PORT=8081 pnpm server` 启动另一个实例。两个实例使用相同的鉴权设置。在客户端终端运行以下命令。
 

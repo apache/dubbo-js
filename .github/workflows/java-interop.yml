@@ -97,6 +97,8 @@ jobs:
           npm_config_registry: https://registry.npmjs.org
         run: |
           npm run build --workspace=@apachedubbo/protoc-gen-apache-dubbo-web
+          npm run test:sdk --workspace=@apachedubbo/dubbo-node-test
+          npm run test:docs --workspace=@apachedubbo/dubbo-node-test
           npm run test:package --workspace=@apachedubbo/dubbo-node-test
       - name: Check fragmented RPC messages and HTTP/2 stream retention
         if: matrix.dubbo == '3.3.7'

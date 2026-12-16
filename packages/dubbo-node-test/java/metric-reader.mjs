@@ -21,9 +21,8 @@ export function createManualMetricReader() {
   const fromFixture = createRequire(
     consumer ? join(consumer, 'package.json') : import.meta.url
   )
-  const fromCore = createRequire(fromFixture.resolve('@apachedubbo/dubbo'))
   const fromObservable = createRequire(
-    fromCore.resolve('@apachedubbo/dubbo-observable')
+    fromFixture.resolve('@apachedubbo/dubbo-observable')
   )
   const { MetricReader } = fromObservable('@opentelemetry/sdk-metrics')
   class ManualMetricReader extends MetricReader {

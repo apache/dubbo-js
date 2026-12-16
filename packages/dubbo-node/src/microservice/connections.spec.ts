@@ -19,17 +19,14 @@ import { Agent as HttpsAgent } from 'node:https'
 import { Socket } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Code } from '@apachedubbo/dubbo'
-import { createDubbo, defineJavaInterface, javaUnary } from '../index.js'
+import { createDubbo } from '../index.js'
+import { defineJavaInterface, java } from '../java.js'
 import { useNodeServer } from '../use-node-server-helper.spec.js'
 import { Connection, Connections } from './connections.js'
 import type { ServiceEndpoint } from './metadata.js'
 
 const service = defineJavaInterface('example.Probe', {
-  read: javaUnary<[], string>({
-    method: 'read',
-    parameterTypes: [],
-    returnType: 'java.lang.String'
-  })
+  read: java.method({ args: [], returns: java.string() })
 })
 
 function endpoint(port: number): ServiceEndpoint {
@@ -133,15 +130,14 @@ describe('HTTP JSON connection probes', () => {
       return connect.call(this)
     })
     const app = createDubbo({
-      application: { name: 'retry-startup-probe' },
-      connection: { recoveryInitialDelayMs: 10 }
+      name: 'retry-startup-probe',
+      connection: { health: { recoveryInitialDelayMs: 10 } }
     })
     try {
-      app.referenceJava(service, {
-        url: server.getUrl(),
-        encoding: 'http-json',
-        check: true,
-        checkTimeoutMs: 1000
+      app.reference(service, {
+        target: { url: server.getUrl() },
+        contentType: 'application/json',
+        startup: { mode: 'check', timeoutMs: 1000 }
       })
       await app.start()
       expect(attempts).toBe(2)
@@ -156,28 +152,28 @@ describe('HTTP JSON connection probes', () => {
     const received = new Promise<void>((resolve) => (requestReceived = resolve))
     const agent = new Agent({ keepAlive: true, maxSockets: 1 })
     const queued = () => Object.values(agent.requests).flat().length
-    const config = { url: server.getUrl(), encoding: 'http-json' as const, httpOptions: { agent } }
+    const config = { target: { url: server.getUrl() }, contentType: 'application/json' as const, transport: { nodeOptions: { agent } } }
     const completed: Array<[number, number | undefined]> = []
     const app = createDubbo({
-      application: { name: 'release-agent-queue' },
-      onEvent(event) {
+      name: 'release-agent-queue',
+      diagnostics: { onEvent(event) {
         if (event.type === 'rpc' && event.phase === 'complete')
           completed.push([event.code, event.attempts])
-      }
+      } }
     })
     try {
-      const live = app.referenceJava(service, config)
-      const released = app.referenceJava(service, config)
+      const live = app.reference(service, config)
+      const released = app.createReference(service, config)
       await app.start()
       const first = live.read()
       void first.catch(() => undefined)
       await received
-      const waiting = expectAsync(released.read()).toBeRejectedWith(
+      const waiting = expectAsync(released.client.read()).toBeRejectedWith(
         jasmine.objectContaining({ code: Code.FailedPrecondition })
       )
       for (let attempt = 0; attempt < 100 && queued() === 0; attempt++) await delay(5)
       expect(queued()).toBe(1)
-      expect(app.releaseReference(released)).toBeTrue()
+      await released.close()
       await waiting
       expect(completed).toEqual([[Code.FailedPrecondition, 0]])
       releaseResponse?.()
@@ -199,24 +195,24 @@ describe('HTTP JSON connection probes', () => {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 })
     const queued = () => Object.values(agent.requests).flat().length
     const options = {
-      url: server.getUrl(),
-      encoding: 'http-json' as const,
-      httpOptions: { agent }
+      target: { url: server.getUrl() },
+      contentType: 'application/json' as const,
+      transport: { nodeOptions: { agent } }
     }
-    const active = createDubbo({ application: { name: 'active-rpc' } })
+    const active = createDubbo({ name: 'active-rpc' })
     const timed = createDubbo({
-      application: { name: 'probe-timeout' },
-      connection: { connectTimeoutMs: 100, recoveryInitialDelayMs: 1000 }
+      name: 'probe-timeout',
+      connection: { connectTimeoutMs: 100, health: { recoveryInitialDelayMs: 1000 } }
     })
-    const cancelled = createDubbo({ application: { name: 'probe-cancelled' } })
+    const cancelled = createDubbo({ name: 'probe-cancelled' })
     try {
-      const client = active.referenceJava(service, options)
+      const client = active.reference(service, options)
       await active.start()
       const call = client.read()
       void call.catch(() => undefined)
       await received
 
-      timed.referenceJava(service, { ...options, check: true, checkTimeoutMs: 500 })
+      timed.reference(service, { ...options, startup: { mode: 'check', timeoutMs: 500 } })
       const timeout = await timed.start().catch((error: unknown) => error)
       expect(timeout).toEqual(
         jasmine.objectContaining({
@@ -227,7 +223,7 @@ describe('HTTP JSON connection probes', () => {
       )
       expect(queued()).toBe(1)
 
-      cancelled.referenceJava(service, { ...options, check: true })
+      cancelled.reference(service, { ...options, startup: { mode: 'check' } })
       const startup = cancelled.start().then(
         () => 'started',
         () => 'cancelled'
@@ -266,13 +262,13 @@ it('reports the HTTP response supplied by a rejecting HTTPS proxy agent', async 
       request.onSocket(socket)
     }
   })()
-  const app = createDubbo({ application: { name: 'proxy-rejected' } })
+  const app = createDubbo({ name: 'proxy-rejected' })
   try {
-    app.referenceJava(service, {
-      url: 'https://127.0.0.1',
-      encoding: 'http-json',
-      check: true,
-      httpOptions: { agent }
+    app.reference(service, {
+      target: { url: 'https://127.0.0.1' },
+      contentType: 'application/json',
+      startup: { mode: 'check' },
+      transport: { nodeOptions: { agent } }
     })
     const result = await app.start().catch((error: unknown) => error)
     expect(result).toEqual(

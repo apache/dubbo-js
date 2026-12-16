@@ -67,7 +67,7 @@ curl \
 Node.js with the gRPC protocol (using a transport from [@apachedubbo/dubbo-node](https://www.npmjs.com/package/@apachedubbo/dubbo-node)):
 
 ```ts
-import { createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
 import { createGrpcTransport } from "@apachedubbo/dubbo-node";
 import { ElizaService } from "./gen/eliza_dubbo.js";
 
@@ -76,13 +76,13 @@ const transport = createGrpcTransport({
   httpVersion: "2",
 });
 
-const client = createPromiseClient(ElizaService, transport);
+const client = createClient(ElizaService, transport);
 const { sentence } = await client.say({ sentence: "I feel happy." });
 console.log(sentence) // you said: I feel happy.
 ```
 
 A client for the web browser actually looks identical to this example - it would
-simply use `createDubboTransport` from [@apachedubbo/dubbo-web](https://www.npmjs.com/package/@apachedubbo/dubbo-web) 
+simply use `createTripleTransport` from [@apachedubbo/dubbo-web](https://www.npmjs.com/package/@apachedubbo/dubbo-web)
 instead.
 
 

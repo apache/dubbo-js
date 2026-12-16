@@ -75,21 +75,21 @@ The final step is incorporating them into your frontend project. Below is an exa
 import { useState } from "react";
 import "./App.css";
 
-import { createPromiseClient } from "@apachedubbo/dubbo";
-import { createDubboTransport } from "@apachedubbo/dubbo-web";
+import { createClient } from "@apachedubbo/dubbo";
+import { createTripleTransport } from "@apachedubbo/dubbo-web";
 
 // Import service definition that you want to connect to.
 import { ExampleService } from "./util/gen/example_dubbo";
 
 // The transport defines what type of endpoint we're hitting.
 // In our example we'll be communicating with a Dubbo endpoint.
-const transport = createDubboTransport({
+const transport = createTripleTransport({
   baseUrl: "http://localhost:8080",
 });
 
 // Here we make the client itself, combining the service
 // definition with the transport.
-const client = createPromiseClient(ExampleService, transport, { serviceGroup: 'dubbo', serviceVersion: '1.0.0' });
+const client = createClient(ExampleService, transport, { serviceGroup: 'dubbo', serviceVersion: '1.0.0' });
 
 function App() {
   const [inputValue, setInputValue] = useState("");
@@ -149,11 +149,11 @@ In this case, most of the code remains similar to the previous example, except w
 ```typescript
 // set backend server to connect
 // replace with your own backend server url
-const transport = createDubboTransport({
+const transport = createTripleTransport({
   baseUrl: "http://localhost:8080",
 });
 // init client
-const client = createPromiseClient(transport);
+const client = createClient(transport);
 
 function App() {
   // ...

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { createJavaTransport } from "@apachedubbo/dubbo-node/java";
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -23,15 +24,14 @@ import { join } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
-import { Code, createPromiseClient } from '@apachedubbo/dubbo'
-import { createDubboTransport as createWebTransport, createGrpcWebTransport } from '@apachedubbo/dubbo-web'
+import { Code, createClient } from '@apachedubbo/dubbo'
+import { createTripleTransport as createWebTransport, createGrpcWebTransport } from '@apachedubbo/dubbo-web'
 import {
   createDubbo,
   dubboNodeAdapter,
-  createDubboTransport,
+  createHttpTransport,
   createGrpcTransport,
   createTripleTransport,
-  createJavaInterfaceClient,
   Http2SessionManager
 } from '@apachedubbo/dubbo-node'
 
@@ -204,11 +204,11 @@ export function registerContentTypeTests(fixture) {
         }
         assert.equal((await postHttp1(ports[1], contentType, Buffer.alloc(129))).status, 429)
         assert.equal(calls, 0)
-        for (const create of [createWebTransport, createDubboTransport]) {
+        for (const create of [createWebTransport, createHttpTransport]) {
           const base = { baseUrl, httpVersion: '1.1', contentType }
           assert.throws(() => create(base), { code: Code.InvalidArgument })
           assert.throws(() => create({ ...base, codecs: [codec, codec] }), { code: Code.InvalidArgument })
-          const client = extra => createPromiseClient(TripleInterop, create({ ...base, codecs: [codec], ...extra }), options)
+          const client = extra => createClient(TripleInterop, create({ ...base, codecs: [codec], ...extra }), options)
           const before = calls
           await assert.rejects(client({ writeMaxBytes: 2 }).unary(input, call), { code: Code.ResourceExhausted })
           await assert.rejects(client({ interceptors: [next => req => {
@@ -236,9 +236,9 @@ export function registerContentTypeTests(fixture) {
       })
       try {
         const baseUrl = `http://127.0.0.1:${await listen(server)}`
-        for (const create of [createWebTransport, createDubboTransport]) {
+        for (const create of [createWebTransport, createHttpTransport]) {
           const transport = create({ baseUrl, httpVersion: '1.1', contentType: codec.contentType, codecs: [instrumented] })
-          const client = createPromiseClient(TripleInterop, transport, options)
+          const client = createClient(TripleInterop, transport, options)
           await assert.rejects(client.unary({}, call), { code: Code.DataLoss })
         }
         assert.equal(decoded, 0)
@@ -254,8 +254,8 @@ export function registerContentTypeTests(fixture) {
         const reply = await post(session, hessian, bytes('wrapperFrame'), describe)
         checkGrpc(reply, hessian)
         assert.deepEqual(reply.body, bytes('wrapperReplyFrame'))
-        const client = createJavaInterfaceClient(javaMethods, { baseUrl, sessionManager, contentType: hessian,
-          group: wire.group, version: wire.version })
+        const client = createClient(javaMethods, createJavaTransport({ baseUrl, sessionManager, contentType: hessian,
+          group: wire.group, version: wire.version }))
         assert.equal(await client.describe('Ada', 3, call), 'Ada:3')
         assert.equal(await client.identifyLong(9007199254740993n, call), 'long:9007199254740993')
         assert.equal(await client.identifyText('x', call), 'string:x')
@@ -284,9 +284,9 @@ export function registerContentTypeTests(fixture) {
         assert.equal(reply.status, 200, reply.body.toString())
         assert.equal(reply.type, contentType)
         assert.deepEqual(reply.body, codec.serialize(new Payload({ text: 'java:codec', count: input.count })))
-        for (const transport of [createDubboTransport({ ...opts, httpVersion: '2', sessionManager }),
-          createDubboTransport({ ...opts, httpVersion: '1.1' }), createWebTransport(opts)]) {
-          const client = createPromiseClient(TripleInterop, transport, options)
+        for (const transport of [createHttpTransport({ ...opts, httpVersion: '2', sessionManager }),
+          createHttpTransport({ ...opts, httpVersion: '1.1' }), createWebTransport(opts)]) {
+          const client = createClient(TripleInterop, transport, options)
           const actual = await client.unary(input, call)
           assert.equal(actual.text, 'java:codec')
           assert.equal(actual.count, input.count)
@@ -296,7 +296,7 @@ export function registerContentTypeTests(fixture) {
           await assert.rejects(client.unary(input, { ...call, headers: { accept: 'application/json' } }),
             { code: Code.InvalidArgument })
         }
-        const direct = createPromiseClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
+        const direct = createClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
         const count = async () => (await direct.unary({ text: 'wire-calls' }, call)).count
         const before = await count()
         for (const type of [contentType + '; charset=utf8', 'application/vnd.triple.missing']) {
@@ -345,7 +345,7 @@ export function registerContentTypeTests(fixture) {
       function add(label, core, node) {
         const sessionManager = new node.Http2SessionManager(baseUrl)
         const transport = node.createTripleTransport({ baseUrl, sessionManager })
-        clients.push({ label, sessionManager, client: core.createPromiseClient(TripleInterop, transport, options) })
+        clients.push({ label, sessionManager, client: core.createClient(TripleInterop, transport, options) })
       }
       const concurrency = 32
       function addMedia() {
@@ -355,17 +355,17 @@ export function registerContentTypeTests(fixture) {
           const settings = { baseUrl, sessionManager, contentType, httpVersion: '2' }
           const transport = !contentType || contentType.startsWith('application/grpc')
             ? createTripleTransport(settings)
-            : createDubboTransport({ ...settings, codecs: [codec] })
+            : createHttpTransport({ ...settings, codecs: [codec] })
           clients.push({
             label: 'idl/' + (contentType ?? 'default'), sessionManager,
-            client: createPromiseClient(TripleInterop, transport, options)
+            client: createClient(TripleInterop, transport, options)
           })
         }
         for (const contentType of [undefined, 'application/triple+wrapper', hessian, 'application/grpc+json']) {
-          const client = createJavaInterfaceClient(javaMethods, {
+          const client = createClient(javaMethods, createJavaTransport({
             baseUrl, sessionManager, group: wire.group, version: wire.version,
-            ...(contentType ? { contentType } : { encoding: 'wrapper' })
-          })
+            contentType
+          }))
           clients.push({ label: 'interface/' + (contentType ?? 'legacy'), sessionManager, client })
         }
       }
@@ -396,10 +396,12 @@ export function registerContentTypeTests(fixture) {
           const core = await load('dubbo')
           const node = await load('dubbo-node')
           assert.notEqual(node.createTripleTransport, createTripleTransport, 'Expected a separately installed baseline')
-          add('baseline', core, node)
+          const factory = { createClient: core.createClient ?? core.createPromiseClient }
+          add('baseline', factory, node)
+          if (process.env.DUBBO_TEST_PROFILE_CONTROL === '1') add('control', factory, node)
         }
         if (compareMedia) addMedia()
-        else add('current', { createPromiseClient }, { createTripleTransport, Http2SessionManager })
+        else if (clients.length < 2) add('current', { createClient }, { createTripleTransport, Http2SessionManager })
         const paired = baseline || compareMedia
         for (const { client } of clients) await run(client, paired ? 256 : 64)
         // Alternate the order within each pair and rotate the starting media between pairs.
@@ -422,7 +424,7 @@ export function registerContentTypeTests(fixture) {
             const heapDeltaBytes = globalThis.gc ? process.memoryUsage().heapUsed - heap : undefined
             samples.sort((a, b) => a - b)
             t.diagnostic(JSON.stringify({
-              label, round, concurrency, requests: samples.length,
+              label, round, concurrency, requests: samples.length, rssBytes: process.memoryUsage().rss,
               requestsPerSecond: Math.round(samples.length * 1000 / elapsed),
               p50Ms: samples[Math.floor(0.50 * samples.length)],
               p99Ms: samples[Math.floor(0.99 * samples.length)],
@@ -444,10 +446,10 @@ export function registerContentTypeTests(fixture) {
     const baseUrl = `http://127.0.0.1:${httpPort}`
     for (const contentType of ['application/proto', 'application/json']) {
       for (const transport of [
-        createDubboTransport({ baseUrl, contentType, httpVersion: '1.1' }),
+        createHttpTransport({ baseUrl, contentType, httpVersion: '1.1' }),
         createWebTransport({ baseUrl, contentType })
       ]) {
-        const client = createPromiseClient(TripleInterop, transport, options)
+        const client = createClient(TripleInterop, transport, options)
         const response = await client.unary({ text: 'OK', count: 7n }, call)
         assert.equal(response.text, 'js:OK')
         assert.equal(response.count, 7n)
@@ -473,7 +475,7 @@ export function registerContentTypeTests(fixture) {
         return fetch(input, init)
       }
     })
-    const client = createPromiseClient(TripleInterop, transport, options)
+    const client = createClient(TripleInterop, transport, options)
     for (const contentType of [undefined, 'application/grpc-web+json', undefined]) {
       const reply = await client.unary({ text: '浏览器', count: 9007199254740993n }, { ...call, contentType })
       assert.equal(reply.text, 'js:浏览器')
@@ -502,7 +504,7 @@ export function registerContentTypeTests(fixture) {
       assert.throws(() => createTripleTransport({
         ...config, contentType: 'application/json'
       }), { code: Code.InvalidArgument })
-      const intercepted = createPromiseClient(TripleInterop, createTripleTransport({
+      const intercepted = createClient(TripleInterop, createTripleTransport({
         ...config,
         interceptors: [next => req => {
           req.header.set('content-type', wire.contentType)
@@ -511,7 +513,7 @@ export function registerContentTypeTests(fixture) {
       }), options)
       await assert.rejects(intercepted.unary({}, call), { code: Code.InvalidArgument })
       assert.equal(sent, 0)
-      const client = createPromiseClient(TripleInterop, createTripleTransport(config), options)
+      const client = createClient(TripleInterop, createTripleTransport(config), options)
       await assert.rejects(client.unary({}, {
         ...call, headers: { 'Content-Type': 'application/json' }
       }), { code: Code.InvalidArgument })
@@ -597,15 +599,15 @@ export function registerContentTypeTests(fixture) {
       test('Content-Type: the unary cache isolates formats within one per-method limit', async () => {
         const { javaPort, TripleInterop } = fixture()
         const baseUrl = `http://127.0.0.1:${javaPort}`
-        const app = createDubbo({ application: { name: 'cache-formats' } })
+        const app = createDubbo({ name: 'cache-formats' })
         const sessionManager = new Http2SessionManager(baseUrl)
-        const direct = createPromiseClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
+        const direct = createClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
         const calls = async () => (await direct.unary({ text: 'wire-calls' }, call)).count
         try {
           await app.start()
           const client = app.reference(TripleInterop, {
-            url: baseUrl, group: wire.group, version: wire.version, timeoutMs: 5000, idempotent: true,
-            cache: { ttlMs: 30000, maxEntries: 2, partition: () => 'one' }
+            target:{url:baseUrl}, group: wire.group, version: wire.version, timeoutMs: 5000, idempotent: true,
+            methods:{unary:{cache: { ttlMs: 30000, maxEntries: 2, partition: () => 'one' }}}
           })
           const before = await calls()
           const request = { text: 'cached' }
@@ -644,18 +646,18 @@ export function registerContentTypeTests(fixture) {
           }
         }))
         const port = await listen(provider)
-        const app = createDubbo({ application: { name: 'lost-reply' } })
+        const app = createDubbo({ name: 'lost-reply' })
         const baseUrl = `http://127.0.0.1:${javaPort}`
         const sessionManager = new Http2SessionManager(baseUrl)
-        const direct = createPromiseClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
+        const direct = createClient(TripleInterop, createTripleTransport({ baseUrl, sessionManager }), options)
         const calls = async () => (await direct.unary({ text: 'wire-calls' }, call)).count
         try {
           await app.start()
           for (const type of formats) {
             await dropResponse(javaPort, type, listen, close, async relay => {
               const client = app.reference(TripleInterop, {
-                url: `http://[::1]:${relay}`, group: wire.group, version: wire.version,
-                timeoutMs: 5000, retries: 3, idempotent: false
+                target:{url:`http://[::1]:${relay}`}, group: wire.group, version: wire.version,
+                timeoutMs: 5000, cluster:{strategy:"failover",retries:3}, idempotent: false
               })
               const before = await calls()
               await assert.rejects(client.unary({ text: 'lost-reply' }, { contentType: type }), { code: Code.Unavailable })
@@ -682,7 +684,7 @@ export function registerContentTypeTests(fixture) {
       const options = { baseUrl, group: wire.group, version: wire.version }
       const session = connect(baseUrl)
       try {
-        const client = createJavaInterfaceClient(javaMethods, { ...options, contentType, sessionManager })
+        const client = createClient(javaMethods, createJavaTransport({ ...options, contentType, sessionManager }))
         const headers = []
         assert.equal(await client.describe('Ada', 3, { ...call, onHeader: h => headers.push(h.get('content-type')) }), 'Ada:3')
         assert.deepEqual(headers, [contentType])
@@ -696,7 +698,7 @@ export function registerContentTypeTests(fixture) {
         await assert.rejects(client.identifyLong(3n, call), { code: Code.InvalidArgument })
         const invalid = await post(session, contentType, frame(Buffer.from('"x"')), describe.replace(/describe$/, 'identify'))
         assert.ok(invalid.status >= 400 || (invalid.grpcStatus && invalid.grpcStatus !== '0'))
-        const http = createJavaInterfaceClient(javaMethods, { ...options, contentType: 'application/json' })
+        const http = createClient(javaMethods, createJavaTransport({ ...options, contentType: 'application/json' }))
         assert.equal(await http.describe('Bob', 2, call), 'Bob:2')
         await assertJavaConsumer('java-peer', javaPort, 'java-json', '2')
       } finally {
@@ -726,8 +728,8 @@ export function registerContentTypeTests(fixture) {
       const sessionManager = new Http2SessionManager(baseUrl)
       const contentType = wire.wrapperContentType
       try {
-        const client = createJavaInterfaceClient(javaMethods, { baseUrl, sessionManager, contentType,
-          group: wire.group, version: wire.version })
+        const client = createClient(javaMethods, createJavaTransport({ baseUrl, sessionManager, contentType,
+          group: wire.group, version: wire.version }))
         assert.equal(await client.describe('Ada', 3, call), 'Ada:3')
         assert.equal(await client.identifyText('x', call), 'string:x')
         assert.equal(await client.identifyLong(9007199254740993n, call), 'long:9007199254740993')
@@ -830,13 +832,13 @@ export function registerContentTypeTests(fixture) {
     const baseUrl = `http://127.0.0.1:${await listen(server)}`
     const sessionManager = new Http2SessionManager(baseUrl)
     try {
-      const client = createJavaInterfaceClient(javaMethods, {
+      const client = createClient(javaMethods, createJavaTransport({
         baseUrl,
         sessionManager,
         group: wire.group,
         version: wire.version,
-        encoding: 'wrapper'
-      })
+
+      }))
       // User headers cannot silently change what the transport serializes.
       assert.equal(
         await client.describe('Ada', 3, {

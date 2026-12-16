@@ -139,6 +139,15 @@ export class EnvelopeDecoder {
   }
 }
 
+/** Reader subset shared by the DOM and Node Web Streams implementations. */
+export interface ReadableBody<T> {
+  getReader(): {
+    read(): Promise<{ done: false; value: T } | { done: true; value?: T }>;
+    cancel(reason?: unknown): Promise<void>;
+    releaseLock(): void;
+  };
+}
+
 /**
  * Create a WHATWG ReadableStream of enveloped messages from a ReadableStream
  * of bytes.
@@ -149,12 +158,12 @@ export class EnvelopeDecoder {
  * @private Internal code, does not follow semantic versioning.
  */
 export function createEnvelopeReadableStream(
-  stream: ReadableStream<Uint8Array>,
+  stream: ReadableBody<Uint8Array>,
   allowedFlags?: number,
   readMaxBytes = 0xffffffff
-): ReadableStream<EnvelopedMessage> {
+): ReadableBody<EnvelopedMessage> {
   const decoder = new EnvelopeDecoder(readMaxBytes, allowedFlags);
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined =
+  let reader: ReturnType<typeof stream.getReader> | undefined =
     stream.getReader();
 
   return new ReadableStream<EnvelopedMessage>(

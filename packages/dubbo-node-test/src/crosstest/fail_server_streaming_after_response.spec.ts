@@ -15,9 +15,9 @@
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import {
   ErrorDetail,
@@ -49,7 +49,7 @@ describe("fail_server_streaming_after_response", () => {
   });
   servers.describeTransports((transport) => {
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       const receivedResponses: StreamingOutputCallResponse[] = [];
       try {
         for await (const response of client.failStreamingOutputCall(request)) {

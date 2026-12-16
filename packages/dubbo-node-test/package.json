@@ -12,7 +12,12 @@
     "test:discovery": "node --test java/discovery.mjs",
     "test:stream-retention": "node --expose-gc --test stream-retention.mjs",
     "test:envelope-fragments": "node --test envelope-fragments.mjs",
-    "test:package": "node package-smoke.mjs"
+    "test:docs": "node documentation.mjs",
+    "test:types": "node type-contracts.mjs",
+    "test:package": "node package-smoke.mjs",
+    "test:frameworks": "node frameworks.mjs",
+    "test:profile": "node --expose-gc sdk-profile.mjs",
+    "test:sdk": "node --test sdk.mjs && node type-contracts.mjs"
   },
   "type": "module",
   "types": "./dist/types/index.d.ts",
@@ -34,7 +39,8 @@
     "express": "^4.18.2",
     "fastify": "^4.17.0",
     "jasmine": "^5.0.0",
-    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha"
+    "@apachedubbo/protoc-gen-apache-dubbo-es": "3.0.0-alpha",
+    "@apachedubbo/dubbo-observable": "3.0.0-alpha"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^1.2.1"

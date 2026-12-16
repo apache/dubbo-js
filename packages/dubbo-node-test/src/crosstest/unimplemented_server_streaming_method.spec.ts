@@ -15,9 +15,9 @@
 import {
   Code,
   DubboError,
-  createCallbackClient,
-  createPromiseClient,
+  createClient,
 } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { Empty } from "../gen/grpc/testing/empty_pb.js";
 import { createTestServers } from "../helpers/testserver.js";
@@ -28,7 +28,7 @@ describe("unimplemented_server_streaming_method", function () {
 
   servers.describeTransports((transport, transportName) => {
     it("with promise client", async function () {
-      const client = createPromiseClient(TestService, transport());
+      const client = createClient(TestService, transport());
       const request = new Empty();
       try {
         for await (const response of client.unimplementedStreamingOutputCall(

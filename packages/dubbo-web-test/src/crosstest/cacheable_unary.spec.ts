@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createCallbackClient, createPromiseClient } from "@apachedubbo/dubbo";
+import { createClient } from "@apachedubbo/dubbo";
+import { createCallbackClient } from "@apachedubbo/dubbo/callback";
 import { TestService } from "../gen/grpc/testing/test_dubbo.js";
 import { describeTransports } from "../helpers/crosstestserver.js";
 import { SimpleRequest } from "../gen/grpc/testing/messages_pb.js";
@@ -34,7 +35,7 @@ describe("cacheable_unary", function () {
     });
     it("with promise client", async function () {
       const transport = transportFactory({ useHttpGet: true });
-      const client = createPromiseClient(TestService, transport);
+      const client = createClient(TestService, transport);
       const response = await client.cacheableUnaryCall(request, {
         onHeader: ensureGetRequest,
       });

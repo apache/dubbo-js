@@ -53,6 +53,7 @@ export {
   encodeEnvelopes,
   envelopeDecompress,
   envelopeCompress,
+  type ReadableBody,
   createEnvelopeReadableStream,
 } from "./envelope.js";
 export type { EnvelopedMessage } from "./envelope.js";
@@ -125,3 +126,13 @@ export {
 export type { UniversalHandlerOptions } from "./universal-handler.js";
 export type { ProtocolHandlerFactory } from "./protocol-handler-factory.js";
 export type { CommonTransportOptions } from "./transport-options.js";
+
+export { runUnary, runStreaming } from "../legacy-interceptor.js";
+export { makeAnyClient } from "../any-client.js";
+export type { AnyClient } from "../any-client.js";
+
+export {
+  createServiceImplSpec,
+  createMethodImplSpec,
+} from "../implementation.js";
+export type { ServiceImplSpec, MethodImplSpec } from "../implementation.js";

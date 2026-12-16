@@ -18,10 +18,15 @@ import { generateJs } from "./javascript.js";
 import { generateDts } from "./declaration.js";
 import { version } from "../package.json";
 
-export const protocGenDubboEs = createEcmaScriptPlugin({
-  name: "@apachedubbo/protoc-gen-apache-dubbo-es",
-  version: `v${String(version)}`,
-  generateTs,
-  generateJs,
-  generateDts,
-});
+export function descriptorPlugin(target: "es" | "web") {
+  const suffix = target === "es" ? "_dubbo" : "_dubboweb";
+  return createEcmaScriptPlugin({
+    name: "@apachedubbo/protoc-gen-apache-dubbo-" + target,
+    version: "v" + String(version),
+    generateTs: schema => generateTs(schema, suffix),
+    generateJs: schema => generateJs(schema, suffix),
+    generateDts: schema => generateDts(schema, suffix),
+  });
+}
+
+export const protocGenDubboEs = descriptorPlugin("es");
